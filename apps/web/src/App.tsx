@@ -1,19 +1,22 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Activity, BellRing, Cpu, KeyRound, ListOrdered, RefreshCw, Server, Shield } from "lucide-react";
+import { Activity, BellRing, Cpu, KeyRound, Laptop, ListOrdered, RefreshCw, Server, Settings, Shield } from "lucide-react";
 import { apiFetch } from "./lib/api";
 import { OmniVoiceCapsule } from "./components/OmniVoiceCapsule";
 import { FoundryStudioView, PulseView } from "./components/PulseAndStudioView";
 import { AccessAndKeysView, GatewaysBootstrapView } from "./components/GatewaysAndAccessView";
 import { FleetAndGuardrailsView, LiveLedgerView } from "./components/LedgerAndGuardrailsView";
-import type { FoundryResource, LedgerEntry, Principal, PulseSummary, QuotaCell, TabId } from "./types/api";
+import { LocalRadarAndVaultView, SettingsAndOnboardingView } from "./components/LocalAndSettingsView";
+import type { FoundryProject, FoundryResource, LedgerEntry, Principal, PulseSummary, QuotaCell, TabId, WorkspaceMode } from "./types/api";
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; sub: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: "pulse", label: "态势脉冲", sub: "Pulse & 4D Spend", icon: Activity },
   { id: "studio", label: "模型与配额", sub: "Foundry Studio", icon: Cpu },
+  { id: "local", label: "本机体检与回滚", sub: "Local Radar & Vault", icon: Laptop },
   { id: "gateways", label: "网关部署舱", sub: "LiteLLM / NewAPI", icon: Server },
-  { id: "access", label: "权限与密钥", sub: "RBAC & Rotation", icon: KeyRound },
+  { id: "access", label: "权限与密钥", sub: "RBAC & SHA-256", icon: KeyRound },
   { id: "ledger", label: "全链路账本", sub: "5W1H Live Ledger", icon: ListOrdered },
   { id: "guardrails", label: "终端与告警", sub: "Codex & Alerts", icon: BellRing },
+  { id: "settings", label: "连接与设置", sub: "Azure & AI Brain", icon: Settings },
 ];
 
 export const App: React.FC = () => {
@@ -23,8 +26,10 @@ export const App: React.FC = () => {
 
   const [pulse, setPulse] = useState<PulseSummary | null>(null);
   const [inventory, setInventory] = useState<{
-    environment: { active_mode: string; user?: string };
+    workspace_mode?: WorkspaceMode;
+    environment: { active_mode: string; user?: string; subscription_name?: string };
     resources: FoundryResource[];
+    projects?: FoundryProject[];
     quotas: QuotaCell[];
     recent_rotations: Array<{
       id: string;
@@ -83,7 +88,16 @@ export const App: React.FC = () => {
   }, [refreshAll]);
 
   const availableModels = Array.from(
-    new Set(["gpt-5.4", "gpt-4.1-mini", "claude-sonnet-4.5", "deepseek-r1", "gpt-realtime", ...(pulse?.watermarks.map((w) => w.deployment_name) || [])])
+    new Set([
+      "gpt-6.2-sol",
+      "gpt-6.2-astra",
+      "gpt-5.4",
+      "gpt-4.1-mini",
+      "claude-sonnet-4.5",
+      "DeepSeek-V4-Pro",
+      "gpt-realtime-2.1",
+      ...(pulse?.watermarks.map((w) => w.deployment_name) || []),
+    ])
   );
 
   return (
@@ -104,10 +118,27 @@ export const App: React.FC = () => {
           <OmniVoiceCapsule onNavigateTab={setActiveTab} onRefreshAll={refreshAll} />
 
           <div className="hidden items-center gap-2.5 md:flex shrink-0">
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-3 py-1 text-[11px] font-medium text-emerald-700 font-mono-tabular">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-              {inventory?.environment.active_mode === "azure_cli_live" ? "Azure CLI Live" : "Azure Foundry Ready"}
-            </span>
+            <button
+              type="button"
+              onClick={() => setActiveTab("settings")}
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium font-mono-tabular transition ${
+                inventory?.workspace_mode === "demo_sandbox"
+                  ? "bg-amber-500/15 text-amber-800 hover:bg-amber-500/25"
+                  : "bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20"
+              }`}
+              title="点击进入连接与订阅设置"
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  inventory?.workspace_mode === "demo_sandbox" ? "bg-amber-500" : "bg-emerald-500"
+                }`}
+              />
+              {inventory?.workspace_mode === "demo_sandbox"
+                ? "Demo Sandbox"
+                : inventory?.environment.active_mode === "azure_cli_hybrid_live"
+                ? "Azure CLI Live"
+                : "Azure Live"}
+            </button>
             <button
               type="button"
               onClick={() => void refreshAll()}
@@ -170,6 +201,7 @@ export const App: React.FC = () => {
                   onRefresh={refreshAll}
                 />
               )}
+              {activeTab === "local" && <LocalRadarAndVaultView />}
               {activeTab === "gateways" && (
                 <GatewaysBootstrapView gateways={gateways} onRefresh={refreshAll} />
               )}
@@ -196,6 +228,14 @@ export const App: React.FC = () => {
                   alertsData={alertsData}
                   availableModels={availableModels}
                   onRefresh={refreshAll}
+                />
+              )}
+              {activeTab === "settings" && (
+                <SettingsAndOnboardingView
+                  resources={inventory.resources}
+                  projects={inventory.projects || []}
+                  deployments={pulse.watermarks}
+                  onRefreshAll={refreshAll}
                 />
               )}
             </>

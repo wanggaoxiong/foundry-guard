@@ -1,52 +1,102 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 import os
 import secrets
 import sys
-import time
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__
 from .alerts_and_guardrails import AlertAndGuardrailEngine
-from .database import Database, utc_now_iso
+from .az_cli_manager import AzCliManager
+from .database import Database, hash_virtual_key, utc_now_iso
+from .local_radar_and_vault import LocalRadarAndConfigVault
 from .pricing_and_telemetry import TelemetryEngine
+from .proxy_and_ratelimit import GovernedInferenceProxy
 from .schemas import (
     AlertRuleUpdateRequest,
+    AuthLoginRequest,
+    AzCliInstallRequest,
     BlueprintExecuteRequest,
     CodexFleetConfigUpdate,
+    ConnectionSettingsUpdate,
     DeploymentCreateRequest,
     DeploymentScaleRequest,
     GatewayBootstrapRequest,
+    LocalHardenRequest,
+    LocalScanRequest,
     NotificationChannelConfig,
+    PricingUpsertRequest,
     PrincipalCreateRequest,
     PrincipalPatchRequest,
     SecurityModeUpdateRequest,
     TelemetryIngestRequest,
+    VaultRollbackRequest,
     VoiceCommandRequest,
 )
 from .security_and_azure import AzureFoundryControlEngine
 from .voice_copilot import FoundryVoiceCopilot
 
 
-def create_app(db_path: str | None = None) -> FastAPI:
-    db = Database(db_path=db_path)
+@dataclass
+class WorkspaceBundle:
+    db: Database
+    telemetry: TelemetryEngine
+    azure_ctl: AzureFoundryControlEngine
+    alerts: AlertAndGuardrailEngine
+    voice: FoundryVoiceCopilot
+    proxy: GovernedInferenceProxy
+
+
+def _build_bundle(db: Database, az_mgr: AzCliManager) -> WorkspaceBundle:
     telemetry = TelemetryEngine(db)
-    azure_ctl = AzureFoundryControlEngine(db)
+    azure_ctl = AzureFoundryControlEngine(db, az_manager=az_mgr)
     alerts = AlertAndGuardrailEngine(db, azure_ctl)
     voice = FoundryVoiceCopilot(db, azure_ctl, telemetry, alerts)
+    proxy = GovernedInferenceProxy(db, telemetry, alerts, token_provider=azure_ctl.get_cognitive_bearer_token)
+    return WorkspaceBundle(db=db, telemetry=telemetry, azure_ctl=azure_ctl, alerts=alerts, voice=voice, proxy=proxy)
+
+
+def create_app(db_path: str | None = None) -> FastAPI:
+    is_twin = os.environ.get("FG_AZURE_MODE", "auto") == "twin"
+    base_db_str = db_path or os.environ.get("FG_DB_PATH", str(Path.cwd() / ".foundry-guard-data" / "foundry_guard_live.db"))
+    state_dir = Path(base_db_str).resolve().parent if base_db_str != ":memory:" else (Path.cwd() / ".foundry-guard-data")
+    state_dir.mkdir(parents=True, exist_ok=True)
+
+    az_mgr = AzCliManager(state_dir=state_dir)
+    local_vault = LocalRadarAndConfigVault(vault_root=state_dir / "config-vault")
+
+    if is_twin or base_db_str == ":memory:":
+        single_db = Database(db_path=base_db_str, seed_demo=True)
+        live_bundle = _build_bundle(single_db, az_mgr)
+        demo_bundle = live_bundle
+        active_mode = {"mode": "demo_sandbox"}
+    else:
+        live_path = str(state_dir / "foundry_guard_live.db")
+        demo_path = str(state_dir / "foundry_guard_demo.db")
+        live_bundle = _build_bundle(Database(db_path=live_path, seed_demo=False), az_mgr)
+        demo_bundle = _build_bundle(Database(db_path=demo_path, seed_demo=True), az_mgr)
+        saved_cfg = live_bundle.db.get_setting("connection_settings")
+        # Default to azure_live when az CLI or token is ready; otherwise keep user's saved mode
+        initial_mode = saved_cfg.get("workspace_mode", "azure_live")
+        active_mode = {"mode": initial_mode}
+
+    def ctx() -> WorkspaceBundle:
+        return demo_bundle if active_mode["mode"] == "demo_sandbox" else live_bundle
 
     app = FastAPI(
         title="Foundry Guard Control & Governance API",
         version=__version__,
-        description="Security Governance, 4D Cache Token Telemetry, Idempotent LiteLLM/NewAPI Bootstrap & Voice Copilot for Azure Foundry",
+        description="Production Security Governance, 4D Cache Telemetry, Local Config Vault, Voice Copilot & Gateway Bootstrapper for Azure Foundry",
     )
 
     origins = [o.strip() for o in os.environ.get("FG_CORS_ORIGINS", "*").split(",") if o.strip()]
@@ -58,25 +108,153 @@ def create_app(db_path: str | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
-    app.state.db = db
-    app.state.telemetry = telemetry
-    app.state.azure_ctl = azure_ctl
-    app.state.alerts = alerts
-    app.state.voice = voice
+    # Enforce optional FG_REQUIRE_CONSOLE_AUTH when deployed on shared network
+    require_console_auth = os.environ.get("FG_REQUIRE_CONSOLE_AUTH", "false").lower() == "true"
+    admin_passcode = os.environ.get("FG_ADMIN_PASSCODE", "")
 
+    @app.middleware("http")
+    async def console_auth_middleware(request: Request, call_next: Any) -> Any:
+        if require_console_auth and request.url.path.startswith("/api/v1/") and not request.url.path.startswith(("/api/v1/health", "/api/v1/auth/")):
+            tok = request.headers.get("X-FG-Session", "") or request.headers.get("Authorization", "").replace("Bearer ", "")
+            if not tok:
+                return JSONResponse(status_code=401, content={"detail": "Console authentication required"})
+            tok_hash = hash_virtual_key(tok)
+            with ctx().db.connect() as conn:
+                sess = conn.execute("SELECT * FROM auth_sessions WHERE token_hash = ?", (tok_hash,)).fetchone()
+            if not sess:
+                return JSONResponse(status_code=401, content={"detail": "Invalid or expired console session"})
+        return await call_next(request)
+
+    # --- 0. Console Session Auth & Settings / Onboarding Center ---
     @app.get("/api/v1/health")
     def health() -> dict[str, Any]:
+        b = ctx()
         return {
             "status": "ok",
             "version": __version__,
-            "azure": azure_ctl.detect_az_cli_status(),
+            "workspace_mode": active_mode["mode"],
+            "azure": b.azure_ctl.detect_az_cli_status(),
             "timestamp": utc_now_iso(),
         }
 
-    # --- 1. Pulse Overview & 4D Telemetry ---
+    @app.get("/api/v1/auth/session")
+    def get_auth_session(request: Request) -> dict[str, Any]:
+        tok = request.headers.get("X-FG-Session", "")
+        if tok:
+            with ctx().db.connect() as conn:
+                sess = conn.execute("SELECT email, role, expires_at FROM auth_sessions WHERE token_hash = ?", (hash_virtual_key(tok),)).fetchone()
+                if sess:
+                    return {"authenticated": True, "require_login": require_console_auth, **dict(sess)}
+        az_info = ctx().azure_ctl.detect_az_cli_status()
+        return {
+            "authenticated": not require_console_auth,
+            "require_login": require_console_auth,
+            "email": az_info.get("user") or "admin@local.foundry",
+            "role": "admin",
+        }
+
+    @app.post("/api/v1/auth/login")
+    def login_console(req: AuthLoginRequest) -> dict[str, Any]:
+        if admin_passcode and req.passcode != admin_passcode:
+            raise HTTPException(status_code=401, detail="管理员访问口令不正确")
+        raw_session = f"fgs_{secrets.token_hex(16)}"
+        exp = (datetime.now(timezone.utc) + timedelta(hours=12)).replace(microsecond=0).isoformat()
+        with ctx().db.connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO auth_sessions VALUES (?,?,?,?,?)",
+                (hash_virtual_key(raw_session), req.email, req.role, utc_now_iso(), exp),
+            )
+        return {"session_token": raw_session, "email": req.email, "role": req.role, "expires_at": exp}
+
+    @app.get("/api/v1/settings/connection")
+    def get_connection_settings() -> dict[str, Any]:
+        cfg = dict(live_bundle.db.get_setting("connection_settings"))
+        # Mask client_secret & bearer_token before returning to UI
+        if cfg.get("client_secret"):
+            cfg["client_secret"] = "••••••••"
+        if cfg.get("bearer_token"):
+            cfg["bearer_token"] = "••••••••"
+        cfg["workspace_mode"] = active_mode["mode"]
+        return {
+            "settings": cfg,
+            "az_cli": az_mgr.probe_environment(),
+            "azure_status": ctx().azure_ctl.detect_az_cli_status(),
+        }
+
+    @app.put("/api/v1/settings/connection")
+    def update_connection_settings(req: ConnectionSettingsUpdate) -> dict[str, Any]:
+        prev = live_bundle.db.get_setting("connection_settings")
+        merged = req.model_dump()
+        if merged["client_secret"] in ("", "••••••••") and prev.get("client_secret"):
+            merged["client_secret"] = prev["client_secret"]
+        if merged["bearer_token"] in ("", "••••••••") and prev.get("bearer_token"):
+            merged["bearer_token"] = prev["bearer_token"]
+
+        active_mode["mode"] = req.workspace_mode
+        live_bundle.db.set_setting("connection_settings", merged)
+        demo_bundle.db.set_setting("connection_settings", {**merged, "workspace_mode": req.workspace_mode})
+
+        if req.workspace_mode == "azure_live" and not is_twin:
+            live_bundle.azure_ctl.sync_azure_inventory(force_refresh=True)
+
+        return get_connection_settings()
+
+    @app.get("/api/v1/settings/subscriptions")
+    def get_azure_subscriptions() -> dict[str, Any]:
+        subs = live_bundle.azure_ctl.list_subscriptions()
+        cfg = live_bundle.db.get_setting("connection_settings")
+        return {
+            "items": subs,
+            "selected_subscriptions": cfg.get("selected_subscriptions", []),
+        }
+
+    @app.get("/api/v1/settings/az-cli/status")
+    def get_az_cli_status() -> dict[str, Any]:
+        return az_mgr.probe_environment()
+
+    @app.post("/api/v1/settings/az-cli/install")
+    def install_az_cli(req: AzCliInstallRequest) -> dict[str, Any]:
+        return az_mgr.start_install(method=req.method, dry_run=req.dry_run)
+
+    @app.post("/api/v1/settings/az-cli/device-login")
+    def start_az_device_login() -> dict[str, Any]:
+        try:
+            return az_mgr.start_device_code_login()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- 1. Pulse Overview, Dynamic Pricing & 4D Telemetry ---
     @app.get("/api/v1/pulse")
     def get_pulse() -> dict[str, Any]:
-        return telemetry.get_pulse_summary()
+        b = ctx()
+        if active_mode["mode"] == "azure_live" and not is_twin:
+            b.azure_ctl.sync_azure_inventory(force_refresh=False)
+        return {
+            "workspace_mode": active_mode["mode"],
+            **b.telemetry.get_pulse_summary(),
+        }
+
+    @app.get("/api/v1/pricing")
+    def list_model_pricing() -> dict[str, Any]:
+        with ctx().db.connect() as conn:
+            items = [dict(r) for r in conn.execute("SELECT * FROM model_pricing ORDER BY model_name").fetchall()]
+        return {"items": items}
+
+    @app.put("/api/v1/pricing")
+    def upsert_model_pricing(req: PricingUpsertRequest) -> dict[str, Any]:
+        with ctx().db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO model_pricing VALUES (?,?,?,?,?)
+                ON CONFLICT(model_name) DO UPDATE SET
+                    input_per_1m = excluded.input_per_1m,
+                    cache_read_per_1m = excluded.cache_read_per_1m,
+                    cache_write_per_1m = excluded.cache_write_per_1m,
+                    output_per_1m = excluded.output_per_1m
+                """,
+                (req.model_name, req.input_per_1m, req.cache_read_per_1m, req.cache_write_per_1m, req.output_per_1m),
+            )
+        return req.model_dump()
 
     @app.get("/api/v1/ledger")
     def list_ledger(
@@ -99,7 +277,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         params.append(limit)
 
-        with db.connect() as conn:
+        with ctx().db.connect() as conn:
             items = [
                 dict(r)
                 for r in conn.execute(
@@ -115,10 +293,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.post("/api/v1/telemetry/ingest")
     def ingest_telemetry(req: TelemetryIngestRequest) -> dict[str, Any]:
-        with db.connect() as conn:
+        b = ctx()
+        with b.db.connect() as conn:
             p = conn.execute("SELECT * FROM principals WHERE email = ?", (req.principal_email,)).fetchone()
         team = p["team"] if p else "External / Unmapped"
-        record = telemetry.record_invocation(
+        record = b.telemetry.record_invocation(
             principal_email=req.principal_email,
             team=team,
             client_ip=req.client_ip,
@@ -136,35 +315,102 @@ def create_app(db_path: str | None = None) -> FastAPI:
             usage=req.usage,
             prompt_preview=req.prompt_preview,
         )
-        triggered_alerts = alerts.evaluate_post_invocation(record)
+        triggered_alerts = b.alerts.evaluate_post_invocation(record)
         return {"invocation": record, "triggered_alerts": triggered_alerts}
 
-    # --- 2. Azure Foundry Studio, Discovery, Quotas & Security Modes ---
+    @app.post("/api/v1/ledger/simulate")
+    def simulate_governance_scenario(scenario: str = Query(default="normal", pattern="^(normal|theft)$")) -> dict[str, Any]:
+        """Safe built-in verification probe without exposing plaintext Virtual Keys in GET /principals."""
+        b = ctx()
+        with b.db.connect() as conn:
+            p = conn.execute("SELECT * FROM principals ORDER BY status = 'active' DESC LIMIT 1").fetchone()
+            dep = conn.execute("SELECT * FROM foundry_deployments LIMIT 1").fetchone()
+        email = p["email"] if p else "alice@contoso.com"
+        team = p["team"] if p else "Engineering"
+        reg = dep["region"] if dep else "eastus"
+        res_n = dep["resource_name"] if dep else "ericwang-ai"
+        dep_n = dep["deployment_name"] if dep else "gpt-6.2-sol"
+        mod_n = dep["model_name"] if dep else "gpt-6.2-sol"
+
+        if scenario == "normal":
+            rec = b.telemetry.record_invocation(
+                principal_email=email,
+                team=team,
+                client_ip="103.21.244.18",
+                geo_location="Singapore · SG",
+                user_agent="codex-cli/2.0",
+                auth_mode="entra_rbac",
+                region=reg,
+                resource_name=res_n,
+                deployment_name=dep_n,
+                model_name=mod_n,
+                wire_api="responses",
+                status_code=200,
+                ttft_ms=185,
+                latency_ms=890,
+                usage={"input_tokens": 18000, "input_tokens_details": {"cached_tokens": 14500}, "output_tokens": 640},
+                prompt_preview="[Verified /v1/responses 4D Cache Telemetry Probe]",
+            )
+            return {"scenario": "normal", "invocations": [rec], "alerts": b.alerts.evaluate_post_invocation(rec)}
+
+        # Multi-IP theft burst test
+        alerts_out = []
+        invs = []
+        for ip, geo in [("103.21.11.8", "Singapore · SG"), ("185.44.91.2", "Frankfurt · DE"), ("45.90.12.77", "São Paulo · BR")]:
+            rec = b.telemetry.record_invocation(
+                principal_email=email,
+                team=team,
+                client_ip=ip,
+                geo_location=geo,
+                user_agent="curl/8.7.1-anomalous-geo",
+                auth_mode="key_vault",
+                region=reg,
+                resource_name=res_n,
+                deployment_name=dep_n,
+                model_name=mod_n,
+                wire_api="responses",
+                status_code=200,
+                ttft_ms=210,
+                latency_ms=740,
+                usage={"input_tokens": 9000, "output_tokens": 500},
+                prompt_preview="[Multi-Geo Burst Anomaly Probe]",
+            )
+            invs.append(rec)
+            alerts_out.extend(b.alerts.evaluate_post_invocation(rec))
+        return {"scenario": "theft", "invocations": invs, "alerts": alerts_out}
+
+    # --- 2. Azure Foundry Studio, Full-Tree Sync, Quotas & Security Modes ---
     @app.get("/api/v1/foundry/inventory")
-    def get_foundry_inventory() -> dict[str, Any]:
-        inv = azure_ctl.sync_azure_inventory()
-        with db.connect() as conn:
+    def get_foundry_inventory(refresh: bool = False) -> dict[str, Any]:
+        b = ctx()
+        inv = b.azure_ctl.sync_azure_inventory(force_refresh=refresh)
+        with b.db.connect() as conn:
             rotations = [
                 {**dict(r), "steps": json.loads(r["steps_json"])}
                 for r in conn.execute("SELECT * FROM rotation_events ORDER BY created_at DESC LIMIT 10").fetchall()
             ]
         return {
+            "workspace_mode": active_mode["mode"],
             **inv,
-            "quotas": azure_ctl.get_quota_matrix(),
+            "quotas": b.azure_ctl.get_quota_matrix(),
             "recent_rotations": rotations,
         }
+
+    @app.post("/api/v1/foundry/sync")
+    def trigger_live_foundry_sync() -> dict[str, Any]:
+        return get_foundry_inventory(refresh=True)
 
     @app.post("/api/v1/foundry/deployments")
     def create_deployment(req: DeploymentCreateRequest) -> dict[str, Any]:
         try:
-            return azure_ctl.create_foundry_deployment(req)
+            return ctx().azure_ctl.create_foundry_deployment(req)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.patch("/api/v1/foundry/deployments/{deployment_id}")
     def scale_deployment(deployment_id: str, req: DeploymentScaleRequest) -> dict[str, Any]:
         try:
-            return azure_ctl.scale_deployment(deployment_id, req.capacity_tpm_k)
+            return ctx().azure_ctl.scale_deployment(deployment_id, req.capacity_tpm_k)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -173,39 +419,41 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.patch("/api/v1/foundry/resources/{resource_id}/security-mode")
     def update_resource_security_mode(resource_id: str, req: SecurityModeUpdateRequest) -> dict[str, Any]:
         try:
-            return azure_ctl.update_security_mode(resource_id, req)
+            return ctx().azure_ctl.update_security_mode(resource_id, req)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/v1/foundry/resources/{resource_id}/enable-diagnostics")
     def enable_resource_diagnostics(resource_id: str) -> dict[str, Any]:
         try:
-            return azure_ctl.enable_diagnostic_logging(resource_id)
+            return ctx().azure_ctl.enable_diagnostic_logging(resource_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/v1/foundry/resources/{resource_id}/refresh-sts-token")
     def refresh_resource_sts_token(resource_id: str) -> dict[str, Any]:
         try:
-            return azure_ctl.refresh_entra_sts_token(resource_id)
+            return ctx().azure_ctl.refresh_entra_sts_token(resource_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/v1/foundry/resources/{resource_id}/rotate-keys")
     def rotate_resource_keys(resource_id: str) -> dict[str, Any]:
         try:
-            return azure_ctl.rotate_dual_keys_zero_downtime(resource_id, trigger_source="dashboard_admin")
+            return ctx().azure_ctl.rotate_dual_keys_zero_downtime(resource_id, trigger_source="dashboard_admin")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    # --- 3. Fine-Grained Principals & Least-Privilege Access Matrix ---
+    # --- 3. Fine-Grained Principals & Zero-Plaintext SHA-256 Virtual Keys ---
     @app.get("/api/v1/principals")
     def list_principals() -> dict[str, Any]:
-        with db.connect() as conn:
+        with ctx().db.connect() as conn:
             rows = conn.execute("SELECT * FROM principals ORDER BY created_at ASC").fetchall()
             out = []
             for r in rows:
                 d = dict(r)
+                d.pop("virtual_key", None)
+                d.pop("virtual_key_hash", None)
                 d["allowed_regions"] = json.loads(d.pop("allowed_regions_json"))
                 d["allowed_models"] = json.loads(d.pop("allowed_models_json"))
                 d["allowed_ips"] = json.loads(d.pop("allowed_ips_json"))
@@ -221,12 +469,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def create_principal(req: PrincipalCreateRequest) -> dict[str, Any]:
         raw_vk = f"fg-vk-{req.email.split('@')[0][:8]}-{secrets.token_hex(8)}"
         masked_vk = f"{raw_vk[:10]}••••••••{raw_vk[-4:]}"
+        vk_hash = hash_virtual_key(raw_vk)
         pid = f"usr-{secrets.token_hex(4)}"
         now_iso = utc_now_iso()
-        with db.connect() as conn:
+        with ctx().db.connect() as conn:
             try:
                 conn.execute(
-                    "INSERT INTO principals VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO principals VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         pid,
                         req.email,
@@ -234,7 +483,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                         req.team,
                         req.role,
                         req.auth_mode,
-                        raw_vk,
+                        "[sha256-hashed-only]",
                         masked_vk,
                         json.dumps(req.allowed_regions),
                         json.dumps(req.allowed_models),
@@ -244,6 +493,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                         json.dumps(req.allowed_ips),
                         "active",
                         now_iso,
+                        vk_hash,
                     ),
                 )
             except Exception as exc:
@@ -252,15 +502,23 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "id": pid,
             "email": req.email,
             "virtual_key": raw_vk,
+            "one_time_notice": "Save this Virtual Key now; only its SHA-256 digest is persisted in the database.",
             "virtual_key_masked": masked_vk,
             "allowed_regions": req.allowed_regions,
             "allowed_models": req.allowed_models,
             "status": "active",
         }
 
+    @app.post("/api/v1/principals/{principal_id}/rotate-key")
+    def rotate_principal_key(principal_id: str) -> dict[str, Any]:
+        try:
+            return ctx().db.rotate_principal_virtual_key(principal_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.patch("/api/v1/principals/{principal_id}")
     def patch_principal(principal_id: str, req: PrincipalPatchRequest) -> dict[str, Any]:
-        with db.connect() as conn:
+        with ctx().db.connect() as conn:
             row = conn.execute("SELECT * FROM principals WHERE id = ?", (principal_id,)).fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Principal not found")
@@ -268,7 +526,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             models = json.dumps(req.allowed_models) if req.allowed_models is not None else row["allowed_models_json"]
             rpm = req.rpm_limit if req.rpm_limit is not None else row["rpm_limit"]
             tpm = req.tpm_limit if req.tpm_limit is not None else row["tpm_limit"]
-            budget = req.daily_budget_usd if req.daily_budget_usd is not None else row["daily_budget_usd"]
+            budget = float(req.daily_budget_usd) if req.daily_budget_usd is not None else row["daily_budget_usd"]
             status = req.status if req.status is not None else row["status"]
             auth_mode = req.auth_mode if req.auth_mode is not None else row["auth_mode"]
             conn.execute(
@@ -281,33 +539,62 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 (regions, models, rpm, tpm, budget, status, auth_mode, principal_id),
             )
             updated = dict(conn.execute("SELECT * FROM principals WHERE id = ?", (principal_id,)).fetchone())
+            updated.pop("virtual_key", None)
+            updated.pop("virtual_key_hash", None)
             updated["allowed_regions"] = json.loads(updated.pop("allowed_regions_json"))
             updated["allowed_models"] = json.loads(updated.pop("allowed_models_json"))
             updated["allowed_ips"] = json.loads(updated.pop("allowed_ips_json"))
             return updated
 
-    # --- 4. Idempotent Gateway Bootstrapper (LiteLLM & NewAPI on Ubuntu / macOS) ---
+    # --- 4. Local AI Radar, 5D Security Scanner & Git-Like Multi-Version Vault ---
+    @app.post("/api/v1/local/scan")
+    def scan_local_foundry_env(req: LocalScanRequest) -> dict[str, Any]:
+        return local_vault.run_security_scan(scope=req.scan_scope, custom_path=req.custom_path)
+
+    @app.post("/api/v1/local/harden")
+    def harden_local_foundry_env(req: LocalHardenRequest) -> dict[str, Any]:
+        return local_vault.harden_with_vault(
+            scope=req.scan_scope,
+            custom_path=req.custom_path,
+            finding_ids=req.finding_ids or None,
+            preview_only=req.preview_only,
+            commit_label=req.commit_label,
+        )
+
+    @app.get("/api/v1/local/vault")
+    def list_vault_versions() -> dict[str, Any]:
+        return {"versions": local_vault.list_versions()}
+
+    @app.post("/api/v1/local/vault/rollback")
+    def rollback_vault_version(req: VaultRollbackRequest) -> dict[str, Any]:
+        try:
+            return local_vault.rollback_version(req.version_id, file_path=req.file_path)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    # --- 5. Idempotent Gateway Bootstrapper (Ubuntu / CentOS / macOS) ---
     @app.get("/api/v1/gateways")
     def list_gateways() -> dict[str, Any]:
-        with db.connect() as conn:
+        with ctx().db.connect() as conn:
             items = [dict(r) for r in conn.execute("SELECT * FROM gateway_nodes ORDER BY last_checked_at DESC").fetchall()]
         return {"items": items}
 
     @app.post("/api/v1/gateways/bootstrap")
     def bootstrap_gateway(req: GatewayBootstrapRequest) -> dict[str, Any]:
         try:
-            return azure_ctl.bootstrap_gateway_node(req)
+            return ctx().azure_ctl.bootstrap_gateway_node(req)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # --- 5. Codex Fleet Config & Auto-Sync Endpoint ---
+    # --- 6. Codex Fleet Config & Isolated Sandbox Sync/Rollback ---
     @app.get("/api/v1/codex/fleet")
     def get_codex_fleet() -> dict[str, Any]:
-        return db.get_setting("codex_fleet")
+        return ctx().db.get_setting("codex_fleet")
 
     @app.put("/api/v1/codex/fleet")
     def update_codex_fleet(req: CodexFleetConfigUpdate) -> dict[str, Any]:
-        current = db.get_setting("codex_fleet")
+        b = ctx()
+        current = b.db.get_setting("codex_fleet")
         next_rev = int(current.get("revision", 1)) + 1
         updated = {
             "provider_id": req.provider_id,
@@ -321,13 +608,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "revision": next_rev,
             "updated_at": utc_now_iso(),
         }
-        db.set_setting("codex_fleet", updated)
+        b.db.set_setting("codex_fleet", updated)
         return updated
 
     @app.get("/api/v1/codex/profile")
     def get_codex_user_profile(email: str | None = None) -> dict[str, Any]:
-        fleet = db.get_setting("codex_fleet")
-        with db.connect() as conn:
+        b = ctx()
+        fleet = b.db.get_setting("codex_fleet")
+        with b.db.connect() as conn:
             if email:
                 p = conn.execute("SELECT * FROM principals WHERE email = ?", (email,)).fetchone()
             else:
@@ -335,12 +623,18 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if not p:
             raise HTTPException(status_code=404, detail="No matching active principal found for Codex profile")
         allowed_models = json.loads(p["allowed_models_json"])
-        effective_model = fleet["model"] if fleet["model"] in allowed_models else (allowed_models[0] if allowed_models else fleet["model"])
+        effective_model = (
+            fleet["model"]
+            if ("*" in allowed_models or fleet["model"] in allowed_models)
+            else (allowed_models[0] if allowed_models else fleet["model"])
+        )
+        # Issue a fresh SHA-256 backed Virtual Key for Codex sync so plaintext is never stored at rest
+        rotated = b.db.rotate_principal_virtual_key(p["id"])
         return {
             **fleet,
             "principal_email": p["email"],
             "model": effective_model,
-            "api_key": p["virtual_key"],
+            "api_key": rotated["one_time_virtual_key"],
         }
 
     def _load_codex_sync_module() -> Any:
@@ -354,43 +648,32 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return mod
 
     def _sandbox_codex_home() -> Path:
-        base = Path(db.db_path).resolve().parent if db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
-        return base / "codex-sandbox"
+        return state_dir / "codex-sandbox"
 
     @app.post("/api/v1/codex/sandbox-sync")
     def sandbox_sync_codex(email: str | None = None) -> dict[str, Any]:
-        """Applies Codex profile strictly inside isolated .foundry-guard-data/codex-sandbox (never touches real ~/.codex)."""
         mod = _load_codex_sync_module()
         prof = get_codex_user_profile(email=email)
         sb_home = _sandbox_codex_home()
         res = mod.apply_codex_profile(prof, home_dir=sb_home, apply_os_env=False)
-        return {
-            **res,
-            "snapshots": mod.list_snapshots(sb_home),
-        }
+        return {**res, "snapshots": mod.list_snapshots(sb_home)}
 
     @app.post("/api/v1/codex/sandbox-rollback")
     def sandbox_rollback_codex(snapshot_id: str | None = None) -> dict[str, Any]:
-        """Rolls back isolated sandbox Codex config to previous snapshot."""
         mod = _load_codex_sync_module()
         sb_home = _sandbox_codex_home()
         try:
             res = mod.rollback_snapshot(sb_home, snapshot_id=snapshot_id, apply_os_env=False)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return {
-            **res,
-            "snapshots": mod.list_snapshots(sb_home),
-        }
+        return {**res, "snapshots": mod.list_snapshots(sb_home)}
 
-    # --- 6. Guardrail Alert Rules & Multi-Channel Dispatch ---
+    # --- 7. Guardrail Alert Rules & Multi-Channel Dispatch ---
     @app.get("/api/v1/alerts")
     def get_alerts_and_rules() -> dict[str, Any]:
-        with db.connect() as conn:
-            rules = [
-                {**dict(r), "channels": json.loads(r["channels_json"])}
-                for r in conn.execute("SELECT * FROM alert_rules").fetchall()
-            ]
+        b = ctx()
+        with b.db.connect() as conn:
+            rules = [{**dict(r), "channels": json.loads(r["channels_json"])} for r in conn.execute("SELECT * FROM alert_rules").fetchall()]
             events = [
                 {
                     **dict(e),
@@ -402,17 +685,17 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return {
             "rules": rules,
             "events": events,
-            "channels_config": db.get_setting("notification_channels"),
+            "channels_config": b.db.get_setting("notification_channels"),
         }
 
     @app.put("/api/v1/alerts/channels")
     def update_alert_channels(cfg: NotificationChannelConfig) -> dict[str, Any]:
-        return db.set_setting("notification_channels", cfg.model_dump())
+        return ctx().db.set_setting("notification_channels", cfg.model_dump())
 
     @app.post("/api/v1/alerts/rules")
     def upsert_alert_rule(req: AlertRuleUpdateRequest) -> dict[str, Any]:
         rule_id = req.rule_id or f"rule-{secrets.token_hex(4)}"
-        with db.connect() as conn:
+        with ctx().db.connect() as conn:
             conn.execute(
                 """
                 INSERT INTO alert_rules VALUES (?,?,?,?,?,?,?,?,?)
@@ -442,7 +725,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.post("/api/v1/alerts/test")
     def send_test_alert() -> dict[str, Any]:
-        return alerts.dispatch_alert(
+        return ctx().alerts.dispatch_alert(
             rule_name="Connectivity Verification",
             severity="warning",
             title="Foundry Guard 多通道告警连通性测试",
@@ -452,193 +735,32 @@ def create_app(db_path: str | None = None) -> FastAPI:
             auto_action_taken="connectivity_probe_ok",
         )
 
-    # --- 7. Foundry Voice Copilot Endpoints ---
+    # --- 8. Foundry Voice Copilot + Interactive Menu Execution ---
     @app.post("/api/v1/voice/realtime-session")
     def create_voice_realtime_session() -> dict[str, Any]:
-        return voice.negotiate_realtime_session()
+        return ctx().voice.negotiate_realtime_session()
 
     @app.post("/api/v1/voice/command")
     def process_voice_command(req: VoiceCommandRequest) -> dict[str, Any]:
-        return voice.plan_or_execute_command(req)
+        return ctx().voice.plan_or_execute_command(req)
 
     @app.post("/api/v1/voice/execute-plan")
     def execute_voice_blueprint(req: BlueprintExecuteRequest) -> dict[str, Any]:
         try:
-            return voice.execute_blueprint(req.blueprint_id, req.confirmed_by)
+            return ctx().voice.execute_blueprint(req.blueprint_id, req.confirmed_by, override_params=req.override_params)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # --- 8. OpenAI-Compatible Data-Plane Governance Proxy (/v1/responses & /v1/chat/completions) ---
-    async def _governed_inference(request: Request, wire_api: str) -> JSONResponse:
-        t0 = time.perf_counter()
-        auth_header = request.headers.get("Authorization", "")
-        bearer = auth_header.replace("Bearer ", "").strip() if auth_header.startswith("Bearer ") else request.headers.get("api-key", "").strip()
-        client_ip = request.headers.get("X-Forwarded-For", request.client.host if request.client else "127.0.0.1").split(",")[0].strip()
-        user_agent = request.headers.get("User-Agent", "openai-sdk")
+    # --- 9. Production Streaming Data-Plane Proxy (/v1/responses & /v1/chat/completions) ---
+    @app.post("/v1/responses", response_model=None)
+    async def openai_responses_proxy(request: Request) -> JSONResponse | StreamingResponse:
+        return await ctx().proxy.handle_request(request, "responses")
 
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
-        requested_model = body.get("model", "gpt-5.4")
-        target_region = request.headers.get("X-Foundry-Region")
-
-        with db.connect() as conn:
-            principal = conn.execute("SELECT * FROM principals WHERE virtual_key = ?", (bearer,)).fetchone()
-            if not principal:
-                telemetry.record_invocation(
-                    principal_email="unknown-caller",
-                    team="Unauthenticated",
-                    client_ip=client_ip,
-                    geo_location=None,
-                    user_agent=user_agent,
-                    auth_mode="unknown",
-                    region=target_region or "eastus2",
-                    resource_name="blocked-at-gateway",
-                    deployment_name=requested_model,
-                    model_name=requested_model,
-                    wire_api=wire_api,
-                    status_code=401,
-                    ttft_ms=8,
-                    latency_ms=12,
-                    usage={},
-                    prompt_preview="[Blocked: Invalid Virtual Key]",
-                )
-                return JSONResponse(status_code=401, content={"error": {"message": "Invalid or missing Foundry Guard Virtual Key", "code": "invalid_api_key"}})
-
-            if principal["status"] != "active":
-                inv = telemetry.record_invocation(
-                    principal_email=principal["email"],
-                    team=principal["team"],
-                    client_ip=client_ip,
-                    geo_location=None,
-                    user_agent=user_agent,
-                    auth_mode=principal["auth_mode"],
-                    region=target_region or "eastus2",
-                    resource_name="blocked-by-killswitch",
-                    deployment_name=requested_model,
-                    model_name=requested_model,
-                    wire_api=wire_api,
-                    status_code=403,
-                    ttft_ms=6,
-                    latency_ms=10,
-                    usage={},
-                    prompt_preview="[Blocked: Principal Frozen by Guardrail]",
-                )
-                alerts.evaluate_post_invocation(inv)
-                return JSONResponse(status_code=403, content={"error": {"message": f"Principal {principal['email']} is frozen by Foundry Guard security policy.", "code": "principal_frozen"}})
-
-            allowed_models = json.loads(principal["allowed_models_json"])
-            allowed_regions = json.loads(principal["allowed_regions_json"])
-            if requested_model not in allowed_models:
-                inv = telemetry.record_invocation(
-                    principal_email=principal["email"],
-                    team=principal["team"],
-                    client_ip=client_ip,
-                    geo_location=None,
-                    user_agent=user_agent,
-                    auth_mode=principal["auth_mode"],
-                    region=target_region or (allowed_regions[0] if allowed_regions else "eastus2"),
-                    resource_name="least-privilege-guard",
-                    deployment_name=requested_model,
-                    model_name=requested_model,
-                    wire_api=wire_api,
-                    status_code=403,
-                    ttft_ms=7,
-                    latency_ms=11,
-                    usage={},
-                    prompt_preview=f"[Blocked: Model {requested_model} not granted to {principal['email']}]",
-                )
-                alerts.evaluate_post_invocation(inv)
-                return JSONResponse(
-                    status_code=403,
-                    content={"error": {"message": f"Least-privilege policy blocks {principal['email']} from invoking model '{requested_model}'. Allowed: {allowed_models}", "code": "model_not_permitted"}},
-                )
-
-            placeholders = ",".join("?" for _ in allowed_regions) or "''"
-            dep_query = f"SELECT * FROM foundry_deployments WHERE deployment_name = ? AND region IN ({placeholders}) LIMIT 1"
-            dep = conn.execute(dep_query, [requested_model, *allowed_regions]).fetchone()
-            if not dep:
-                dep = conn.execute("SELECT * FROM foundry_deployments WHERE deployment_name = ? LIMIT 1", (requested_model,)).fetchone()
-            resolved_region = dep["region"] if dep else (allowed_regions[0] if allowed_regions else "eastus2")
-            resolved_resource = dep["resource_name"] if dep else "foundry-eastus2-prod"
-
-        prompt_text = str(body.get("input") or body.get("messages") or "")
-        est_in = max(120, len(prompt_text) * 2)
-        cached_hit = int(est_in * 0.65)
-        out_toks = 180
-        elapsed_ms = max(45, int((time.perf_counter() - t0) * 1000) + 180)
-        usage_payload = {
-            "input_tokens": est_in + cached_hit,
-            "input_tokens_details": {"cached_tokens": cached_hit},
-            "output_tokens": out_toks,
-            "output_tokens_details": {"reasoning_tokens": 40 if "gpt-5" in requested_model else 0},
-        }
-        inv = telemetry.record_invocation(
-            principal_email=principal["email"],
-            team=principal["team"],
-            client_ip=client_ip,
-            geo_location=None,
-            user_agent=user_agent,
-            auth_mode=principal["auth_mode"],
-            region=resolved_region,
-            resource_name=resolved_resource,
-            deployment_name=requested_model,
-            model_name=requested_model,
-            wire_api=wire_api,
-            status_code=200,
-            ttft_ms=min(elapsed_ms, 140),
-            latency_ms=elapsed_ms,
-            usage=usage_payload,
-            prompt_preview="[Governed Azure Foundry Inference]",
-        )
-        alerts.evaluate_post_invocation(inv)
-
-        if wire_api == "responses":
-            return JSONResponse(
-                content={
-                    "id": f"resp_{secrets.token_hex(8)}",
-                    "object": "response",
-                    "model": requested_model,
-                    "region": resolved_region,
-                    "output_text": f"[Foundry Guard Governed Response via {resolved_region}/{requested_model}] Request verified under {principal['auth_mode']}.",
-                    "usage": usage_payload,
-                    "foundry_guard": {"invocation_id": inv["id"], "cost_usd": inv["cost_usd"], "cache_savings_usd": inv["cache_savings_usd"]},
-                }
-            )
-        return JSONResponse(
-            content={
-                "id": f"chatcmpl-{secrets.token_hex(8)}",
-                "object": "chat.completion",
-                "model": requested_model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {
-                            "role": "assistant",
-                            "content": f"[Foundry Guard Governed Completion via {resolved_region}/{requested_model}]",
-                        },
-                        "finish_reason": "stop",
-                    }
-                ],
-                "usage": {
-                    "prompt_tokens": est_in + cached_hit,
-                    "prompt_tokens_details": {"cached_tokens": cached_hit},
-                    "completion_tokens": out_toks,
-                    "total_tokens": est_in + cached_hit + out_toks,
-                },
-            }
-        )
-
-    @app.post("/v1/responses")
-    async def openai_responses_proxy(request: Request) -> JSONResponse:
-        return await _governed_inference(request, "responses")
-
-    @app.post("/v1/chat/completions")
-    async def openai_chat_proxy(request: Request) -> JSONResponse:
-        return await _governed_inference(request, "chat")
+    @app.post("/v1/chat/completions", response_model=None)
+    async def openai_chat_proxy(request: Request) -> JSONResponse | StreamingResponse:
+        return await ctx().proxy.handle_request(request, "chat")
 
     # Serve compiled Apple-minimalist SPA if built
     web_dist = Path(__file__).resolve().parents[3] / "apps" / "web" / "dist"

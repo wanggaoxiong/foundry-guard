@@ -245,7 +245,7 @@ export const AccessAndKeysView: React.FC<{
   const [newEmail, setNewEmail] = useState("");
   const [newName, setNewName] = useState("");
   const [newTeam, setNewTeam] = useState("AI Product");
-  const [revealedKeys, setRevealedKeys] = useState<Record<string, boolean>>({});
+  const [oneTimeKeyBanner, setOneTimeKeyBanner] = useState<{ email: string; key: string } | null>(null);
 
   const switchSecurityMode = async (resourceId: string, mode: SecurityMode) => {
     setBusyId(resourceId);
@@ -306,22 +306,31 @@ export const AccessAndKeysView: React.FC<{
   const addPrincipal = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newEmail.trim()) return;
-    await apiFetch("/api/v1/principals", {
+    const created = await apiFetch<{ email: string; virtual_key: string }>("/api/v1/principals", {
       method: "POST",
       body: JSON.stringify({
         email: newEmail.trim(),
         display_name: newName.trim() || newEmail.split("@")[0],
         team: newTeam,
         auth_mode: "entra_rbac",
-        allowed_regions: ["eastus2", "swedencentral"],
-        allowed_models: ["gpt-4.1-mini"],
+        allowed_regions: ["eastus", "eastus2", "swedencentral"],
+        allowed_models: ["gpt-6.2-sol", "gpt-4.1-mini"],
         rpm_limit: 60,
         tpm_limit: 100000,
         daily_budget_usd: 20.0,
       }),
     });
+    setOneTimeKeyBanner({ email: created.email, key: created.virtual_key });
     setNewEmail("");
     setNewName("");
+    await onRefresh();
+  };
+
+  const rotatePrincipalVirtualKey = async (p: Principal) => {
+    const rotated = await apiFetch<{ email: string; one_time_virtual_key: string }>(`/api/v1/principals/${p.id}/rotate-key`, {
+      method: "POST",
+    });
+    setOneTimeKeyBanner({ email: rotated.email, key: rotated.one_time_virtual_key });
     await onRefresh();
   };
 
@@ -422,6 +431,29 @@ export const AccessAndKeysView: React.FC<{
 
       {/* 2. Fine-Grained Least-Privilege Principal Matrix */}
       <div className="apple-card p-6 space-y-4">
+        {oneTimeKeyBanner && (
+          <div className="rounded-xl border border-emerald-500/30 bg-emerald-50/70 p-4 flex flex-wrap items-center justify-between gap-3 text-[12px]">
+            <div>
+              <div className="font-semibold text-emerald-900">
+                ✓ 已为 {oneTimeKeyBanner.email} 签发新受控密钥（仅展示一次 · 数据库仅存 SHA-256 哈希摘要）
+              </div>
+              <code className="mt-1 inline-block rounded bg-white px-2.5 py-1 font-mono-tabular text-[#1D1D1F] border border-black/10">
+                {oneTimeKeyBanner.key}
+              </code>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(oneTimeKeyBanner.key);
+                setOneTimeKeyBanner(null);
+              }}
+              className="rounded-full bg-[#1D1D1F] px-3.5 py-1.5 text-[11px] font-medium text-white"
+            >
+              复制并关闭
+            </button>
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-[15px] font-semibold text-[#1D1D1F]">精细化用户权限矩阵（最小权限原则）</h3>
@@ -477,13 +509,15 @@ export const AccessAndKeysView: React.FC<{
                     <span>
                       日预算: {formatUsd(p.spent_today_usd)} / {formatUsd(p.daily_budget_usd)}
                     </span>
+                    <span className="inline-flex items-center gap-1 text-[#515154]">
+                      <KeyRound className="h-3 w-3" /> {p.virtual_key_masked} (SHA-256)
+                    </span>
                     <button
                       type="button"
-                      onClick={() => setRevealedKeys((prev) => ({ ...prev, [p.id]: !prev[p.id] }))}
-                      className="inline-flex items-center gap-1 text-[#0071E3] hover:underline"
+                      onClick={() => void rotatePrincipalVirtualKey(p)}
+                      className="text-[#0071E3] hover:underline"
                     >
-                      <KeyRound className="h-3 w-3" />
-                      {revealedKeys[p.id] ? p.virtual_key : p.virtual_key_masked}
+                      轮换重签密钥
                     </button>
                   </div>
                 </div>

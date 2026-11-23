@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Check, Command, Loader2, Mic, MicOff, Sparkles, Volume2, X } from "lucide-react";
+import { Check, Command, Copy, Loader2, Mic, MicOff, Sparkles, Terminal, Volume2, Wand2, X } from "lucide-react";
 import { apiFetch } from "../lib/api";
-import type { TabId, VoiceCommandResponse } from "../types/api";
+import type { SecurityMode, TabId, VoiceCommandResponse } from "../types/api";
 
 interface Props {
   onNavigateTab: (tab: TabId) => void;
@@ -25,7 +25,21 @@ export const OmniVoiceCapsule: React.FC<Props> = ({ onNavigateTab, onRefreshAll 
   const [loading, setLoading] = useState(false);
   const [response, setResponse] = useState<VoiceCommandResponse | null>(null);
   const [execSuccess, setExecSuccess] = useState<string | null>(null);
+  const [execCliResult, setExecCliResult] = useState<string | null>(null);
   const [speakEnabled, setSpeakEnabled] = useState(true);
+  const [showCliPreview, setShowCliPreview] = useState(false);
+
+  // Interactive Menu Spec Sheet editable form states
+  const [menuRegion, setMenuRegion] = useState("eastus");
+  const [menuResource, setMenuResource] = useState("");
+  const [menuModel, setMenuModel] = useState("gpt-6.2-sol");
+  const [menuVersion, setMenuVersion] = useState("2026-11-17");
+  const [menuDeploymentName, setMenuDeploymentName] = useState("gpt-6.2-sol");
+  const [menuSku, setMenuSku] = useState("GlobalStandard");
+  const [menuCapacityK, setMenuCapacityK] = useState(150);
+  const [menuSecMode, setMenuSecMode] = useState<SecurityMode>("entra_rbac");
+  const [menuSyncCodex, setMenuSyncCodex] = useState(false);
+  const [menuExecLive, setMenuExecLive] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
 
@@ -100,12 +114,26 @@ export const OmniVoiceCapsule: React.FC<Props> = ({ onNavigateTab, onRefreshAll 
     if (!text) return;
     setLoading(true);
     setExecSuccess(null);
+    setExecCliResult(null);
     try {
       const res = await apiFetch<VoiceCommandResponse>("/api/v1/voice/command", {
         method: "POST",
         body: JSON.stringify({ transcript: text }),
       });
       setResponse(res);
+      if (res.blueprint?.intent === "provision_foundry_deployment") {
+        const p = res.blueprint.params;
+        setMenuRegion(String(p.region || "eastus"));
+        setMenuResource(String(p.resource_name || ""));
+        setMenuModel(String(p.model_name || "gpt-6.2-sol"));
+        setMenuVersion(String(p.model_version || "2026-11-17"));
+        setMenuDeploymentName(String(p.deployment_name || p.model_name || "gpt-6.2-sol"));
+        setMenuSku(String(p.sku || "GlobalStandard"));
+        setMenuCapacityK(Number(p.capacity_tpm_k || 150));
+        setMenuSecMode((p.security_mode as SecurityMode) || "entra_rbac");
+        setMenuSyncCodex(Boolean(p.sync_codex));
+        setMenuExecLive(false);
+      }
       speakFeedback(res.spoken_reply);
       if (res.navigate_tab) {
         onNavigateTab(res.navigate_tab);
@@ -119,25 +147,57 @@ export const OmniVoiceCapsule: React.FC<Props> = ({ onNavigateTab, onRefreshAll 
     if (!response?.blueprint) return;
     setLoading(true);
     try {
-      await apiFetch("/api/v1/voice/execute-plan", {
-        method: "POST",
-        body: JSON.stringify({
-          blueprint_id: response.blueprint.id,
-          confirmed_by: "admin@contoso.com",
-        }),
-      });
-      setExecSuccess(`已执行完成：${response.blueprint.summary}`);
-      speakFeedback("蓝图已执行完成，Azure Foundry 与网关配置已同步。");
+      const isDeploy = response.blueprint.intent === "provision_foundry_deployment";
+      const matchedRes = response.menu_options?.resources.find((r) => r.name === menuResource);
+      const overrideParams = isDeploy
+        ? {
+            region: menuRegion,
+            resource_name: menuResource || `foundry-${menuRegion}-prod`,
+            resource_group: matchedRes?.resource_group || undefined,
+            subscription_id: matchedRes?.subscription_id || undefined,
+            model_name: menuModel,
+            model_version: menuVersion,
+            deployment_name: menuDeploymentName || menuModel,
+            sku: menuSku,
+            capacity_tpm_k: menuCapacityK,
+            security_mode: menuSecMode,
+            sync_codex: menuSyncCodex,
+            execute_live_azure: menuExecLive,
+          }
+        : undefined;
+
+      const execRes = await apiFetch<{ deployment?: { equivalent_az_cli?: string; region?: string; deployment_name?: string; resource_name?: string } }>(
+        "/api/v1/voice/execute-plan",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            blueprint_id: response.blueprint.id,
+            confirmed_by: "admin@contoso.com",
+            override_params: overrideParams,
+          }),
+        }
+      );
+      if (isDeploy && execRes.deployment) {
+        setExecSuccess(
+          `已完成创建：${execRes.deployment.region} / ${execRes.deployment.resource_name} → ${execRes.deployment.deployment_name} (${menuCapacityK}K TPM)`
+        );
+        setExecCliResult(execRes.deployment.equivalent_az_cli || null);
+      } else {
+        setExecSuccess(`已执行完成：${response.blueprint.summary}`);
+      }
+      speakFeedback("已按菜单参数执行完成，Azure Foundry 与网关配置已同步。");
       setResponse(null);
       setQuery("");
       await onRefreshAll();
+    } catch (err) {
+      setExecSuccess(`执行提示：${(err as Error).message}`);
     } finally {
       setLoading(false);
     }
   };
 
   const quickExamples = [
-    "在瑞典中部部署 gpt-5.4，150K TPM，同步到 Codex",
+    "帮我在美东地区创建gpt 6.242的模型。",
     "查一下各区域模型剩余 TPM 配额",
     "立刻冻结 bob@contoso.com 并紧急轮换密钥",
   ];
@@ -198,32 +258,54 @@ export const OmniVoiceCapsule: React.FC<Props> = ({ onNavigateTab, onRefreshAll 
         )}
       </div>
 
-      {/* Floating Apple-Pay Style Execution Blueprint / Insight Popover */}
+      {/* Floating Apple-Style Interactive Menu Spec Sheet / Insight Popover */}
       {(response || execSuccess) && (
-        <div className="absolute left-0 right-0 top-13 z-50 rounded-2xl border border-black/[0.08] bg-white/95 p-5 shadow-2xl backdrop-blur-2xl">
+        <div className="absolute left-0 right-0 top-13 z-50 rounded-2xl border border-black/[0.08] bg-white/98 p-5 shadow-2xl backdrop-blur-2xl max-h-[82vh] overflow-y-auto">
           {execSuccess ? (
-            <div className="flex items-center justify-between text-[13px] text-emerald-700">
-              <div className="flex items-center gap-2 font-medium">
-                <span className="flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-600">
-                  <Check className="h-3.5 w-3.5" />
-                </span>
-                {execSuccess}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-[13px] text-emerald-700">
+                <div className="flex items-center gap-2 font-medium">
+                  <span className="flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-600">
+                    <Check className="h-3.5 w-3.5" />
+                  </span>
+                  {execSuccess}
+                </div>
+                <button type="button" onClick={() => setExecSuccess(null)} className="text-[#86868B] hover:text-[#1D1D1F]">
+                  <X className="h-4 w-4" />
+                </button>
               </div>
-              <button type="button" onClick={() => setExecSuccess(null)} className="text-[#86868B] hover:text-[#1D1D1F]">
-                <X className="h-4 w-4" />
-              </button>
+              {execCliResult && (
+                <div className="rounded-xl bg-[#1D1D1F] px-3 py-2 text-[11px] text-white/90 font-mono-tabular flex items-center justify-between gap-2">
+                  <span className="truncate">{execCliResult}</span>
+                  <button
+                    type="button"
+                    onClick={() => void navigator.clipboard?.writeText(execCliResult)}
+                    className="shrink-0 text-emerald-400 hover:underline inline-flex items-center gap-1"
+                  >
+                    <Copy className="h-3 w-3" /> 复制 CLI
+                  </button>
+                </div>
+              )}
             </div>
           ) : response ? (
             <div className="space-y-4">
               <div className="flex items-start justify-between gap-3">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <Sparkles className="h-4 w-4 text-[#0071E3]" />
                   <span className="text-[12px] font-semibold uppercase tracking-wider text-[#86868B]">
                     Foundry Voice Copilot · {response.risk_tier}
                   </span>
-                  {response.estimated_pricing && (
-                    <span className="rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[11px] font-mono-tabular text-[#1D1D1F]">
-                      In ${response.estimated_pricing.input_per_1m}/1M · Cache ${response.estimated_pricing.cache_read_per_1m}/1M
+                  {response.disambiguation && (
+                    <span
+                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+                        response.disambiguation.was_corrected
+                          ? "bg-amber-500/15 text-amber-800"
+                          : "bg-emerald-500/15 text-emerald-700"
+                      }`}
+                    >
+                      {response.disambiguation.was_corrected
+                        ? `AI 语义纠偏 (${Math.round(response.disambiguation.confidence * 100)}%)`
+                        : "目录精准匹配"}
                     </span>
                   )}
                 </div>
@@ -242,9 +324,225 @@ export const OmniVoiceCapsule: React.FC<Props> = ({ onNavigateTab, onRefreshAll 
                 </div>
               </div>
 
-              <p className="text-[14px] leading-relaxed text-[#1D1D1F]">{response.spoken_reply}</p>
+              {/* AI Disambiguation Highlight Banner */}
+              {response.disambiguation?.was_corrected && (
+                <div className="rounded-xl border border-amber-500/25 bg-amber-50/70 p-3 space-y-2">
+                  <div className="flex items-center gap-1.5 text-[12px] font-semibold text-amber-900">
+                    <Wand2 className="h-3.5 w-3.5 text-amber-600" />
+                    <span>
+                      识别原词 <code className="rounded bg-white px-1.5 py-0.5 font-mono-tabular">{response.disambiguation.raw_model_mention}</code> → 已结合目录纠偏为{" "}
+                      <code className="rounded bg-white px-1.5 py-0.5 font-mono-tabular text-[#0071E3]">{menuModel}</code>
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="text-amber-800/80">音近候选秒切：</span>
+                    {response.disambiguation.alternatives.map((alt) => (
+                      <button
+                        key={alt}
+                        type="button"
+                        onClick={() => {
+                          setMenuModel(alt);
+                          setMenuDeploymentName(alt);
+                          const mInfo = response.menu_options?.models.find((m) => m.model_name === alt);
+                          if (mInfo?.versions?.[0]) setMenuVersion(mInfo.versions[0]);
+                        }}
+                        className={`rounded-full px-2.5 py-0.5 font-mono-tabular transition ${
+                          menuModel === alt
+                            ? "bg-[#1D1D1F] text-white"
+                            : "bg-white text-[#1D1D1F] border border-black/10 hover:bg-black/5"
+                        }`}
+                      >
+                        {alt}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
-              {response.blueprint && (
+              {!response.disambiguation?.was_corrected && (
+                <p className="text-[14px] leading-relaxed text-[#1D1D1F]">{response.spoken_reply}</p>
+              )}
+
+              {/* Interactive Editable Menu Spec Sheet for Model Provisioning */}
+              {response.blueprint?.intent === "provision_foundry_deployment" && response.menu_options ? (
+                <div className="rounded-2xl border border-black/[0.07] bg-[#F5F5F7]/75 p-4 space-y-3.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[13px] font-semibold text-[#1D1D1F]">菜单式创建确认单（可下拉修改任意项）</span>
+                    {response.estimated_pricing && (
+                      <span className="text-[11px] font-mono-tabular text-[#515154]">
+                        In ${response.estimated_pricing.input_per_1m}/1M · Cache ${response.estimated_pricing.cache_read_per_1m}/1M
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 text-[12px]">
+                    <div>
+                      <label className="block text-[11px] text-[#86868B] mb-1">1. 部署区域 (Region)</label>
+                      <select
+                        value={menuRegion}
+                        onChange={(e) => {
+                          const reg = e.target.value;
+                          setMenuRegion(reg);
+                          const resInReg = response.menu_options?.resources.find((r) => r.region === reg);
+                          if (resInReg) setMenuResource(resInReg.name);
+                        }}
+                        className="w-full rounded-xl border border-black/10 bg-white px-3 py-2 font-mono-tabular"
+                      >
+                        {response.menu_options.regions.map((reg) => (
+                          <option key={reg} value={reg}>{reg}</option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] text-[#86868B] mb-1">2. 目标 Foundry 资源 / Project</label>
+                      <select
+                        value={menuResource}
+                        onChange={(e) => {
+                          setMenuResource(e.target.value);
+                          const r = response.menu_options?.resources.find((x) => x.name === e.target.value);
+                          if (r) setMenuRegion(r.region);
+                        }}
+                        className="w-full rounded-xl border border-black/10 bg-white px-3 py-2 font-mono-tabular"
+                      >
+                        {response.menu_options.resources.map((r) => {
+                          const proj = response.menu_options?.projects.find((p) => p.resource_name === r.name);
+                          return (
+                            <option key={r.name} value={r.name}>
+                              {r.name} ({r.region}{proj ? ` · ${proj.project_name}` : ""})
+                            </option>
+                          );
+                        })}
+                        <option value={`foundry-${menuRegion}-new`}>+ 新建资源 (foundry-{menuRegion}-new)</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] text-[#86868B] mb-1">3. 目标模型 (Foundry Catalog)</label>
+                      <select
+                        value={menuModel}
+                        onChange={(e) => {
+                          const m = e.target.value;
+                          setMenuModel(m);
+                          setMenuDeploymentName(m);
+                          const mInfo = response.menu_options?.models.find((x) => x.model_name === m);
+                          if (mInfo?.versions?.[0]) setMenuVersion(mInfo.versions[0]);
+                        }}
+                        className="w-full rounded-xl border border-black/10 bg-white px-3 py-2 font-mono-tabular font-medium text-[#0071E3]"
+                      >
+                        {response.menu_options.models.map((m) => (
+                          <option key={m.model_name} value={m.model_name}>
+                            {m.model_name} ({m.versions[0] || "latest"})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[11px] text-[#86868B] mb-1">4. 部署 SKU</label>
+                        <select
+                          value={menuSku}
+                          onChange={(e) => setMenuSku(e.target.value)}
+                          className="w-full rounded-xl border border-black/10 bg-white px-2.5 py-2 text-[11px]"
+                        >
+                          {response.menu_options.skus.map((s) => (
+                            <option key={s} value={s}>{s}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-[#86868B] mb-1">Deployment 名</label>
+                        <input
+                          value={menuDeploymentName}
+                          onChange={(e) => setMenuDeploymentName(e.target.value)}
+                          className="w-full rounded-xl border border-black/10 bg-white px-2.5 py-2 font-mono-tabular text-[11px]"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Capacity Preset Pills */}
+                  <div>
+                    <div className="flex items-center justify-between text-[11px] text-[#86868B] mb-1.5">
+                      <span>5. 选择 TPM 容量档位</span>
+                      <span className="font-mono-tabular font-semibold text-[#1D1D1F]">{menuCapacityK}K TPM ({menuCapacityK * 6} RPM)</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {response.menu_options.capacity_presets.map((cap) => (
+                        <button
+                          key={cap}
+                          type="button"
+                          onClick={() => setMenuCapacityK(cap)}
+                          className={`rounded-full px-3 py-1 text-[11px] font-mono-tabular transition ${
+                            menuCapacityK === cap ? "bg-[#1D1D1F] text-white" : "bg-white border border-black/10 text-[#515154]"
+                          }`}
+                        >
+                          {cap}K
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 items-center pt-1">
+                    <select
+                      value={menuSecMode}
+                      onChange={(e) => setMenuSecMode(e.target.value as SecurityMode)}
+                      className="rounded-xl border border-black/10 bg-white px-3 py-1.5 text-[12px]"
+                    >
+                      {response.menu_options.security_modes.map((sm) => (
+                        <option key={sm.value} value={sm.value}>{sm.label}</option>
+                      ))}
+                    </select>
+
+                    <div className="flex flex-col gap-1 text-[11px] text-[#515154]">
+                      <label className="flex items-center gap-1.5">
+                        <input type="checkbox" checked={menuSyncCodex} onChange={(e) => setMenuSyncCodex(e.target.checked)} />
+                        同步更新受管 Codex 默认模型
+                      </label>
+                      {response.menu_options.can_execute_live_azure && (
+                        <label className="flex items-center gap-1.5 text-[#0071E3] font-medium">
+                          <input type="checkbox" checked={menuExecLive} onChange={(e) => setMenuExecLive(e.target.checked)} />
+                          同步调用真实 Azure CLI / ARM 创建云端部署
+                        </label>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Equivalent Azure CLI Transparency Drawer */}
+                  <div>
+                    <button
+                      type="button"
+                      onClick={() => setShowCliPreview(!showCliPreview)}
+                      className="inline-flex items-center gap-1 text-[11px] font-mono-tabular text-[#515154] hover:text-[#1D1D1F]"
+                    >
+                      <Terminal className="h-3 w-3" /> {showCliPreview ? "收起等效 Azure CLI 命令" : ">_ 查看等效 Azure CLI 命令"}
+                    </button>
+                    {showCliPreview && (
+                      <pre className="mt-1.5 rounded-xl bg-[#1D1D1F] p-3 text-[11px] text-white/90 font-mono-tabular overflow-x-auto">
+                        {`az cognitiveservices account deployment create -n ${menuResource || "foundry-prod"} --deployment-name ${menuDeploymentName} --model-name ${menuModel} --model-version ${menuVersion} --model-format OpenAI --sku-name ${menuSku} --sku-capacity ${menuCapacityK}`}
+                      </pre>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-end gap-2.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setResponse(null)}
+                      className="rounded-full px-3.5 py-1.5 text-[12px] font-medium text-[#515154] hover:bg-black/5"
+                    >
+                      取消 (Esc)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void confirmBlueprint()}
+                      className="rounded-full bg-[#1D1D1F] px-5 py-1.5 text-[12px] font-medium text-white shadow-sm hover:bg-black"
+                    >
+                      确认按菜单参数创建
+                    </button>
+                  </div>
+                </div>
+              ) : response.blueprint ? (
                 <div
                   className={`rounded-xl border p-4 space-y-2.5 ${
                     response.risk_tier === "L2_CRITICAL"
@@ -286,7 +584,7 @@ export const OmniVoiceCapsule: React.FC<Props> = ({ onNavigateTab, onRefreshAll 
                     </button>
                   </div>
                 </div>
-              )}
+              ) : null}
 
               {!response.blueprint && (
                 <div className="flex flex-wrap items-center gap-1.5 pt-1">

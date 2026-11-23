@@ -16,22 +16,9 @@ export const LiveLedgerView: React.FC<{
   const filtered = entries.filter((e) => !filterRegion || e.region === filterRegion);
 
   const simulateNormalCall = async () => {
-    const activeP = principals.find((p) => p.status === "active") || principals[0];
-    if (!activeP) return;
     setSimulating(true);
     try {
-      await apiFetch("/v1/responses", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${activeP.virtual_key}`,
-          "X-Forwarded-For": "103.21.244.18",
-          "User-Agent": "codex-cli/1.0.28",
-        },
-        body: JSON.stringify({
-          model: activeP.allowed_models[0] || "gpt-5.4",
-          input: "Analyze Azure Foundry telemetry and optimize prompt caching efficiency.",
-        }),
-      });
+      await apiFetch("/api/v1/ledger/simulate?scenario=normal", { method: "POST" });
       await onRefresh();
     } finally {
       setSimulating(false);
@@ -39,26 +26,9 @@ export const LiveLedgerView: React.FC<{
   };
 
   const simulateTheftAttack = async () => {
-    const bob = principals.find((p) => p.email.startsWith("bob")) || principals[0];
-    if (!bob) return;
     setSimulating(true);
     try {
-      const attackIps = ["103.21.11.8", "185.44.91.2", "45.90.12.77"];
-      for (const ip of attackIps) {
-        await fetch("/v1/responses", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bob.virtual_key}`,
-            "X-Forwarded-For": ip,
-            "User-Agent": "curl/8.7.1-stolen-token",
-          },
-          body: JSON.stringify({
-            model: bob.allowed_models[0] || "gpt-4.1-mini",
-            input: "High frequency token scraping attempt",
-          }),
-        });
-      }
+      await apiFetch("/api/v1/ledger/simulate?scenario=theft", { method: "POST" });
       await onRefresh();
     } finally {
       setSimulating(false);

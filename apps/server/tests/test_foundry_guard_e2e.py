@@ -375,3 +375,160 @@ def test_gateway_bootstrap_api_and_codex_profile_endpoint(client: TestClient) ->
     assert spa.status_code == 200
     assert "Foundry Guard" in spa.text
 
+
+def test_voice_ai_disambiguation_gpt_6_242_and_menu_override(client: TestClient) -> None:
+    """Regression test for noisy voice ASR: '帮我在美东地区创建gpt 6.242的模型。' -> 'gpt-6.2-sol' + editable menu execution."""
+    cmd_resp = client.post(
+        "/api/v1/voice/command",
+        json={"transcript": "帮我在美东地区创建gpt 6.242的模型。"},
+    )
+    assert cmd_resp.status_code == 200
+    payload = cmd_resp.json()
+    assert payload["risk_tier"] == "L1_MUTATE"
+    assert payload["disambiguation"]["was_corrected"] is True
+    assert "6.242" in payload["disambiguation"]["raw_model_mention"]
+    assert payload["disambiguation"]["selected_model"] == "gpt-6.2-sol"
+    assert "gpt-6.2-astra" in payload["disambiguation"]["alternatives"]
+    assert len(payload["menu_options"]["models"]) >= 10
+
+    # User modifies dropdowns in Menu Spec Sheet (picks gpt-6.2-astra, eastus, 300K TPM) and confirms
+    exec_resp = client.post(
+        "/api/v1/voice/execute-plan",
+        json={
+            "blueprint_id": payload["blueprint"]["id"],
+            "confirmed_by": "eric@contoso.com",
+            "override_params": {
+                "region": "eastus",
+                "model_name": "gpt-6.2-astra",
+                "deployment_name": "gpt-6.2-astra-prod",
+                "capacity_tpm_k": 300,
+                "sku": "GlobalStandard",
+            },
+        },
+    )
+    assert exec_resp.status_code == 200
+    dep = exec_resp.json()["deployment"]
+    assert dep["model_name"] == "gpt-6.2-astra"
+    assert dep["deployment_name"] == "gpt-6.2-astra-prod"
+    assert dep["capacity_tpm_k"] == 300
+    assert "az cognitiveservices account deployment create" in dep["equivalent_az_cli"]
+
+
+def test_sha256_virtual_key_zero_plaintext_streaming_and_429_limiter(client: TestClient) -> None:
+    created = client.post(
+        "/api/v1/principals",
+        json={
+            "email": "stream-user@contoso.com",
+            "display_name": "Stream Tester",
+            "team": "Core",
+            "allowed_regions": ["eastus2"],
+            "allowed_models": ["gpt-5.4"],
+            "rpm_limit": 2,
+            "tpm_limit": 500000,
+            "daily_budget_usd": 50.0,
+        },
+    ).json()
+    vk = created["virtual_key"]
+
+    # GET /principals must NEVER expose plaintext virtual_key or virtual_key_hash
+    listed = client.get("/api/v1/principals").json()["items"]
+    target = next(p for p in listed if p["email"] == "stream-user@contoso.com")
+    assert "virtual_key" not in target
+    assert "virtual_key_hash" not in target
+
+    # Call #1: SSE Streaming /v1/responses succeeds & emits [DONE]
+    with client.stream(
+        "POST",
+        "/v1/responses",
+        headers={"Authorization": f"Bearer {vk}"},
+        json={"model": "gpt-5.4", "input": "Hello stream", "stream": True},
+    ) as s_resp:
+        assert s_resp.status_code == 200
+        body_text = "".join(s_resp.iter_text())
+        assert "[DONE]" in body_text
+
+    # Call #2 within same minute succeeds (rpm_limit=2)
+    r2 = client.post("/v1/responses", headers={"Authorization": f"Bearer {vk}"}, json={"model": "gpt-5.4", "input": "Second call"})
+    assert r2.status_code == 200
+
+    # Call #3 exceeds rpm_limit=2 -> atomic 429 rate_limit_exceeded!
+    r3 = client.post("/v1/responses", headers={"Authorization": f"Bearer {vk}"}, json={"model": "gpt-5.4", "input": "Third call"})
+    assert r3.status_code == 429
+    assert r3.json()["error"]["code"] == "rate_limit_exceeded"
+    assert "Retry-After" in r3.headers
+
+
+def test_local_5d_security_scan_diff_vault_and_fg_cli_rollback(client: TestClient, tmp_path: Path) -> None:
+    proj_dir = tmp_path / "messy-ai-project"
+    (proj_dir / ".git").mkdir(parents=True)
+    env_file = proj_dir / ".env"
+    original_env = "# Custom project comment\nAZURE_API_KEY=plain_leaked_secret_9988776655443322\nKEEP_VAR=hello\n"
+    env_file.write_text(original_env, encoding="utf-8")
+    env_file.chmod(0o644)
+
+    # 1. Read-only scan detects PLAINTEXT_SECRET_SPRAWL, GITIGNORE_MISSING, INSECURE_FILE_MODE
+    scan = client.post("/api/v1/local/scan", json={"scan_scope": "custom", "custom_path": str(proj_dir)}).json()
+    cats = {f["category"] for f in scan["findings"]}
+    assert {"PLAINTEXT_SECRET_SPRAWL", "GITIGNORE_MISSING", "INSECURE_FILE_MODE"}.issubset(cats)
+    # Masked preview must NOT leak raw secret
+    assert "99887766" not in json.dumps(scan)
+
+    # 2. Preview unified diff leaves original file untouched
+    prev = client.post(
+        "/api/v1/local/harden",
+        json={"scan_scope": "custom", "custom_path": str(proj_dir), "preview_only": True},
+    ).json()
+    assert prev["preview_only"] is True
+    assert len(prev["diffs"]) >= 2
+    assert env_file.read_text(encoding="utf-8") == original_env
+
+    # 3. Apply hardening -> creates Vault v1, writes .gitignore, tightens .env to 0600, preserves comments & KEEP_VAR
+    applied = client.post(
+        "/api/v1/local/harden",
+        json={"scan_scope": "custom", "custom_path": str(proj_dir), "preview_only": False, "commit_label": "v1 Harden"},
+    ).json()
+    ver_id = applied["version"]["version_id"]
+    assert (proj_dir / ".gitignore").exists()
+    hardened_text = env_file.read_text(encoding="utf-8")
+    assert "plain_leaked_secret" not in hardened_text
+    assert "# Custom project comment" in hardened_text
+    assert "KEEP_VAR=hello" in hardened_text
+    assert (env_file.stat().st_mode & 0o777) == 0o600
+
+    # 4. Rollback to v1 -> restores exact original bytes, 0644 mode, and removes newly added .gitignore!
+    rb = client.post("/api/v1/local/vault/rollback", json={"version_id": ver_id}).json()
+    assert rb["status"] == "rolled_back"
+    assert env_file.read_text(encoding="utf-8") == original_env
+    assert (env_file.stat().st_mode & 0o777) == 0o644
+    assert not (proj_dir / ".gitignore").exists()
+
+    # 5. Also verify standalone `fg-cli disambiguate` CLI entrypoint
+    cli_proc = subprocess.run(
+        [sys.executable, "-m", "foundry_guard.cli", "--state-dir", str(tmp_path / "cli-state"), "disambiguate", "帮我在美东地区创建gpt 6.242的模型。"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    cli_out = json.loads(cli_proc.stdout)
+    assert cli_out["selected_model"] == "gpt-6.2-sol"
+
+
+def test_optional_az_cli_installer_and_pricing_api(client: TestClient) -> None:
+    az_dry = client.post("/api/v1/settings/az-cli/install", json={"method": "auto", "dry_run": True})
+    assert az_dry.status_code == 200
+    assert az_dry.json()["status"] == "dry_run_ready"
+
+    up_price = client.put(
+        "/api/v1/pricing",
+        json={
+            "model_name": "gpt-6.2-sol",
+            "input_per_1m": 3.2,
+            "cache_read_per_1m": 0.32,
+            "cache_write_per_1m": 3.2,
+            "output_per_1m": 12.8,
+        },
+    )
+    assert up_price.status_code == 200
+    prices = client.get("/api/v1/pricing").json()["items"]
+    assert any(p["model_name"] == "gpt-6.2-sol" and p["input_per_1m"] == 3.2 for p in prices)
+

@@ -373,12 +373,26 @@ if [[ "$DRY_RUN" == "true" ]]; then
   exit 0
 fi
 
-# Install Docker automatically on Ubuntu/Debian if missing
+# Install Docker automatically on Ubuntu/Debian or CentOS/RHEL/Rocky if missing
 if [[ "$DOCKER_RUNNING" != "true" && "$OS_FAMILY" == "linux" ]]; then
   if command -v apt-get >/dev/null 2>&1; then
     log_step "Step 4/5 Installing Docker Engine on Ubuntu/Debian..."
     sudo apt-get update -qq
     sudo apt-get install -y -qq ca-certificates curl docker.io docker-compose-v2
+    sudo systemctl enable --now docker
+    DOCKER_RUNNING="true"
+  elif command -v dnf >/dev/null 2>&1; then
+    log_step "Step 4/5 Installing Docker Engine on CentOS/RHEL/Rocky via dnf..."
+    sudo dnf -y install dnf-plugins-core ca-certificates curl
+    sudo dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo || true
+    sudo dnf -y install docker-ce docker-ce-cli containerd.io docker-compose-plugin
+    sudo systemctl enable --now docker
+    DOCKER_RUNNING="true"
+  elif command -v yum >/dev/null 2>&1; then
+    log_step "Step 4/5 Installing Docker Engine on CentOS/RHEL via yum..."
+    sudo yum install -y yum-utils ca-certificates curl
+    sudo yum-config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo || true
+    sudo yum install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
     sudo systemctl enable --now docker
     DOCKER_RUNNING="true"
   fi

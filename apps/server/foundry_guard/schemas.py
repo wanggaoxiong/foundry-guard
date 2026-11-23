@@ -7,6 +7,42 @@ from pydantic import BaseModel, Field
 SecurityMode = Literal["entra_rbac", "key_vault", "auto_rotation"]
 GatewayEngine = Literal["litellm", "newapi"]
 RiskTier = Literal["L0_READ", "L1_MUTATE", "L2_CRITICAL"]
+WorkspaceMode = Literal["azure_live", "demo_sandbox"]
+AzureAuthMethod = Literal["az_cli", "service_principal", "bearer_token"]
+
+
+class AuthLoginRequest(BaseModel):
+    email: str = "admin@contoso.com"
+    passcode: str = ""
+    role: Literal["admin", "member"] = "admin"
+
+
+class ConnectionSettingsUpdate(BaseModel):
+    workspace_mode: WorkspaceMode = "azure_live"
+    auth_method: AzureAuthMethod = "az_cli"
+    tenant_id: str = ""
+    client_id: str = ""
+    client_secret: str = ""
+    bearer_token: str = ""
+    selected_subscriptions: list[str] = Field(default_factory=list)
+    prefer_az_cli_mutations: bool = True
+    brain_resource_name: str = ""
+    brain_deployment: str = ""
+    realtime_resource_name: str = ""
+    realtime_deployment: str = ""
+
+
+class AzCliInstallRequest(BaseModel):
+    method: Literal["auto", "brew", "venv", "apt", "dnf", "winget"] = "auto"
+    dry_run: bool = False
+
+
+class PricingUpsertRequest(BaseModel):
+    model_name: str
+    input_per_1m: float = Field(ge=0.0)
+    cache_read_per_1m: float = Field(ge=0.0)
+    cache_write_per_1m: float = Field(ge=0.0)
+    output_per_1m: float = Field(ge=0.0)
 
 
 class SecurityModeUpdateRequest(BaseModel):
@@ -15,26 +51,33 @@ class SecurityModeUpdateRequest(BaseModel):
     key_vault_name: str | None = None
     token_renewal_minutes: int = Field(default=45, ge=5, le=59)
     rotation_interval_days: int = Field(default=14, ge=1, le=90)
+    execute_live_azure: bool = False
 
 
 class DeploymentCreateRequest(BaseModel):
+    subscription_id: str | None = None
+    resource_group: str | None = None
     resource_id: str | None = None
     resource_name: str = "foundry-core-prod"
-    region: str = "swedencentral"
+    project_name: str | None = None
+    region: str = "eastus"
     deployment_name: str
     model_name: str
-    model_version: str = "2026-05-01"
+    model_version: str = ""
+    model_format: str = "OpenAI"
     sku: str = "GlobalStandard"
-    capacity_tpm_k: int = Field(default=150, ge=1, le=5000, description="Allocated TPM in thousands (e.g. 150 = 150K TPM)")
+    capacity_tpm_k: int = Field(default=150, ge=1, le=10000, description="Allocated TPM in thousands")
     security_mode: SecurityMode = "entra_rbac"
     enable_diagnostics: bool = True
     sync_gateway: bool = True
     sync_codex: bool = False
     set_as_voice_brain: bool = False
+    execute_live_azure: bool = False
 
 
 class DeploymentScaleRequest(BaseModel):
-    capacity_tpm_k: int = Field(ge=1, le=5000)
+    capacity_tpm_k: int = Field(ge=1, le=10000)
+    execute_live_azure: bool = False
 
 
 class PrincipalCreateRequest(BaseModel):
@@ -43,10 +86,10 @@ class PrincipalCreateRequest(BaseModel):
     team: str = "Engineering"
     role: str = "developer"
     auth_mode: SecurityMode = "entra_rbac"
-    allowed_regions: list[str] = Field(default_factory=lambda: ["eastus2", "swedencentral"])
-    allowed_models: list[str] = Field(default_factory=lambda: ["gpt-5.4", "gpt-4.1-mini"])
-    rpm_limit: int = Field(default=60, ge=1, le=10000)
-    tpm_limit: int = Field(default=120000, ge=1000, le=50000000)
+    allowed_regions: list[str] = Field(default_factory=lambda: ["eastus", "eastus2", "swedencentral"])
+    allowed_models: list[str] = Field(default_factory=lambda: ["gpt-5.4", "gpt-6.2-sol", "gpt-4.1-mini"])
+    rpm_limit: int = Field(default=60, ge=1, le=50000)
+    tpm_limit: int = Field(default=120000, ge=1000, le=100000000)
     daily_budget_usd: float = Field(default=25.0, ge=0.5, le=100000.0)
     allowed_ips: list[str] = Field(default_factory=list)
 
@@ -54,9 +97,9 @@ class PrincipalCreateRequest(BaseModel):
 class PrincipalPatchRequest(BaseModel):
     allowed_regions: list[str] | None = None
     allowed_models: list[str] | None = None
-    rpm_limit: int | None = Field(default=None, ge=1, le=10000)
-    tpm_limit: int | None = Field(default=None, ge=1000, le=50000000)
-    daily_budget_usd: float | None = Field(default=None, ge=0.5, le=100000.0)
+    rpm_limit: int | None = Field(default=None, ge=1, le=50000)
+    tpm_limit: int | None = Field(default=None, ge=1000, le=100000000)
+    daily_budget_usd: int | float | None = Field(default=None, ge=0.5, le=100000.0)
     status: Literal["active", "frozen"] | None = None
     auth_mode: SecurityMode | None = None
 
@@ -131,3 +174,22 @@ class VoiceCommandRequest(BaseModel):
 class BlueprintExecuteRequest(BaseModel):
     blueprint_id: str
     confirmed_by: str = "admin@contoso.com"
+    override_params: dict[str, Any] | None = None
+
+
+class LocalScanRequest(BaseModel):
+    scan_scope: Literal["sandbox", "user_home", "custom"] = "user_home"
+    custom_path: str | None = None
+
+
+class LocalHardenRequest(BaseModel):
+    scan_scope: Literal["sandbox", "user_home", "custom"] = "sandbox"
+    custom_path: str | None = None
+    finding_ids: list[str] = Field(default_factory=list)
+    preview_only: bool = True
+    commit_label: str = "Security Hardening & Secret Convergence"
+
+
+class VaultRollbackRequest(BaseModel):
+    version_id: str
+    file_path: str | None = None

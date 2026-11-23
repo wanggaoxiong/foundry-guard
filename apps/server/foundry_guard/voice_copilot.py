@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import re
@@ -17,45 +18,72 @@ from .security_and_azure import AzureFoundryControlEngine
 
 CLOUD_OPS_TRANSCRIPTION_PROMPT = (
     "Azure Foundry, Microsoft Entra ID, RBAC, Key Vault, GlobalStandard, DataZoneStandard, "
-    "TPM, RPM, eastus2, swedencentral, westus3, japaneast, gpt-5.4, gpt-4.1-mini, "
-    "gpt-realtime, claude-sonnet-4.5, deepseek-r1, LiteLLM, NewAPI, Codex, wire_api responses"
+    "TPM, RPM, eastus, eastus2, swedencentral, westus3, japaneast, gpt-6.2-sol, gpt-6.2-astra, "
+    "gpt-6.1-sol, gpt-5.6-sol, gpt-5.4, gpt-5.4-mini, gpt-5.3-codex, gpt-realtime-2.1, "
+    "DeepSeek-V4-Pro, claude-sonnet-4.5, LiteLLM, NewAPI, Codex"
 )
 
 REGION_ALIASES = {
-    "瑞典": "swedencentral",
     "瑞典中部": "swedencentral",
-    "sweden": "swedencentral",
+    "瑞典": "swedencentral",
     "swedencentral": "swedencentral",
-    "美东": "eastus2",
-    "东美": "eastus2",
-    "东美二": "eastus2",
+    "sweden": "swedencentral",
     "美东二": "eastus2",
-    "eastus": "eastus2",
+    "东美二": "eastus2",
     "eastus2": "eastus2",
+    "east us 2": "eastus2",
+    "美东一": "eastus",
+    "东美一": "eastus",
+    "eastus": "eastus",
+    "east us": "eastus",
+    "美东": "eastus_auto",
+    "东美": "eastus_auto",
     "美西": "westus3",
     "西美": "westus3",
-    "westus": "westus3",
     "westus3": "westus3",
+    "westus": "westus3",
     "日本": "japaneast",
     "东京": "japaneast",
     "japaneast": "japaneast",
 }
 
-MODEL_ALIASES = [
-    ("gpt-5.4", ["gpt-5.4", "gpt5.4", "gpt 5.4", "5.4"]),
-    ("gpt-4.1-mini", ["gpt-4.1-mini", "4.1-mini", "4.1 mini", "mini"]),
-    ("gpt-realtime", ["gpt-realtime", "realtime", "语音模型", "实时语音"]),
-    ("claude-sonnet-4.5", ["claude-sonnet-4.5", "claude", "sonnet"]),
-    ("deepseek-r1", ["deepseek-r1", "deepseek", "r1"]),
-]
+
+def _phonetic_normalize(raw: str) -> str:
+    s = raw.lower().strip()
+    # Handle common Mandarin-English ASR homophones (e.g. "gpt 6.242" -> "gpt-6.2-sol", "gpt 40" -> "gpt-4o")
+    s = re.sub(r"(\d+\.\d+)\s*42\b", r"\1-sol", s)
+    s = re.sub(r"(\d+)\s*点\s*(\d+)", r"\1.\2", s)
+    s = s.replace("四二", "-sol").replace("索尔", "-sol").replace("soul", "sol")
+    s = s.replace("阿斯特拉", "-astra").replace("迷你", "-mini").replace("米妮", "-mini")
+    s = s.replace("瑞尔泰姆", "-realtime").replace("实时语音", "gpt-realtime")
+    s = re.sub(r"\bgpt\s*40\b", "gpt-4o", s)
+    s = re.sub(r"[\s_]+", "-", s)
+    s = re.sub(r"-+", "-", s)
+    return s
+
+
+def _extract_raw_model_phrase(text: str) -> str:
+    # Capture phrases like "gpt 6.242", "gpt-6.2-sol", "claude 4.5", "deepseek v4"
+    patterns = [
+        r"((?:gpt|claude|deepseek|qwen|llama|o1|o3|o4)[\s\-_a-zA-Z0-9\.]{1,24})",
+        r"创建\s*([a-zA-Z0-9\.\-_ ]{2,24}?)\s*(?:的)?模型",
+        r"部署\s*(?:一个)?\s*([a-zA-Z0-9\.\-_ ]{2,24}?)\s*(?:的)?(?:模型|,|，|$)",
+    ]
+    for pat in patterns:
+        m = re.search(pat, text, re.IGNORECASE)
+        if m:
+            cleaned = re.sub(r"(的模型|模型|部署).*$", "", m.group(1)).strip(" ,，。.")
+            if cleaned:
+                return cleaned
+    return ""
 
 
 class FoundryVoiceCopilot:
     """
-    Self-hosted Voice & Natural Language AI Ops Engine powered by Azure Foundry:
-      1. Negotiates WebRTC Ephemeral Sessions for `gpt-realtime` (`POST /api/v1/voice/realtime-session`)
-      2. Classifies commands into L0_READ (instant answer) vs L1_MUTATE / L2_CRITICAL (Dry-Run Execution Blueprint)
-      3. Performs regional quota precheck before provisioning so admins never hit blind Azure quota errors.
+    Catalog-Grounded AI Disambiguation + Interactive Menu Spec Sheet Engine:
+      1. Negotiates WebRTC Ephemeral Sessions for `gpt-realtime-2.1` / `gpt-realtime`
+      2. Corrects noisy ASR model/region transcripts using customer's own Foundry Brain LLM + Phonetic Catalog Scorer
+      3. Emits a full `menu_spec` (all dropdown options pre-filled & editable) so admins confirm via menu before creation.
     """
 
     def __init__(
@@ -114,20 +142,183 @@ class FoundryVoiceCopilot:
             "message": "Using local Speech Capture + Foundry Planner (set AZURE_OPENAI_ENDPOINT & AZURE_OPENAI_API_KEY for direct WebRTC audio stream).",
         }
 
-    def _extract_region(self, text: str) -> str:
+    def _get_catalog_context(self) -> dict[str, Any]:
+        with self.db.connect() as conn:
+            resources = [dict(r) for r in conn.execute("SELECT * FROM foundry_resources ORDER BY region, name").fetchall()]
+            projects = [dict(p) for p in conn.execute("SELECT * FROM foundry_projects ORDER BY region, project_name").fetchall()]
+            cat_rows = [dict(c) for c in conn.execute("SELECT * FROM foundry_catalog ORDER BY model_name").fetchall()]
+            dep_rows = [dict(d) for d in conn.execute("SELECT DISTINCT model_name, model_version, region FROM foundry_deployments").fetchall()]
+            price_models = [r["model_name"] for r in conn.execute("SELECT model_name FROM model_pricing").fetchall()]
+
+        model_map: dict[str, dict[str, Any]] = {}
+        for c in cat_rows:
+            mn = c["model_name"]
+            entry = model_map.setdefault(
+                mn,
+                {
+                    "model_name": mn,
+                    "versions": [],
+                    "regions": [],
+                    "skus": json.loads(c.get("skus_json") or '["GlobalStandard"]'),
+                    "format": c.get("model_format", "OpenAI"),
+                },
+            )
+            if c["model_version"] not in entry["versions"]:
+                entry["versions"].append(c["model_version"])
+            if c["region"] not in entry["regions"]:
+                entry["regions"].append(c["region"])
+
+        for d in dep_rows:
+            mn = d["model_name"]
+            entry = model_map.setdefault(
+                mn,
+                {"model_name": mn, "versions": [], "regions": [], "skus": ["GlobalStandard", "DataZoneStandard"], "format": "OpenAI"},
+            )
+            if d["model_version"] and d["model_version"] not in entry["versions"]:
+                entry["versions"].append(d["model_version"])
+            if d["region"] and d["region"] not in entry["regions"]:
+                entry["regions"].append(d["region"])
+
+        for pm in price_models:
+            model_map.setdefault(
+                pm,
+                {"model_name": pm, "versions": ["latest"], "regions": ["eastus", "eastus2", "swedencentral"], "skus": ["GlobalStandard"], "format": "OpenAI"},
+            )
+
+        return {
+            "resources": resources,
+            "projects": projects,
+            "models": list(model_map.values()),
+        }
+
+    def _try_live_foundry_llm_disambiguate(self, transcript: str, candidate_models: list[str], candidate_regions: list[str]) -> dict[str, Any] | None:
+        """Calls customer's own configured Azure Foundry Brain model to disambiguate noisy voice transcripts."""
+        cfg = self.db.get_setting("connection_settings")
+        if cfg.get("workspace_mode") == "demo_sandbox" or self.azure_engine.mode == "twin":
+            return None
+        brain_res_name = cfg.get("brain_resource_name")
+        brain_dep = cfg.get("brain_deployment")
+        if not brain_res_name or not brain_dep:
+            return None
+        token = self.azure_engine.get_cognitive_bearer_token()
+        if not token:
+            return None
+
+        with self.db.connect() as conn:
+            res = conn.execute("SELECT endpoint FROM foundry_resources WHERE name = ?", (brain_res_name,)).fetchone()
+        if not res or not res["endpoint"]:
+            return None
+
+        endpoint = str(res["endpoint"]).rstrip("/")
+        sys_prompt = (
+            "You are an Azure Foundry cloud-ops voice disambiguator. "
+            "Given a noisy ASR transcript in Chinese/English, map the intended model STRICTLY to one of the valid catalog models: "
+            f"{candidate_models}, and region STRICTLY to one of {candidate_regions}. "
+            "Note ASR homophones like '42' or '四二' often mean 'sol' (e.g. 'gpt 6.242' -> 'gpt-6.2-sol'). "
+            "Return JSON: {\"selected_model\": str, \"region\": str, \"confidence\": float, \"reason_zh\": str}."
+        )
+        try:
+            resp = httpx.post(
+                f"{endpoint}/openai/deployments/{brain_dep}/chat/completions?api-version=2025-04-01-preview",
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                json={
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": transcript},
+                    ],
+                    "temperature": 0.0,
+                    "max_tokens": 180,
+                    "response_format": {"type": "json_object"},
+                },
+                timeout=3.5,
+            )
+            if resp.status_code == 200:
+                parsed = json.loads(resp.json()["choices"][0]["message"]["content"])
+                if parsed.get("selected_model") in candidate_models:
+                    return parsed
+        except Exception:
+            pass
+        return None
+
+    def disambiguate_model_and_region(self, text: str) -> dict[str, Any]:
+        ctx = self._get_catalog_context()
+        candidate_models = [m["model_name"] for m in ctx["models"]] or ["gpt-6.2-sol", "gpt-5.4", "gpt-4.1-mini"]
+        resource_regions = sorted({r["region"] for r in ctx["resources"]} | {"eastus", "eastus2", "swedencentral", "westus3", "japaneast"})
+
+        # 1. Region extraction (handling "美东" smartly between eastus and eastus2)
         lower = text.lower()
+        detected_region = "swedencentral"
         for alias, canonical in sorted(REGION_ALIASES.items(), key=lambda x: -len(x[0])):
             if alias in lower:
-                return canonical
-        return "swedencentral"
+                if canonical == "eastus_auto":
+                    has_eastus = any(r["region"] == "eastus" for r in ctx["resources"])
+                    has_eastus2 = any(r["region"] == "eastus2" for r in ctx["resources"])
+                    detected_region = "eastus" if has_eastus else ("eastus2" if has_eastus2 else "eastus")
+                else:
+                    detected_region = canonical
+                break
 
-    def _extract_model(self, text: str) -> str:
-        lower = text.lower()
-        for canonical, aliases in MODEL_ALIASES:
-            for a in aliases:
-                if a in lower:
-                    return canonical
-        return "gpt-5.4"
+        # 2. Extract raw spoken model phrase & run Phonetic + Catalog Fuzzy Scorer
+        raw_phrase = _extract_raw_model_phrase(text)
+        norm_phrase = _phonetic_normalize(raw_phrase or text)
+
+        scored: list[tuple[float, str]] = []
+        ver_nums = re.findall(r"\d+(?:\.\d+)?", norm_phrase)
+        primary_ver = ver_nums[0] if ver_nums else ""
+
+        for cand in candidate_models:
+            c_low = cand.lower()
+            if c_low in lower.replace(" ", "-"):
+                score = 1.0
+            elif c_low == norm_phrase or c_low in norm_phrase:
+                score = 0.96
+            else:
+                base_sim = difflib.SequenceMatcher(None, norm_phrase, c_low).ratio()
+                # Boost when major.minor version matches (e.g. "6.2" in "gpt 6.242" -> boosts gpt-6.2-sol & gpt-6.2-astra)
+                ver_bonus = 0.25 if (primary_ver and primary_ver in c_low) else 0.0
+                sol_bonus = 0.12 if ("-sol" in norm_phrase and "-sol" in c_low) else 0.0
+                score = min(0.95, base_sim + ver_bonus + sol_bonus)
+            scored.append((score, cand))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        best_score, best_model = scored[0]
+        alternatives = [m for _, m in scored[:5]]
+        engine_used = "phonetic_catalog_matcher"
+        reason_zh = ""
+
+        # 3. Consult Live Self-Hosted Foundry Brain LLM when available for higher semantic accuracy
+        llm_res = self._try_live_foundry_llm_disambiguate(text, candidate_models, resource_regions)
+        if llm_res:
+            best_model = llm_res["selected_model"]
+            if llm_res.get("region") in resource_regions:
+                detected_region = llm_res["region"]
+            best_score = float(llm_res.get("confidence", 0.94))
+            reason_zh = str(llm_res.get("reason_zh") or "")
+            engine_used = "azure_foundry_brain_llm"
+            if best_model not in alternatives:
+                alternatives.insert(0, best_model)
+
+        clean_raw = raw_phrase.strip()
+        was_corrected = bool(clean_raw) and (clean_raw.lower().replace(" ", "-") != best_model.lower())
+        if was_corrected and not reason_zh:
+            reason_zh = (
+                f"原识别词「{clean_raw}」不在当前 Azure Foundry 模型目录中；"
+                f"结合版本号与语音谐音特征已智能纠偏为「{best_model}」，请在下方下拉菜单确认或切换。"
+            )
+        elif not reason_zh:
+            reason_zh = f"已匹配目录模型「{best_model}」，可在下方菜单核对参数后确认创建。"
+
+        return {
+            "raw_model_mention": clean_raw or best_model,
+            "selected_model": best_model,
+            "detected_region": detected_region,
+            "was_corrected": was_corrected,
+            "confidence": round(best_score, 2),
+            "engine": engine_used,
+            "reason": reason_zh,
+            "alternatives": alternatives,
+            "catalog_context": ctx,
+        }
 
     def _extract_capacity_k(self, text: str) -> int:
         m = re.search(r"(\d+)\s*[kK千]", text)
@@ -147,18 +338,21 @@ class FoundryVoiceCopilot:
             email_match = re.search(r"[\w\.-]+@[\w\.-]+", text)
             target_email = email_match.group(0) if email_match else "bob@contoso.com"
             also_rotate = any(k in lower for k in ["轮换", "重置", "rotate", "key"])
+            with self.db.connect() as conn:
+                first_res = conn.execute("SELECT id, name FROM foundry_resources LIMIT 1").fetchone()
+            target_res_id = first_res["id"] if first_res else "res-eastus2-01"
             bp_id = f"bp-{secrets.token_hex(5)}"
             params = {
                 "action": "emergency_lockdown",
                 "target_email": target_email,
                 "rotate_keys": also_rotate,
-                "resource_id": "res-eastus2-01",
+                "resource_id": target_res_id,
             }
             steps = [
                 f"立即冻结身份凭证：{target_email}（网关毫秒级拒绝后续请求）",
             ]
             if also_rotate:
-                steps.append("对生产 Foundry 资源执行双 Key (Key1/Key2) 零停机紧急轮换并写入 Key Vault")
+                steps.append("对目标 Foundry 资源执行双 Key (Key1/Key2) 零停机紧急轮换并写入 Key Vault")
             steps.append("通过 Microsoft Teams + 短信 + 邮件发送安全止损回执")
 
             summary = f"紧急冻结 {target_email}" + (" 并执行双 Key 零停机轮换" if also_rotate else "")
@@ -177,10 +371,13 @@ class FoundryVoiceCopilot:
                 },
             }
 
-        # L1 MUTATE: Create / Deploy Model in Azure Foundry
+        # L1 MUTATE: Create / Deploy Model in Azure Foundry -> AI Disambiguation + Editable Menu Spec Sheet!
         if any(k in lower for k in ["部署", "创建", "新建", "开通", "deploy", "create", "provision"]):
-            requested_region = self._extract_region(text)
-            model_name = self._extract_model(text)
+            disambig = self.disambiguate_model_and_region(text)
+            requested_region = disambig["detected_region"]
+            model_name = disambig["selected_model"]
+            ctx = disambig["catalog_context"]
+
             capacity_k = self._extract_capacity_k(text)
             sec_mode = "entra_rbac"
             if "key vault" in lower or "密钥库" in lower:
@@ -195,40 +392,109 @@ class FoundryVoiceCopilot:
             if not quota_check["sufficient"] and quota_check["recommended_region"]:
                 switched_note = f"（注：{requested_region} 剩余配额仅 {quota_check['available_tpm_k']}K，已自动优选配额充足的 {effective_region}）"
 
+            # Match preferred resource & project in effective_region
+            matching_res = next(
+                (r for r in ctx["resources"] if r["region"] == effective_region),
+                ctx["resources"][0] if ctx["resources"] else None,
+            )
+            default_res_name = matching_res["name"] if matching_res else f"foundry-{effective_region}-prod"
+            default_rg = matching_res["resource_group"] if matching_res else f"rg-ai-{effective_region}"
+            default_sub = matching_res["subscription_id"] if matching_res else ""
+            matching_proj = next((p for p in ctx["projects"] if p["resource_name"] == default_res_name), None)
+
+            model_meta = next((m for m in ctx["models"] if m["model_name"] == model_name), None)
+            default_ver = (model_meta["versions"][0] if model_meta and model_meta["versions"] else "2026-11-17")
+            conn_cfg = self.db.get_setting("connection_settings")
+            is_live_mode = conn_cfg.get("workspace_mode") == "azure_live" and self.azure_engine.mode != "twin"
+
             in_r, cr_r, _, out_r = self.telemetry_engine.get_model_rates(model_name)
             params = {
                 "action": "provision_foundry_deployment",
+                "subscription_id": default_sub,
+                "resource_group": default_rg,
+                "resource_name": default_res_name,
+                "project_name": matching_proj["project_name"] if matching_proj else "",
                 "region": effective_region,
                 "deployment_name": model_name,
                 "model_name": model_name,
+                "model_version": default_ver,
                 "sku": "GlobalStandard",
                 "capacity_tpm_k": capacity_k,
                 "security_mode": sec_mode,
                 "enable_diagnostics": True,
                 "sync_gateway": True,
                 "sync_codex": sync_codex,
+                "execute_live_azure": False,
             }
+            equivalent_cli = (
+                f"az cognitiveservices account deployment create "
+                f"-g {default_rg} -n {default_res_name} "
+                f"--deployment-name {model_name} --model-name {model_name} "
+                f"--model-version {default_ver} --model-format OpenAI "
+                f"--sku-name GlobalStandard --sku-capacity {capacity_k}"
+            )
             steps = [
-                f"Region 配额预检通过：{effective_region} 部署 {model_name} ({capacity_k}K TPM / {capacity_k * 6} RPM) {switched_note}".strip(),
-                f"应用安全基线：启用 {sec_mode} 模式 + 自动开启 Diagnostic Settings 审计日志",
-                "自动将该模型挂载至已纳管的 LiteLLM / NewAPI 网关渠道（开启 /v1/responses 兼容）",
+                disambig["reason"],
+                f"目标定位：{effective_region} · {default_res_name} 部署 {model_name} ({capacity_k}K TPM) {switched_note}".strip(),
+                f"安全治理：启用 {sec_mode} + Diagnostic Settings 审计日志 + 同步网关渠道",
             ]
             if sync_codex:
-                steps.append(f"推送新版本配置至团队 ~/.codex/config.toml (model={model_name})")
+                steps.append(f"更新受管 Codex 默认模型版本 (model={model_name})")
 
             bp_id = f"bp-{secrets.token_hex(5)}"
-            summary = f"在 {effective_region} 创建部署 {model_name} · {capacity_k}K TPM {switched_note}".strip()
+            summary = f"在 {effective_region} ({default_res_name}) 部署 {model_name} · {capacity_k}K TPM"
             self._save_blueprint(bp_id, "L1_MUTATE", "provision_foundry_deployment", text, req.actor_email, summary, params, steps)
+
+            spoken_prefix = (
+                f"已将「{disambig['raw_model_mention']}」智能纠偏为 {model_name}。"
+                if disambig["was_corrected"]
+                else f"已识别目标模型 {model_name}。"
+            )
             return {
                 "risk_tier": "L1_MUTATE",
                 "requires_confirmation": True,
+                "disambiguation": {
+                    "raw_model_mention": disambig["raw_model_mention"],
+                    "selected_model": model_name,
+                    "was_corrected": disambig["was_corrected"],
+                    "confidence": disambig["confidence"],
+                    "engine": disambig["engine"],
+                    "reason": disambig["reason"],
+                    "alternatives": disambig["alternatives"],
+                },
+                "menu_options": {
+                    "resources": [
+                        {
+                            "name": r["name"],
+                            "region": r["region"],
+                            "resource_group": r["resource_group"],
+                            "subscription_id": r["subscription_id"],
+                        }
+                        for r in ctx["resources"]
+                    ],
+                    "projects": [
+                        {"project_name": p["project_name"], "resource_name": p["resource_name"], "region": p["region"]}
+                        for p in ctx["projects"]
+                    ],
+                    "regions": ["eastus", "eastus2", "swedencentral", "westus3", "japaneast"],
+                    "models": ctx["models"],
+                    "skus": ["GlobalStandard", "DataZoneStandard", "Standard"],
+                    "capacity_presets": [50, 100, 150, 300, 500, 1000, 2000],
+                    "security_modes": [
+                        {"value": "entra_rbac", "label": "Entra ID + RBAC (60m STS 免密续期)"},
+                        {"value": "key_vault", "label": "Azure Key Vault + Virtual Key 隔离"},
+                        {"value": "auto_rotation", "label": "双 Key 零停机自动轮换"},
+                    ],
+                    "can_execute_live_azure": is_live_mode,
+                },
+                "equivalent_az_cli": equivalent_cli,
                 "estimated_pricing": {
                     "input_per_1m": in_r,
                     "cache_read_per_1m": cr_r,
                     "output_per_1m": out_r,
                 },
                 "quota_precheck": quota_check,
-                "spoken_reply": f"已为你准备好部署蓝图：在 {effective_region} 创建 {model_name}，容量 {capacity_k}K TPM。请确认后执行。",
+                "spoken_reply": f"{spoken_prefix}请在弹出的菜单中核对区域、资源与容量后确认创建。",
                 "blueprint": {
                     "id": bp_id,
                     "risk_tier": "L1_MUTATE",
@@ -239,16 +505,16 @@ class FoundryVoiceCopilot:
                 },
             }
 
-        # L0 READ-ONLY: Quota Inquiry / Spend & Cache Savings / Caller Audit (Zero confirmation needed!)
+        # L0 READ-ONLY: Quota Inquiry / Spend & Cache Savings / Caller Audit
         pulse = self.telemetry_engine.get_pulse_summary()
         w24 = pulse["window_24h"]
         if any(k in lower for k in ["配额", "余量", "quota", "capacity", "剩多少"]):
             matrix = self.azure_engine.get_quota_matrix()
             top_avail = [f"{m['region']} {m['model_family']} 剩余 {m['available_tpm_k']}K TPM" for m in matrix[:4]]
-            answer = "当前主力可用配额：" + "；".join(top_avail) + "。"
+            answer = "当前主力可用配额：" + ("；".join(top_avail) if top_avail else "请先在连接设置中同步订阅配额") + "。"
             target_tab = "studio"
         else:
-            top_caller = pulse["top_callers"][0]["principal_email"] if pulse["top_callers"] else "暂无"
+            top_caller = pulse["top_callers"][0]["principal_email"] if pulse["top_callers"] else "暂无调用记录"
             answer = (
                 f"过去 24 小时共处理 {w24['total_requests']} 次请求，实付费用 ${w24['total_cost_usd']:.4f}，"
                 f"通过 Prompt 缓存读取命中率 {w24['cache_hit_rate_pct']}% 节省了 ${w24['cache_savings_usd']:.4f}。"
@@ -299,7 +565,12 @@ class FoundryVoiceCopilot:
                 ),
             )
 
-    def execute_blueprint(self, blueprint_id: str, confirmed_by: str) -> dict[str, Any]:
+    def execute_blueprint(
+        self,
+        blueprint_id: str,
+        confirmed_by: str,
+        override_params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         with self.db.connect() as conn:
             row = conn.execute("SELECT * FROM execution_blueprints WHERE id = ?", (blueprint_id,)).fetchone()
             if not row:
@@ -308,18 +579,27 @@ class FoundryVoiceCopilot:
                 return json.loads(row["result_json"])
             params = json.loads(row["params_json"])
 
+        if override_params:
+            params.update({k: v for k, v in override_params.items() if v is not None})
+
         if params["action"] == "provision_foundry_deployment":
             res = self.azure_engine.create_foundry_deployment(
                 DeploymentCreateRequest(
+                    subscription_id=params.get("subscription_id") or None,
+                    resource_group=params.get("resource_group") or None,
+                    resource_name=params.get("resource_name") or "foundry-core-prod",
+                    project_name=params.get("project_name") or None,
                     region=params["region"],
                     deployment_name=params["deployment_name"],
                     model_name=params["model_name"],
+                    model_version=params.get("model_version") or "",
                     sku=params.get("sku", "GlobalStandard"),
                     capacity_tpm_k=int(params["capacity_tpm_k"]),
                     security_mode=params.get("security_mode", "entra_rbac"),
                     enable_diagnostics=bool(params.get("enable_diagnostics", True)),
                     sync_gateway=bool(params.get("sync_gateway", True)),
                     sync_codex=bool(params.get("sync_codex", False)),
+                    execute_live_azure=bool(params.get("execute_live_azure", False)),
                 )
             )
             outcome = {"status": "executed", "blueprint_id": blueprint_id, "confirmed_by": confirmed_by, "deployment": res}

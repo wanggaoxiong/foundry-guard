@@ -94,10 +94,21 @@ python3 packages/codex-sync/foundry-codex-sync.py --list-backups
 python3 packages/codex-sync/foundry-codex-sync.py --rollback
 ```
 
-### 3. Entra ID 60m STS 访问令牌自动续期守护进程
+### 4. 原生终端命令行工具 `fg-cli`（免开浏览器完成本地体检、加固与紧急回滚）
 
 ```bash
-./packages/bootstrap/entra-token-daemon.sh --interval-minutes 45
+# 查看本机 OS、可选 Azure CLI 状态与本地运行中的 Foundry Local / Ollama 模型
+.venv/bin/fg-cli status
+
+# 对隔离演练沙箱执行 5 维安全体检扫描（明文 Key、.gitignore 缺失、0644 权限过宽等）
+.venv/bin/fg-cli scan --scope sandbox
+
+# 预览加固红绿 Diff（默认不修改文件；加 --apply 生成加密快照并加固）
+.venv/bin/fg-cli harden --scope sandbox
+
+# 列出多版本快照并在断网时随时一键回滚至任意版本
+.venv/bin/fg-cli vault list
+.venv/bin/fg-cli vault rollback v1
 ```
 
 ---

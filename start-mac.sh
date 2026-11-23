@@ -13,11 +13,14 @@ echo " Isolation Guarantee: Your real ~/.codex/config.toml is UNTOUCHED"
 echo " Runtime state path:  ${REPO_DIR}/.foundry-guard-data/"
 echo "================================================================"
 
-if [[ ! -f "${REPO_DIR}/apps/web/dist/index.html" ]]; then
-  echo "[1/3] Building Apple-minimalist Web Console..."
-  (cd "${REPO_DIR}/apps/web" && npm install --no-audit --no-fund && npm run build)
+if [[ ! -f "${REPO_DIR}/apps/web/dist/index.html" ]] || [[ -n "$(find "${REPO_DIR}/apps/web/src" -newer "${REPO_DIR}/apps/web/dist/index.html" 2>/dev/null | head -n 1)" ]]; then
+  echo "[1/3] Building latest Apple-minimalist Web Console v2.0..."
+  if [[ ! -d "${REPO_DIR}/apps/web/node_modules" ]]; then
+    (cd "${REPO_DIR}/apps/web" && npm install --no-audit --no-fund)
+  fi
+  (cd "${REPO_DIR}/apps/web" && npm run build)
 else
-  echo "[1/3] Web Console dist already built (run 'npm --prefix apps/web run build' to rebuild)."
+  echo "[1/3] Web Console dist is up to date."
 fi
 
 if [[ ! -x "${REPO_DIR}/.venv/bin/python" ]]; then
@@ -25,9 +28,9 @@ if [[ ! -x "${REPO_DIR}/.venv/bin/python" ]]; then
   python3 -m venv "${REPO_DIR}/.venv"
 fi
 
-echo "[2/3] Installing / verifying Foundry Guard server in .venv..."
+echo "[2/3] Installing / verifying Foundry Guard v2.0 server & fg-cli in .venv..."
 "${REPO_DIR}/.venv/bin/pip" install --quiet -e "${REPO_DIR}/apps/server[dev]"
 
 echo "[3/3] Starting Foundry Guard on http://127.0.0.1:${PORT} ..."
-exec env FG_DB_PATH="${REPO_DIR}/.foundry-guard-data/foundry_guard.db" \
+exec env FG_DB_PATH="${REPO_DIR}/.foundry-guard-data/foundry_guard_live.db" \
   "${REPO_DIR}/.venv/bin/uvicorn" foundry_guard.main:app --host 127.0.0.1 --port "${PORT}"

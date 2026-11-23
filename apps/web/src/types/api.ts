@@ -1,5 +1,14 @@
 export type SecurityMode = "entra_rbac" | "key_vault" | "auto_rotation";
-export type TabId = "pulse" | "studio" | "gateways" | "access" | "ledger" | "guardrails";
+export type WorkspaceMode = "azure_live" | "demo_sandbox";
+export type TabId =
+  | "pulse"
+  | "studio"
+  | "local"
+  | "gateways"
+  | "access"
+  | "ledger"
+  | "guardrails"
+  | "settings";
 
 export interface Watermark {
   id: string;
@@ -145,6 +154,26 @@ export interface VoiceCommandResponse {
   requires_confirmation: boolean;
   spoken_reply: string;
   navigate_tab?: TabId;
+  disambiguation?: {
+    raw_model_mention: string;
+    selected_model: string;
+    was_corrected: boolean;
+    confidence: number;
+    engine: string;
+    reason: string;
+    alternatives: string[];
+  };
+  menu_options?: {
+    resources: Array<{ name: string; region: string; resource_group: string; subscription_id: string }>;
+    projects: Array<{ project_name: string; resource_name: string; region: string }>;
+    regions: string[];
+    models: Array<{ model_name: string; versions: string[]; regions: string[]; skus: string[]; format: string }>;
+    skus: string[];
+    capacity_presets: number[];
+    security_modes: Array<{ value: SecurityMode; label: string }>;
+    can_execute_live_azure: boolean;
+  };
+  equivalent_az_cli?: string;
   estimated_pricing?: {
     input_per_1m: number;
     cache_read_per_1m: number;
@@ -158,4 +187,23 @@ export interface VoiceCommandResponse {
     params: Record<string, unknown>;
     steps: string[];
   };
+}
+
+export interface FoundryProject {
+  id: string;
+  resource_id: string;
+  resource_name: string;
+  project_name: string;
+  region: string;
+  subscription_id: string;
+  resource_group: string;
+  endpoint: string;
+}
+
+export interface PricingItem {
+  model_name: string;
+  input_per_1m: number;
+  cache_read_per_1m: number;
+  cache_write_per_1m: number;
+  output_per_1m: number;
 }

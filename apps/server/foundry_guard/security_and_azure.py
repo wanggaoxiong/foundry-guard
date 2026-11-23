@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import httpx
+
+from .az_cli_manager import AzCliManager
 from .database import Database, utc_now_iso
 from .schemas import DeploymentCreateRequest, GatewayBootstrapRequest, SecurityModeUpdateRequest
 
@@ -19,119 +26,414 @@ def _mask_secret(raw: str) -> str:
     return f"{raw[:4]}••••••••••••••••••••{raw[-4:]}"
 
 
+def _extract_rg_from_arm_id(arm_id: str) -> str:
+    m = re.search(r"/resourceGroups/([^/]+)/", arm_id, re.IGNORECASE)
+    return m.group(1) if m else "rg-azure-foundry"
+
+
 class AzureFoundryControlEngine:
     """
-    Hybrid Azure CLI / ARM + Stateful Digital Twin engine:
-    - Automatically probes live `az` CLI session when FG_AZURE_MODE in ("auto", "live").
-    - Seamlessly supports twin simulation when offline or in sandbox/testing environments.
+    Production Hybrid Azure Engine:
+    - Adaptive Credential Chain: Cached `az` CLI Token Bridge -> Pure HTTPS Service Principal -> Direct Bearer Token
+    - Full-Tree Inventory Sync: Subscriptions -> Foundry Accounts -> Foundry Projects -> Deployments -> Quotas & Catalog
+    - Emits copy-pasteable `equivalent_az_cli` on every write action & supports live ARM / `az` execution.
     """
 
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, az_manager: AzCliManager | None = None) -> None:
         self.db = db
         self.mode = os.environ.get("FG_AZURE_MODE", "auto")
         self.repo_root = Path(__file__).resolve().parents[3]
         self.bootstrap_script = self.repo_root / "packages" / "bootstrap" / "bootstrap-gateway.sh"
         self.remote_script = self.repo_root / "packages" / "bootstrap" / "remote-deploy.sh"
+        state_dir = Path(db.db_path).resolve().parent if db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
+        self.az_manager = az_manager or AzCliManager(state_dir=state_dir)
+        self._token_lock = threading.Lock()
+        self._sync_lock = threading.Lock()
+        self._token_cache: dict[str, tuple[str, float]] = {}
+        self._last_sync_ts: float = 0.0
+
+    def get_bearer_token(self, scope_resource: str = "https://management.azure.com") -> str | None:
+        if self.mode == "twin":
+            return None
+        cfg = self.db.get_setting("connection_settings")
+        if cfg.get("workspace_mode") == "demo_sandbox":
+            return None
+
+        now = time.monotonic()
+        with self._token_lock:
+            cached = self._token_cache.get(scope_resource)
+            if cached and cached[1] > now:
+                return cached[0]
+
+        auth_method = cfg.get("auth_method", "az_cli")
+        token: str | None = None
+
+        # Method 1: Service Principal Pure HTTPS (Zero az CLI dependency)
+        if auth_method == "service_principal" and cfg.get("tenant_id") and cfg.get("client_id") and cfg.get("client_secret"):
+            try:
+                resp = httpx.post(
+                    f"https://login.microsoftonline.com/{cfg['tenant_id']}/oauth2/v2.0/token",
+                    data={
+                        "grant_type": "client_credentials",
+                        "client_id": cfg["client_id"],
+                        "client_secret": cfg["client_secret"],
+                        "scope": f"{scope_resource.rstrip('/')}/.default",
+                    },
+                    timeout=8.0,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    token = data.get("access_token")
+            except Exception:
+                token = None
+
+        # Method 2: Direct Bearer Token
+        elif auth_method == "bearer_token" and cfg.get("bearer_token"):
+            token = str(cfg["bearer_token"]).strip()
+
+        # Method 3 (Default Golden Path): Borrow token once from local `az` CLI & cache for 45m
+        if not token:
+            az_bin = self.az_manager.resolve_az_binary()
+            if az_bin:
+                try:
+                    proc = subprocess.run(
+                        [az_bin, "account", "get-access-token", "--resource", scope_resource, "--output", "json"],
+                        capture_output=True,
+                        text=True,
+                        timeout=7,
+                        check=False,
+                    )
+                    if proc.returncode == 0:
+                        payload = json.loads(proc.stdout)
+                        token = payload.get("accessToken")
+                except Exception:
+                    token = None
+
+        if token:
+            with self._token_lock:
+                self._token_cache[scope_resource] = (token, now + 2700.0)
+        return token
+
+    def get_cognitive_bearer_token(self) -> str | None:
+        return self.get_bearer_token("https://cognitiveservices.azure.com")
 
     def detect_az_cli_status(self) -> dict[str, Any]:
-        if self.mode == "twin":
-            return {"az_installed": bool(shutil.which("az")), "logged_in": False, "active_mode": "digital_twin"}
-        az_bin = shutil.which("az")
-        if not az_bin:
-            return {"az_installed": False, "logged_in": False, "active_mode": "digital_twin"}
+        cfg = self.db.get_setting("connection_settings")
+        ws_mode = cfg.get("workspace_mode", "demo_sandbox" if self.mode == "twin" else "azure_live")
+        az_bin = self.az_manager.resolve_az_binary()
+        if self.mode == "twin" or ws_mode == "demo_sandbox":
+            return {
+                "az_installed": bool(az_bin),
+                "az_binary_path": az_bin,
+                "logged_in": False,
+                "workspace_mode": "demo_sandbox",
+                "active_mode": "demo_sandbox",
+            }
+
+        if az_bin:
+            try:
+                proc = subprocess.run([az_bin, "account", "show", "--output", "json"], capture_output=True, text=True, timeout=5, check=False)
+                if proc.returncode == 0:
+                    acct = json.loads(proc.stdout)
+                    return {
+                        "az_installed": True,
+                        "az_binary_path": az_bin,
+                        "logged_in": True,
+                        "workspace_mode": "azure_live",
+                        "active_mode": "azure_cli_hybrid_live",
+                        "subscription_name": acct.get("name"),
+                        "subscription_id": acct.get("id"),
+                        "tenant_id": acct.get("tenantId"),
+                        "user": (acct.get("user") or {}).get("name"),
+                    }
+            except Exception:
+                pass
+
+        # Pure HTTPS SP / Bearer fallback check
+        arm_tok = self.get_bearer_token("https://management.azure.com")
+        if arm_tok:
+            return {
+                "az_installed": bool(az_bin),
+                "az_binary_path": az_bin,
+                "logged_in": True,
+                "workspace_mode": "azure_live",
+                "active_mode": "https_rest_live",
+                "user": cfg.get("client_id") or "bearer-token-principal",
+            }
+
+        return {
+            "az_installed": bool(az_bin),
+            "az_binary_path": az_bin,
+            "logged_in": False,
+            "workspace_mode": ws_mode,
+            "active_mode": "unauthenticated_live",
+        }
+
+    def list_subscriptions(self) -> list[dict[str, Any]]:
+        status = self.detect_az_cli_status()
+        arm_token = self.get_bearer_token("https://management.azure.com")
+        default_sub_id = status.get("subscription_id", "")
+        if not arm_token:
+            return []
         try:
-            proc = subprocess.run(
-                [az_bin, "account", "show", "--output", "json"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
+            resp = httpx.get(
+                "https://management.azure.com/subscriptions?api-version=2022-12-01",
+                headers={"Authorization": f"Bearer {arm_token}"},
+                timeout=8.0,
             )
-            if proc.returncode == 0:
-                acct = json.loads(proc.stdout)
-                return {
-                    "az_installed": True,
-                    "logged_in": True,
-                    "active_mode": "azure_cli_live",
-                    "subscription_name": acct.get("name"),
-                    "subscription_id": acct.get("id"),
-                    "tenant_id": acct.get("tenantId"),
-                    "user": (acct.get("user") or {}).get("name"),
-                }
+            if resp.status_code == 200:
+                items = resp.json().get("value", [])
+                return [
+                    {
+                        "id": s["subscriptionId"],
+                        "name": s.get("displayName", s["subscriptionId"]),
+                        "state": s.get("state", "Enabled"),
+                        "is_default": s["subscriptionId"] == default_sub_id,
+                    }
+                    for s in items
+                    if s.get("state") == "Enabled"
+                ]
         except Exception:
             pass
-        return {"az_installed": True, "logged_in": False, "active_mode": "digital_twin"}
+        return []
 
-    def sync_azure_inventory(self) -> dict[str, Any]:
+    def sync_azure_inventory(self, force_refresh: bool = False) -> dict[str, Any]:
         status = self.detect_az_cli_status()
+        cfg = self.db.get_setting("connection_settings")
         discovered_live = 0
-        if status.get("logged_in") and self.mode != "twin":
-            try:
-                proc = subprocess.run(
-                    ["az", "cognitiveservices", "account", "list", "--output", "json"],
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                    check=False,
-                )
-                if proc.returncode == 0:
-                    accounts = json.loads(proc.stdout)
+        discovered_deployments = 0
+        discovered_projects = 0
+
+        with self._sync_lock:
+            now_mono = time.monotonic()
+            should_pull = (
+                status.get("logged_in")
+                and self.mode != "twin"
+                and cfg.get("workspace_mode") != "demo_sandbox"
+                and (force_refresh or (now_mono - self._last_sync_ts > 45.0))
+            )
+
+            if should_pull:
+                arm_token = self.get_bearer_token("https://management.azure.com")
+                selected_subs: list[str] = list(cfg.get("selected_subscriptions") or [])
+                if not selected_subs and status.get("subscription_id"):
+                    selected_subs = [str(status["subscription_id"])]
+
+                if arm_token and selected_subs:
+                    headers = {"Authorization": f"Bearer {arm_token}"}
                     now_iso = utc_now_iso()
-                    exp_iso = (datetime.now(timezone.utc) + timedelta(minutes=45)).replace(microsecond=0).isoformat()
+                    exp_iso = (datetime.now(timezone.utc) + timedelta(minutes=50)).replace(microsecond=0).isoformat()
+                    synced_res_rows: list[tuple[Any, ...]] = []
+                    synced_proj_rows: list[tuple[Any, ...]] = []
+                    synced_dep_rows: list[tuple[Any, ...]] = []
+                    synced_quota_rows: list[tuple[Any, ...]] = []
+                    synced_catalog_rows: list[tuple[Any, ...]] = []
+                    active_regions: set[str] = set()
+
+                    with httpx.Client(headers=headers, timeout=12.0) as http:
+                        for sub_id in selected_subs[:8]:
+                            # 1. Fetch CognitiveServices Accounts via ARM Resource Index (reliable across all RP shards)
+                            acct_resp = http.get(
+                                f"https://management.azure.com/subscriptions/{sub_id}/resources",
+                                params={"$filter": "resourceType eq 'Microsoft.CognitiveServices/accounts'", "api-version": "2021-04-01"},
+                            )
+                            accounts = acct_resp.json().get("value", []) if acct_resp.status_code == 200 else []
+                            ai_accounts = [a for a in accounts if a.get("kind") in ("AIServices", "OpenAI")]
+
+                            # 2. Fetch Foundry v2 Sub-Projects in subscription
+                            proj_resp = http.get(
+                                f"https://management.azure.com/subscriptions/{sub_id}/resources",
+                                params={"$filter": "resourceType eq 'Microsoft.CognitiveServices/accounts/projects'", "api-version": "2021-04-01"},
+                            )
+                            if proj_resp.status_code == 200:
+                                for prj in proj_resp.json().get("value", []):
+                                    full_name = prj.get("name", "")
+                                    parent_acct, _, short_proj = full_name.partition("/")
+                                    rg = _extract_rg_from_arm_id(prj.get("id", ""))
+                                    reg = prj.get("location", "eastus").lower().replace(" ", "")
+                                    synced_proj_rows.append(
+                                        (
+                                            f"proj-{parent_acct}-{short_proj or full_name}",
+                                            f"res-{parent_acct}",
+                                            parent_acct,
+                                            short_proj or full_name,
+                                            reg,
+                                            sub_id,
+                                            rg,
+                                            f"https://{parent_acct}.services.ai.azure.com/api/projects/{short_proj or full_name}",
+                                            now_iso,
+                                        )
+                                    )
+
+                            # 3. Fetch Account Properties, Deployments & Diagnostic Settings per AI account in parallel
+                            def _fetch_acct_details(acct_obj: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
+                                aid = acct_obj["id"]
+                                full_acct = http.get(f"https://management.azure.com{aid}?api-version=2023-05-01")
+                                merged_acct = full_acct.json() if full_acct.status_code == 200 else acct_obj
+                                d_res = http.get(f"https://management.azure.com{aid}/deployments?api-version=2023-05-01")
+                                deps = d_res.json().get("value", []) if d_res.status_code == 200 else []
+                                diag_res = http.get(f"https://management.azure.com{aid}/providers/microsoft.insights/diagnosticSettings?api-version=2021-05-01-preview")
+                                has_diag = bool(diag_res.json().get("value")) if diag_res.status_code == 200 else False
+                                return merged_acct, deps, has_diag
+
+                            with ThreadPoolExecutor(max_workers=6) as pool:
+                                results = list(pool.map(_fetch_acct_details, ai_accounts))
+
+                            for acct, deps, has_diag in results:
+                                name = acct["name"]
+                                res_id = f"res-{name}"
+                                region = acct.get("location", "eastus").lower().replace(" ", "")
+                                active_regions.add(region)
+                                props = acct.get("properties") or {}
+                                endpoint = props.get("endpoint") or f"https://{name}.cognitiveservices.azure.com"
+                                disable_local = 1 if props.get("disableLocalAuth") else 0
+                                rg = _extract_rg_from_arm_id(acct.get("id", ""))
+                                synced_res_rows.append(
+                                    (
+                                        res_id,
+                                        name,
+                                        sub_id,
+                                        rg,
+                                        region,
+                                        endpoint,
+                                        acct.get("kind", "AIServices"),
+                                        "entra_rbac" if disable_local else "key_vault",
+                                        disable_local,
+                                        1 if has_diag else 0,
+                                        f"kv-{name[:16]}",
+                                        "key1",
+                                        "live••••••••••••••••••••key1",
+                                        "live••••••••••••••••••••key2",
+                                        45,
+                                        exp_iso,
+                                        14,
+                                        now_iso,
+                                        now_iso,
+                                    )
+                                )
+
+                                for d in deps:
+                                    dep_name = d["name"]
+                                    d_props = d.get("properties") or {}
+                                    m_info = d_props.get("model") or {}
+                                    sku_info = d.get("sku") or {}
+                                    cap_k = int(sku_info.get("capacity") or 100)
+                                    m_name = m_info.get("name") or dep_name
+                                    m_ver = str(m_info.get("version") or "latest")
+                                    sku_name = sku_info.get("name") or "GlobalStandard"
+                                    synced_dep_rows.append(
+                                        (
+                                            f"dep-{name}-{dep_name}",
+                                            res_id,
+                                            name,
+                                            region,
+                                            dep_name,
+                                            m_name,
+                                            m_ver,
+                                            sku_name,
+                                            cap_k,
+                                            cap_k * 6,
+                                            0,
+                                            d_props.get("provisioningState", "Succeeded"),
+                                            now_iso,
+                                        )
+                                    )
+                                    synced_catalog_rows.append(
+                                        (
+                                            region,
+                                            m_name,
+                                            m_ver,
+                                            m_info.get("format", "OpenAI"),
+                                            json.dumps([sku_name, "GlobalStandard", "DataZoneStandard"]),
+                                            max(1000, cap_k * 2),
+                                        )
+                                    )
+
+                            # 4. Fetch Real Regional Usages (Quotas) for discovered regions + eastus/eastus2
+                            for reg in sorted(active_regions | {"eastus", "eastus2"}):
+                                u_resp = http.get(
+                                    f"https://management.azure.com/subscriptions/{sub_id}/providers/Microsoft.CognitiveServices/locations/{reg}/usages?api-version=2023-05-01"
+                                )
+                                if u_resp.status_code == 200:
+                                    for u in u_resp.json().get("value", []):
+                                        u_val = str((u.get("name") or {}).get("value") or "")
+                                        parts = u_val.split(".")
+                                        if len(parts) >= 3 and parts[0] in ("OpenAI", "AIServices"):
+                                            sku_n = parts[1]
+                                            mod_fam = ".".join(parts[2:])
+                                            limit_k = int(float(u.get("limit") or 0))
+                                            curr_k = int(float(u.get("currentValue") or 0))
+                                            if limit_k > 0:
+                                                synced_quota_rows.append((reg, mod_fam, sku_n, limit_k, curr_k))
+
+                    discovered_live = len(synced_res_rows)
+                    discovered_projects = len(synced_proj_rows)
+                    discovered_deployments = len(synced_dep_rows)
+                    updated_brain_cfg: dict[str, Any] | None = None
+
                     with self.db.connect() as conn:
-                        for acct in accounts:
-                            kind = acct.get("kind", "")
-                            if kind not in ("AIServices", "OpenAI", "CognitiveServices"):
-                                continue
-                            discovered_live += 1
-                            name = acct["name"]
-                            region = acct.get("location", "eastus2").lower().replace(" ", "")
-                            props = acct.get("properties") or {}
-                            endpoint = props.get("endpoint") or f"https://{name}.cognitiveservices.azure.com"
-                            disable_local = 1 if props.get("disableLocalAuth") else 0
-                            rg = acct.get("resourceGroup", "rg-azure-foundry")
-                            sub_id = status.get("subscription_id", "live-sub")
+                        conn.execute("DELETE FROM foundry_projects")
+                        if synced_proj_rows:
+                            conn.executemany("INSERT OR REPLACE INTO foundry_projects VALUES (?,?,?,?,?,?,?,?,?)", synced_proj_rows)
+                        for r_row in synced_res_rows:
                             conn.execute(
                                 """
                                 INSERT INTO foundry_resources VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                                 ON CONFLICT(name) DO UPDATE SET
+                                    subscription_id = excluded.subscription_id,
+                                    resource_group = excluded.resource_group,
                                     region = excluded.region,
                                     endpoint = excluded.endpoint,
-                                    disable_local_auth = excluded.disable_local_auth
+                                    kind = excluded.kind,
+                                    disable_local_auth = excluded.disable_local_auth,
+                                    diagnostic_logging = excluded.diagnostic_logging
                                 """,
-                                (
-                                    f"res-{name}",
-                                    name,
-                                    sub_id,
-                                    rg,
-                                    region,
-                                    endpoint,
-                                    kind,
-                                    "entra_rbac" if disable_local else "key_vault",
-                                    disable_local,
-                                    1,
-                                    "kv-foundry-guard-prod",
-                                    "key1",
-                                    "live••••••••••••••••••••key1",
-                                    "live••••••••••••••••••••key2",
-                                    45,
-                                    exp_iso,
-                                    14,
-                                    now_iso,
-                                    now_iso,
-                                ),
+                                r_row,
                             )
-            except Exception:
-                pass
+                        if synced_dep_rows:
+                            conn.execute("DELETE FROM foundry_deployments WHERE id LIKE 'dep-%'")
+                            conn.executemany("INSERT OR REPLACE INTO foundry_deployments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", synced_dep_rows)
+                        if synced_quota_rows:
+                            conn.executemany("INSERT OR REPLACE INTO regional_quotas VALUES (?,?,?,?,?)", synced_quota_rows)
+                        if synced_catalog_rows:
+                            conn.executemany("INSERT OR REPLACE INTO foundry_catalog VALUES (?,?,?,?,?,?)", synced_catalog_rows)
+
+                        if synced_dep_rows and not cfg.get("brain_resource_name"):
+                            preferred = next(
+                                (d for d in synced_dep_rows if d[5] in ("gpt-6.2-sol", "gpt-5.4-mini", "gpt-5.4")),
+                                synced_dep_rows[0],
+                            )
+                            conn.execute("UPDATE foundry_deployments SET is_voice_brain = 1 WHERE id = ?", (preferred[0],))
+                            cfg["brain_resource_name"] = preferred[2]
+                            cfg["brain_deployment"] = preferred[4]
+                            rt = next((d for d in synced_dep_rows if "realtime" in d[5].lower()), None)
+                            if rt:
+                                cfg["realtime_resource_name"] = rt[2]
+                                cfg["realtime_deployment"] = rt[4]
+                            updated_brain_cfg = cfg
+
+                    if updated_brain_cfg is not None:
+                        self.db.set_setting("connection_settings", updated_brain_cfg)
+
+                    self._last_sync_ts = now_mono
 
         with self.db.connect() as conn:
-            resources = [dict(r) for r in conn.execute("SELECT * FROM foundry_resources ORDER BY region").fetchall()]
+            resources = [dict(r) for r in conn.execute("SELECT * FROM foundry_resources ORDER BY region, name").fetchall()]
+            projects = [dict(p) for p in conn.execute("SELECT * FROM foundry_projects ORDER BY region, project_name").fetchall()]
             deployments = [dict(d) for d in conn.execute("SELECT * FROM foundry_deployments ORDER BY region, deployment_name").fetchall()]
+            catalog = [
+                {**dict(c), "skus": json.loads(c["skus_json"])}
+                for c in conn.execute("SELECT * FROM foundry_catalog ORDER BY region, model_name").fetchall()
+            ]
         return {
             "environment": status,
             "discovered_live_accounts": discovered_live,
+            "discovered_projects_count": discovered_projects,
+            "discovered_deployments_count": discovered_deployments,
             "resources": resources,
+            "projects": projects,
             "deployments": deployments,
+            "catalog": catalog,
         }
 
     def get_quota_matrix(self) -> list[dict[str, Any]]:
@@ -163,9 +465,21 @@ class AzureFoundryControlEngine:
                         "remaining_after_tpm_k": avail - requested_tpm_k,
                     }
             else:
+                any_for_model = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM regional_quotas WHERE model_family = ?",
+                    (model_name,),
+                ).fetchone()["cnt"]
+                if any_for_model == 0:
+                    # Preview/internal models without an explicit usage row default to catalog allowance
+                    return {
+                        "sufficient": True,
+                        "requested_region": region,
+                        "recommended_region": region,
+                        "available_tpm_k": 1000,
+                        "remaining_after_tpm_k": max(0, 1000 - requested_tpm_k),
+                    }
                 avail = 0
 
-            # Find best alternative region with enough quota
             alt = conn.execute(
                 """
                 SELECT region, (total_tpm_k - used_tpm_k) AS avail
@@ -202,18 +516,24 @@ class AzureFoundryControlEngine:
         pipeline_steps: list[dict[str, str]] = []
 
         with self.db.connect() as conn:
-            # 1. Ensure Foundry Resource exists in target_region
-            res = conn.execute("SELECT * FROM foundry_resources WHERE region = ? LIMIT 1", (target_region,)).fetchone()
+            res = None
+            if req.resource_name and req.resource_name != "foundry-core-prod":
+                res = conn.execute("SELECT * FROM foundry_resources WHERE name = ?", (req.resource_name,)).fetchone()
+            if not res:
+                res = conn.execute("SELECT * FROM foundry_resources WHERE region = ? LIMIT 1", (target_region,)).fetchone()
+
             if not res:
                 res_id = f"res-{target_region}-{secrets.token_hex(2)}"
                 res_name = req.resource_name if req.resource_name != "foundry-core-prod" else f"foundry-{target_region}-prod"
+                rg_name = req.resource_group or f"rg-ai-{target_region}"
+                sub_id = req.subscription_id or "7b8f91a2-4c11-4e92-9f0a-8d2e1140a901"
                 conn.execute(
                     "INSERT INTO foundry_resources VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         res_id,
                         res_name,
-                        "7b8f91a2-4c11-4e92-9f0a-8d2e1140a901",
-                        f"rg-ai-{target_region}",
+                        sub_id,
+                        rg_name,
                         target_region,
                         f"https://{res_name}.cognitiveservices.azure.com",
                         "AIServices",
@@ -235,18 +555,101 @@ class AzureFoundryControlEngine:
             else:
                 res_id = res["id"]
                 res_name = res["name"]
+                rg_name = res["resource_group"]
+                sub_id = res["subscription_id"]
+                target_region = res["region"] if not auto_switched else target_region
                 if req.enable_diagnostics and not res["diagnostic_logging"]:
                     conn.execute("UPDATE foundry_resources SET diagnostic_logging = 1 WHERE id = ?", (res_id,))
                     pipeline_steps.append({"step": "enable_diagnostics", "detail": f"Enabled Diagnostic Settings on {res_name}"})
 
+            cat_row = conn.execute(
+                "SELECT model_version, model_format FROM foundry_catalog WHERE model_name = ? ORDER BY region = ? DESC LIMIT 1",
+                (req.model_name, target_region),
+            ).fetchone()
+            resolved_ver = req.model_version or (cat_row["model_version"] if cat_row else "2026-05-01")
+            resolved_fmt = req.model_format or (cat_row["model_format"] if cat_row else "OpenAI")
+
+            equivalent_az_cli = (
+                f"az cognitiveservices account deployment create "
+                f"--subscription {sub_id} -g {rg_name} -n {res_name} "
+                f"--deployment-name {req.deployment_name} --model-name {req.model_name} "
+                f"--model-version {resolved_ver} --model-format {resolved_fmt} "
+                f"--sku-name {req.sku} --sku-capacity {req.capacity_tpm_k}"
+            )
+
+            # Optional Live Azure Execution via ARM PUT / az CLI when requested in Live Mode
+            live_azure_status = "sandbox_committed"
+            if req.execute_live_azure and self.mode != "twin":
+                arm_tok = self.get_bearer_token("https://management.azure.com")
+                cfg = self.db.get_setting("connection_settings")
+                az_bin = self.az_manager.resolve_az_binary()
+                if cfg.get("prefer_az_cli_mutations", True) and az_bin:
+                    proc = subprocess.run(
+                        [
+                            az_bin,
+                            "cognitiveservices",
+                            "account",
+                            "deployment",
+                            "create",
+                            "--subscription",
+                            sub_id,
+                            "-g",
+                            rg_name,
+                            "-n",
+                            res_name,
+                            "--deployment-name",
+                            req.deployment_name,
+                            "--model-name",
+                            req.model_name,
+                            "--model-version",
+                            resolved_ver,
+                            "--model-format",
+                            resolved_fmt,
+                            "--sku-name",
+                            req.sku,
+                            "--sku-capacity",
+                            str(req.capacity_tpm_k),
+                            "-o",
+                            "json",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        check=False,
+                    )
+                    if proc.returncode != 0:
+                        raise ValueError(f"Azure CLI deployment error: {proc.stderr.strip() or proc.stdout.strip()}")
+                    live_azure_status = "azure_cli_succeeded"
+                    pipeline_steps.append({"step": "live_azure_cli", "detail": f"Executed live az deployment create on {res_name}"})
+                elif arm_tok:
+                    put_url = (
+                        f"https://management.azure.com/subscriptions/{sub_id}/resourceGroups/{rg_name}"
+                        f"/providers/Microsoft.CognitiveServices/accounts/{res_name}/deployments/{req.deployment_name}?api-version=2024-10-01"
+                    )
+                    arm_resp = httpx.put(
+                        put_url,
+                        headers={"Authorization": f"Bearer {arm_tok}", "Content-Type": "application/json"},
+                        json={
+                            "sku": {"name": req.sku, "capacity": req.capacity_tpm_k},
+                            "properties": {
+                                "model": {"format": resolved_fmt, "name": req.model_name, "version": resolved_ver}
+                            },
+                        },
+                        timeout=45.0,
+                    )
+                    if arm_resp.status_code >= 400:
+                        raise ValueError(f"Azure ARM PUT error ({arm_resp.status_code}): {arm_resp.text[:240]}")
+                    live_azure_status = "azure_arm_provisioning"
+                    pipeline_steps.append({"step": "live_azure_arm", "detail": f"Submitted ARM PUT to {res_name} ({arm_resp.status_code})"})
+
             # 2. Create or update deployment & deduct regional quota
-            dep_id = f"dep-{secrets.token_hex(4)}"
+            dep_id = f"dep-{res_name}-{req.deployment_name}"
             rpm_limit = req.capacity_tpm_k * 6  # Standard Azure 6 RPM per 1K TPM ratio
             if req.set_as_voice_brain:
                 conn.execute("UPDATE foundry_deployments SET is_voice_brain = 0")
 
             conn.execute(
-                "INSERT INTO foundry_deployments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT OR REPLACE INTO foundry_deployments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     dep_id,
                     res_id,
@@ -254,7 +657,7 @@ class AzureFoundryControlEngine:
                     target_region,
                     req.deployment_name,
                     req.model_name,
-                    req.model_version,
+                    resolved_ver,
                     req.sku,
                     req.capacity_tpm_k,
                     rpm_limit,
@@ -317,9 +720,12 @@ class AzureFoundryControlEngine:
             "auto_switched_region": auto_switched,
             "deployment_name": req.deployment_name,
             "model_name": req.model_name,
+            "model_version": resolved_ver,
             "capacity_tpm_k": req.capacity_tpm_k,
             "rpm_limit": rpm_limit,
             "security_mode": req.security_mode,
+            "live_azure_status": live_azure_status,
+            "equivalent_az_cli": equivalent_az_cli,
             "pipeline_steps": pipeline_steps,
         }
 

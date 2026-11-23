@@ -123,10 +123,13 @@ class TelemetryIngestRequest(BaseModel):
 
 
 class GatewayBootstrapRequest(BaseModel):
-    target_type: Literal["local", "ssh"] = "local"
+    target_type: Literal["local", "ssh", "external_url"] = "local"
     ssh_host: str | None = None
     ssh_port: int = 22
     ssh_key_path: str | None = None
+    external_endpoint: str | None = None
+    admin_key: str = ""
+    callback_base_url: str = ""
     engine: GatewayEngine = "litellm"
     mode: Literal["auto", "check-only", "adopt-only", "provision"] = "auto"
     port: int | None = None

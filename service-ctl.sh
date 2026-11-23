@@ -1,0 +1,346 @@
+#!/usr/bin/env bash
+# Foundry Guard — Production Service & Long-Running Daemon Controller
+# Supports:
+#   1) macOS launchd LaunchAgent (auto-start on login/boot + KeepAlive crash recovery)
+#   2) Linux systemd Service (Ubuntu / Debian / CentOS / RHEL — system or user unit + Restart=always)
+#   3) Universal Detached Background PID Daemon (works in Docker, WSL, minimal hosts without terminal lock-in)
+# Guarantee: Never modifies ~/.codex/config.toml.
+
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DATA_DIR="${REPO_DIR}/.foundry-guard-data"
+LOG_DIR="${DATA_DIR}/logs"
+LOG_FILE="${LOG_DIR}/server.log"
+PID_FILE="${DATA_DIR}/server.pid"
+
+ACTION="${1:-status}"
+shift || true
+
+HOST="${FG_HOST:-127.0.0.1}"
+PORT="${FG_PORT:-8787}"
+SYSTEM_WIDE="false"
+TAIL_LINES="60"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host) HOST="$2"; shift 2 ;;
+    --port) PORT="$2"; shift 2 ;;
+    --system) SYSTEM_WIDE="true"; shift ;;
+    --lines|-n) TAIL_LINES="$2"; shift 2 ;;
+    -h|--help)
+      cat <<'EOF'
+Usage:
+  ./service-ctl.sh <command> [options]
+
+Commands:
+  start        Start Foundry Guard in detached background mode (or via OS service if installed)
+  stop         Stop running Foundry Guard daemon / service cleanly
+  restart      Restart Foundry Guard with zero state loss
+  status       Show live PID, supervisor mode, health check, and log path
+  logs         Print recent server logs (--lines 60)
+  install      Install persistent OS auto-start service (macOS launchd / Linux systemd)
+  uninstall    Remove persistent OS auto-start service and stop daemon
+
+Options:
+  --host <ip>  Bind address (default: 127.0.0.1; use 0.0.0.0 on Linux/Mac servers)
+  --port <num> Bind port (default: 8787)
+  --system     Install system-wide /etc/systemd/system unit on Linux (requires sudo/root)
+EOF
+      exit 0
+      ;;
+    *) echo "Unknown argument: $1" >&2; exit 1 ;;
+  esac
+done
+
+mkdir -p "$DATA_DIR" "$LOG_DIR"
+
+rotate_logs_if_needed() {
+  if [[ -f "$LOG_FILE" ]]; then
+    local size_bytes
+    size_bytes="$(wc -c < "$LOG_FILE" | tr -d ' ')"
+    if [[ "${size_bytes:-0}" -gt 20971520 ]]; then
+      mv "$LOG_FILE" "${LOG_FILE}.1"
+    fi
+  fi
+}
+
+ensure_built() {
+  if [[ ! -f "${REPO_DIR}/apps/web/dist/index.html" ]] || [[ -n "$(find "${REPO_DIR}/apps/web/src" -newer "${REPO_DIR}/apps/web/dist/index.html" 2>/dev/null | head -n 1)" ]]; then
+    echo "[foundry-guard] Building Web Console dist..."
+    if [[ ! -d "${REPO_DIR}/apps/web/node_modules" ]]; then
+      (cd "${REPO_DIR}/apps/web" && npm install --no-audit --no-fund)
+    fi
+    (cd "${REPO_DIR}/apps/web" && npm run build)
+  fi
+
+  if [[ ! -x "${REPO_DIR}/.venv/bin/python" ]]; then
+    echo "[foundry-guard] Creating Python virtual environment (.venv)..."
+    python3 -m venv "${REPO_DIR}/.venv"
+  fi
+
+  if [[ ! -x "${REPO_DIR}/.venv/bin/uvicorn" ]] || ! "${REPO_DIR}/.venv/bin/python" -c "import foundry_guard" >/dev/null 2>&1; then
+    echo "[foundry-guard] Installing Foundry Guard server in .venv..."
+    "${REPO_DIR}/.venv/bin/pip" install --quiet --no-build-isolation -e "${REPO_DIR}/apps/server[dev]" || \
+      "${REPO_DIR}/.venv/bin/pip" install --quiet -e "${REPO_DIR}/apps/server[dev]"
+  fi
+}
+
+wait_for_health() {
+  local check_host="$1"
+  [[ "$check_host" == "0.0.0.0" ]] && check_host="127.0.0.1"
+  for _ in $(seq 1 25); do
+    if curl -sf "http://${check_host}:${PORT}/api/v1/health" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  return 1
+}
+
+OS_KERNEL="$(uname -s)"
+MAC_PLIST="${HOME}/Library/LaunchAgents/com.foundryguard.server.plist"
+LINUX_USER_UNIT="${HOME}/.config/systemd/user/foundry-guard.service"
+LINUX_SYS_UNIT="/etc/systemd/system/foundry-guard.service"
+
+is_pid_running() {
+  if [[ -f "$PID_FILE" ]]; then
+    local pid
+    pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      echo "$pid"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+start_detached_pid() {
+  ensure_built
+  rotate_logs_if_needed
+  local existing_pid
+  if existing_pid="$(is_pid_running)"; then
+    echo "[foundry-guard] Already running in background (PID ${existing_pid}) -> http://${HOST}:${PORT}"
+    return 0
+  fi
+
+  nohup env \
+    PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH}" \
+    FG_DB_PATH="${DATA_DIR}/foundry_guard_live.db" \
+    FG_HOST="${HOST}" \
+    FG_PORT="${PORT}" \
+    FG_SUPERVISOR_MODE="background_daemon" \
+    "${REPO_DIR}/.venv/bin/uvicorn" foundry_guard.main:app --host "${HOST}" --port "${PORT}" \
+    >> "${LOG_FILE}" 2>&1 &
+
+  local new_pid=$!
+  echo "$new_pid" > "$PID_FILE"
+
+  if wait_for_health "$HOST"; then
+    echo "[foundry-guard] Started background daemon (PID ${new_pid}) -> http://${HOST}:${PORT}"
+    echo "[foundry-guard] Logs: ${LOG_FILE}"
+  else
+    echo "[foundry-guard] Warning: process started (PID ${new_pid}) but health probe timed out. Check ${LOG_FILE}" >&2
+    exit 1
+  fi
+}
+
+stop_detached_pid() {
+  local pid
+  if pid="$(is_pid_running)"; then
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 1 15); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.2
+    done
+    rm -f "$PID_FILE"
+    echo "[foundry-guard] Stopped background daemon (PID ${pid})."
+  else
+    rm -f "$PID_FILE"
+    echo "[foundry-guard] No PID daemon currently running."
+  fi
+}
+
+case "$ACTION" in
+  install)
+    ensure_built
+    rotate_logs_if_needed
+    if [[ "$OS_KERNEL" == "Darwin" ]]; then
+      stop_detached_pid >/dev/null 2>&1 || true
+      mkdir -p "$(dirname "$MAC_PLIST")"
+      cat > "$MAC_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.foundryguard.server</string>
+  <key>WorkingDirectory</key>
+  <string>${REPO_DIR}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${REPO_DIR}/.venv/bin/uvicorn</string>
+    <string>foundry_guard.main:app</string>
+    <string>--host</string>
+    <string>${HOST}</string>
+    <string>--port</string>
+    <string>${PORT}</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>FG_DB_PATH</key>
+    <string>${DATA_DIR}/foundry_guard_live.db</string>
+    <key>FG_HOST</key>
+    <string>${HOST}</string>
+    <key>FG_PORT</key>
+    <string>${PORT}</string>
+    <key>FG_SUPERVISOR_MODE</key>
+    <string>macos_launchd_service</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${LOG_FILE}</string>
+  <key>StandardErrorPath</key>
+  <string>${LOG_FILE}</string>
+</dict>
+</plist>
+EOF
+      launchctl bootout "gui/$(id -u)" "$MAC_PLIST" >/dev/null 2>&1 || true
+      launchctl bootstrap "gui/$(id -u)" "$MAC_PLIST"
+      launchctl kickstart -k "gui/$(id -u)/com.foundryguard.server" >/dev/null 2>&1 || true
+      wait_for_health "$HOST" || true
+      echo "[foundry-guard] Installed & started macOS launchd service (KeepAlive + AutoStart) -> http://${HOST}:${PORT}"
+      echo "[foundry-guard] Plist: ${MAC_PLIST}"
+      echo "[foundry-guard] Logs:  ${LOG_FILE}"
+    elif [[ "$OS_KERNEL" == "Linux" ]] && command -v systemctl >/dev/null 2>&1; then
+      stop_detached_pid >/dev/null 2>&1 || true
+      UNIT_CONTENT="[Unit]
+Description=Foundry Guard Control Plane & Governed AI Proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=${REPO_DIR}
+Environment=\"PATH=/usr/local/bin:/usr/bin:/bin\"
+Environment=\"FG_DB_PATH=${DATA_DIR}/foundry_guard_live.db\"
+Environment=\"FG_HOST=${HOST}\"
+Environment=\"FG_PORT=${PORT}\"
+Environment=\"FG_SUPERVISOR_MODE=linux_systemd_service\"
+ExecStart=${REPO_DIR}/.venv/bin/uvicorn foundry_guard.main:app --host ${HOST} --port ${PORT}
+Restart=always
+RestartSec=3
+StandardOutput=append:${LOG_FILE}
+StandardError=append:${LOG_FILE}
+
+[Install]
+WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo multi-user.target; else echo default.target; fi)
+"
+      if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then
+        printf '%s' "$UNIT_CONTENT" | sudo tee "$LINUX_SYS_UNIT" >/dev/null
+        sudo systemctl daemon-reload
+        sudo systemctl enable --now foundry-guard.service
+        echo "[foundry-guard] Installed & started system-wide Linux systemd service -> http://${HOST}:${PORT}"
+      else
+        mkdir -p "$(dirname "$LINUX_USER_UNIT")"
+        printf '%s' "$UNIT_CONTENT" > "$LINUX_USER_UNIT"
+        systemctl --user daemon-reload
+        systemctl --user enable --now foundry-guard.service
+        command -v loginctl >/dev/null 2>&1 && loginctl enable-linger "$(whoami)" >/dev/null 2>&1 || true
+        echo "[foundry-guard] Installed & started user-level Linux systemd service -> http://${HOST}:${PORT}"
+      fi
+    else
+      start_detached_pid
+    fi
+    ;;
+
+  uninstall)
+    if [[ "$OS_KERNEL" == "Darwin" && -f "$MAC_PLIST" ]]; then
+      launchctl bootout "gui/$(id -u)" "$MAC_PLIST" >/dev/null 2>&1 || true
+      rm -f "$MAC_PLIST"
+      echo "[foundry-guard] Uninstalled macOS launchd service."
+    fi
+    if [[ "$OS_KERNEL" == "Linux" ]] && command -v systemctl >/dev/null 2>&1; then
+      if [[ -f "$LINUX_USER_UNIT" ]]; then
+        systemctl --user disable --now foundry-guard.service >/dev/null 2>&1 || true
+        rm -f "$LINUX_USER_UNIT"
+      fi
+      if [[ -f "$LINUX_SYS_UNIT" ]]; then
+        sudo systemctl disable --now foundry-guard.service >/dev/null 2>&1 || true
+        sudo rm -f "$LINUX_SYS_UNIT"
+      fi
+    fi
+    stop_detached_pid >/dev/null 2>&1 || true
+    ;;
+
+  start)
+    if [[ "$OS_KERNEL" == "Darwin" && -f "$MAC_PLIST" ]]; then
+      launchctl kickstart -k "gui/$(id -u)/com.foundryguard.server"
+      echo "[foundry-guard] Started via macOS launchd."
+    elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_SYS_UNIT" ]]; then
+      sudo systemctl start foundry-guard.service
+      echo "[foundry-guard] Started via Linux systemd (system)."
+    elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_USER_UNIT" ]]; then
+      systemctl --user start foundry-guard.service
+      echo "[foundry-guard] Started via Linux systemd (user)."
+    else
+      start_detached_pid
+    fi
+    ;;
+
+  stop)
+    if [[ "$OS_KERNEL" == "Darwin" && -f "$MAC_PLIST" ]]; then
+      launchctl bootout "gui/$(id -u)" "$MAC_PLIST" >/dev/null 2>&1 || true
+      echo "[foundry-guard] Stopped macOS launchd service (plist retained; run './service-ctl.sh install' or bootstrap to re-enable)."
+    elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_SYS_UNIT" ]]; then
+      sudo systemctl stop foundry-guard.service
+    elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_USER_UNIT" ]]; then
+      systemctl --user stop foundry-guard.service
+    fi
+    stop_detached_pid
+    ;;
+
+  restart)
+    "$0" stop --host "$HOST" --port "$PORT" || true
+    if [[ "$OS_KERNEL" == "Darwin" && -f "$MAC_PLIST" ]]; then
+      launchctl bootstrap "gui/$(id -u)" "$MAC_PLIST" >/dev/null 2>&1 || true
+      launchctl kickstart -k "gui/$(id -u)/com.foundryguard.server"
+      wait_for_health "$HOST" || true
+      echo "[foundry-guard] Restarted macOS launchd service."
+    else
+      "$0" start --host "$HOST" --port "$PORT"
+    fi
+    ;;
+
+  status)
+    CHECK_HOST="$HOST"
+    [[ "$CHECK_HOST" == "0.0.0.0" ]] && CHECK_HOST="127.0.0.1"
+    if HEALTH_JSON="$(curl -sf "http://${CHECK_HOST}:${PORT}/api/v1/system/daemon" 2>/dev/null)"; then
+      echo "[foundry-guard] Status: RUNNING (Healthy)"
+      echo "$HEALTH_JSON"
+    elif RUNNING_PID="$(is_pid_running)"; then
+      echo "[foundry-guard] Status: STARTING (PID ${RUNNING_PID})"
+    else
+      echo "[foundry-guard] Status: STOPPED"
+      exit 1
+    fi
+    ;;
+
+  logs)
+    if [[ -f "$LOG_FILE" ]]; then
+      tail -n "$TAIL_LINES" "$LOG_FILE"
+    else
+      echo "[foundry-guard] No log file yet at ${LOG_FILE}"
+    fi
+    ;;
+
+  *)
+    echo "Unknown command: $ACTION (expected start|stop|restart|status|logs|install|uninstall)" >&2
+    exit 1
+    ;;
+esac

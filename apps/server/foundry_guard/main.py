@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import importlib.util
@@ -7,8 +8,9 @@ import json
 import os
 import secrets
 import sys
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,6 +23,7 @@ from .az_cli_manager import AzCliManager
 from .benchmark_and_arena import BenchmarkAndFinOpsEngine
 from .database import Database, hash_virtual_key, utc_now_iso
 from .local_radar_and_vault import LocalRadarAndConfigVault
+from .omni_collectors import OmniTelemetryCollector
 from .pricing_and_telemetry import TelemetryEngine
 from .proxy_and_ratelimit import GovernedInferenceProxy
 from .schemas import (
@@ -59,6 +62,7 @@ class WorkspaceBundle:
     voice: FoundryVoiceCopilot
     proxy: GovernedInferenceProxy
     benchmark: BenchmarkAndFinOpsEngine
+    collector: OmniTelemetryCollector
 
 
 def _build_bundle(db: Database, az_mgr: AzCliManager, local_vault: LocalRadarAndConfigVault) -> WorkspaceBundle:
@@ -68,6 +72,7 @@ def _build_bundle(db: Database, az_mgr: AzCliManager, local_vault: LocalRadarAnd
     voice = FoundryVoiceCopilot(db, azure_ctl, telemetry, alerts)
     proxy = GovernedInferenceProxy(db, telemetry, alerts, token_provider=azure_ctl.get_cognitive_bearer_token)
     benchmark = BenchmarkAndFinOpsEngine(db, telemetry, local_vault, token_provider=azure_ctl.get_cognitive_bearer_token)
+    collector = OmniTelemetryCollector(db, azure_ctl, telemetry, alerts)
     return WorkspaceBundle(
         db=db,
         telemetry=telemetry,
@@ -76,6 +81,7 @@ def _build_bundle(db: Database, az_mgr: AzCliManager, local_vault: LocalRadarAnd
         voice=voice,
         proxy=proxy,
         benchmark=benchmark,
+        collector=collector,
     )
 
 
@@ -106,10 +112,19 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def ctx() -> WorkspaceBundle:
         return demo_bundle if active_mode["mode"] == "demo_sandbox" else live_bundle
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        live_bundle.collector.start_background_loop(interval_seconds=120)
+        try:
+            yield
+        finally:
+            live_bundle.collector.stop_background_loop()
+
     app = FastAPI(
         title="Foundry Guard Control & Governance API",
         version=__version__,
-        description="Production Security Governance, 4D Cache Telemetry, Local Config Vault, Voice Copilot & Gateway Bootstrapper for Azure Foundry",
+        description="Production Security Governance, 3-Path Omni Telemetry, Local Config Vault, Voice Copilot & Gateway Bootstrapper for Azure Foundry",
+        lifespan=lifespan,
     )
 
     origins = [o.strip() for o in os.environ.get("FG_CORS_ORIGINS", "*").split(",") if o.strip()]
@@ -237,16 +252,38 @@ def create_app(db_path: str | None = None) -> FastAPI:
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/v1/system/daemon")
+    def get_system_daemon_status() -> dict[str, Any]:
+        return ctx().collector.get_daemon_status()
+
     # --- 1. Dual-Domain Pulse Overview (Cloud Foundry + Local Edge), Benchmark Arena & 4D Telemetry ---
     @app.get("/api/v1/pulse")
     def get_pulse() -> dict[str, Any]:
         b = ctx()
-        inv = b.azure_ctl.sync_azure_inventory(force_refresh=False) if (active_mode["mode"] == "azure_live" and not is_twin) else None
+        inv = None
+        if active_mode["mode"] == "azure_live" and not is_twin:
+            inv = b.azure_ctl.sync_azure_inventory(force_refresh=False)
+            # Trigger non-blocking background Azure Monitor direct-traffic sync if not synced in last 120s
+            threading.Thread(target=b.collector.sync_azure_monitor_metrics, kwargs={"force": False}, daemon=True).start()
         return {
             "workspace_mode": active_mode["mode"],
             "cache_meta": inv["cache_meta"] if inv else {"ttl_seconds": 300, "age_seconds": 0, "syncing_in_background": False},
+            "daemon": b.collector.get_daemon_status(),
             **b.telemetry.get_pulse_summary(),
         }
+
+    @app.post("/api/v1/telemetry/sync-cloud-monitor")
+    def trigger_cloud_monitor_sync() -> dict[str, Any]:
+        b = ctx()
+        if active_mode["mode"] == "azure_live" and not is_twin:
+            b.azure_ctl.sync_azure_inventory(force_refresh=False)
+        res = b.collector.sync_azure_monitor_metrics(force=True)
+        return {**res, "three_path_sources": b.telemetry.get_pulse_summary()["three_path_sources"]}
+
+    @app.post("/api/v1/telemetry/litellm-webhook")
+    async def receive_litellm_webhook(request: Request) -> dict[str, Any]:
+        payload = await request.json()
+        return ctx().collector.ingest_litellm_webhook(payload, node_id="litellm-webhook")
 
     @app.get("/api/v1/pulse/local-edge")
     def get_local_edge_pulse() -> dict[str, Any]:
@@ -613,11 +650,23 @@ def create_app(db_path: str | None = None) -> FastAPI:
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    # --- 5. Idempotent Gateway Bootstrapper (Ubuntu / CentOS / macOS) ---
+    # --- 5. Idempotent Gateway Bootstrapper & Active Remote Log Poller (Ubuntu / CentOS / macOS) ---
     @app.get("/api/v1/gateways")
     def list_gateways() -> dict[str, Any]:
         with ctx().db.connect() as conn:
-            items = [dict(r) for r in conn.execute("SELECT * FROM gateway_nodes ORDER BY last_checked_at DESC").fetchall()]
+            rows = conn.execute(
+                """
+                SELECT g.*,
+                       CASE WHEN COALESCE(c.admin_key, '') != '' THEN 1 ELSE 0 END AS has_admin_key,
+                       COALESCE(c.callback_url, '') AS callback_url,
+                       c.last_polled_at,
+                       COALESCE(c.ingested_count, 0) AS ingested_count
+                FROM gateway_nodes g
+                LEFT JOIN gateway_node_credentials c ON g.id = c.node_id
+                ORDER BY g.last_checked_at DESC
+                """
+            ).fetchall()
+            items = [dict(r) for r in rows]
         return {"items": items}
 
     @app.post("/api/v1/gateways/bootstrap")
@@ -626,6 +675,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
             return ctx().azure_ctl.bootstrap_gateway_node(req)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/gateways/poll")
+    def poll_external_gateway_logs(node_id: str | None = None) -> dict[str, Any]:
+        return ctx().collector.poll_external_gateways(target_node_id=node_id)
 
     # --- 6. Codex Fleet Config & Isolated Sandbox Sync/Rollback ---
     @app.get("/api/v1/codex/fleet")
@@ -774,6 +827,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             principal_email="admin@contoso.com",
             channels=["teams", "sms", "email"],
             auto_action_taken="connectivity_probe_ok",
+            dedup_window_minutes=0,
         )
 
     # --- 8. Foundry Voice Copilot + Interactive Menu Execution ---

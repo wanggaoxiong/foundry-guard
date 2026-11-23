@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -48,7 +49,16 @@ def main(argv: list[str] | None = None) -> int:
     p_dis = sub.add_parser("disambiguate", help="Test Catalog-Grounded AI voice/text disambiguation from CLI")
     p_dis.add_argument("transcript", help="Spoken or typed command (e.g. '帮我在美东地区创建gpt 6.242的模型')")
 
+    p_svc = sub.add_parser("service", help="Manage long-running Foundry Guard daemon (macOS launchd / Linux systemd / PID)")
+    p_svc.add_argument("action", choices=["start", "stop", "restart", "status", "logs", "install", "uninstall"])
+    p_svc.add_argument("--host", default="127.0.0.1")
+    p_svc.add_argument("--port", default="8787")
+
     args = parser.parse_args(argv)
+    if args.cmd == "service":
+        svc_script = Path(__file__).resolve().parents[3] / "service-ctl.sh"
+        rc = subprocess.call(["bash", str(svc_script), args.action, "--host", args.host, "--port", str(args.port)])
+        return rc
     state_dir = Path(args.state_dir).expanduser().resolve()
     vault = LocalRadarAndConfigVault(state_dir / "config-vault")
     az_mgr = AzCliManager(state_dir)

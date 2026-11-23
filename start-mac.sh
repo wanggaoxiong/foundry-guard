@@ -6,11 +6,20 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PORT="${PORT:-8787}"
+HOST="${HOST:-127.0.0.1}"
+
+if [[ "${1:-}" == "--daemon" || "${1:-}" == "-d" ]]; then
+  exec "${REPO_DIR}/service-ctl.sh" start --host "${HOST}" --port "${PORT}"
+fi
+if [[ "${1:-}" == "--install-service" ]]; then
+  exec "${REPO_DIR}/service-ctl.sh" install --host "${HOST}" --port "${PORT}"
+fi
 
 echo "================================================================"
-echo " Foundry Guard · macOS ($(uname -m)) Safe Test Launcher"
+echo " Foundry Guard · macOS ($(uname -m)) Safe Launcher"
 echo " Isolation Guarantee: Your real ~/.codex/config.toml is UNTOUCHED"
-echo " Runtime state path:  ${REPO_DIR}/.foundry-guard-data/"
+echo " Tip: Run './service-ctl.sh install' for background auto-start"
+echo "      or  './start-mac.sh --daemon' to detach from Terminal!"
 echo "================================================================"
 
 if [[ ! -f "${REPO_DIR}/apps/web/dist/index.html" ]] || [[ -n "$(find "${REPO_DIR}/apps/web/src" -newer "${REPO_DIR}/apps/web/dist/index.html" 2>/dev/null | head -n 1)" ]]; then

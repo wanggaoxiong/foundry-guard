@@ -289,6 +289,37 @@ class Database:
                     created_at TEXT NOT NULL,
                     executed_at TEXT
                 );
+
+                CREATE TABLE IF NOT EXISTS cloud_direct_metrics (
+                    bucket_id TEXT PRIMARY KEY,
+                    bucket_timestamp TEXT NOT NULL,
+                    region TEXT NOT NULL,
+                    resource_name TEXT NOT NULL,
+                    deployment_name TEXT NOT NULL,
+                    model_name TEXT NOT NULL,
+                    requests_count INTEGER NOT NULL,
+                    prompt_tokens INTEGER NOT NULL,
+                    cache_read_tokens INTEGER NOT NULL,
+                    output_tokens INTEGER NOT NULL,
+                    total_tokens INTEGER NOT NULL,
+                    estimated_cost_usd REAL NOT NULL,
+                    synced_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS gateway_node_credentials (
+                    node_id TEXT PRIMARY KEY,
+                    admin_key TEXT NOT NULL DEFAULT '',
+                    callback_url TEXT NOT NULL DEFAULT '',
+                    last_polled_at TEXT,
+                    ingested_count INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS ingested_external_logs (
+                    external_uid TEXT PRIMARY KEY,
+                    node_id TEXT NOT NULL,
+                    ledger_id TEXT NOT NULL,
+                    ingested_at TEXT NOT NULL
+                );
                 """
             )
             # Seamless schema upgrade for pre-existing local SQLite databases

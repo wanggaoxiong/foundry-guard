@@ -163,6 +163,7 @@ class TelemetryEngine:
         latency_ms: int,
         usage: dict[str, Any],
         prompt_preview: str,
+        override_timestamp: str | None = None,
     ) -> dict[str, Any]:
         tokens_4d = extract_4d_tokens(usage)
         cost_info = self.calculate_cost(model_name, tokens_4d) if status_code < 400 else {
@@ -171,7 +172,7 @@ class TelemetryEngine:
             "cache_savings_usd": 0.0,
         }
         req_id = f"req-{secrets.token_hex(6)}"
-        ts = utc_now_iso()
+        ts = override_timestamp or utc_now_iso()
         resolved_geo = resolve_geo_location(client_ip, geo_location)
         tool = classify_client_tool(user_agent)
 
@@ -230,8 +231,9 @@ class TelemetryEngine:
         }
 
     def get_deployment_watermarks(self) -> list[dict[str, Any]]:
-        """Computes live sliding-window RPM & TPM against Azure allocated capacity for every deployment."""
+        """Computes live sliding-window RPM & TPM against Azure allocated capacity (combining Gateway + Azure Monitor direct)."""
         cutoff_15m = (datetime.now(timezone.utc) - timedelta(minutes=15)).replace(microsecond=0).isoformat()
+        cutoff_30m = (datetime.now(timezone.utc) - timedelta(minutes=30)).replace(microsecond=0).isoformat()
         with self.db.connect() as conn:
             deployments = [dict(r) for r in conn.execute("SELECT * FROM foundry_deployments ORDER BY capacity_tpm_k DESC").fetchall()]
             out: list[dict[str, Any]] = []
@@ -248,10 +250,20 @@ class TelemetryEngine:
                     """,
                     (dep["region"], dep["deployment_name"], cutoff_15m),
                 ).fetchone()
-                # Normalize 15m sample into effective peak-minute pressure for clear operational visibility
-                effective_tpm = int(stats["token_sum"])
+                direct_stats = conn.execute(
+                    """
+                    SELECT
+                        COALESCE(SUM(requests_count), 0) AS d_reqs,
+                        COALESCE(SUM(total_tokens), 0) AS d_toks
+                    FROM cloud_direct_metrics
+                    WHERE resource_name = ? AND deployment_name = ? AND bucket_timestamp >= ?
+                    """,
+                    (dep["resource_name"], dep["deployment_name"], cutoff_30m),
+                ).fetchone()
+
+                effective_tpm = max(int(stats["token_sum"]), int(direct_stats["d_toks"]))
                 allocated_tpm = int(dep["capacity_tpm_k"]) * 1000
-                effective_rpm = int(stats["req_count"])
+                effective_rpm = max(int(stats["req_count"]), int(direct_stats["d_reqs"]))
                 allocated_rpm = int(dep["rpm_limit"])
                 tpm_pct = round(min(100.0, (effective_tpm / max(1, allocated_tpm)) * 100.0), 1)
                 rpm_pct = round(min(100.0, (effective_rpm / max(1, allocated_rpm)) * 100.0), 1)
@@ -325,6 +337,53 @@ class TelemetryEngine:
             resources = [dict(r) for r in conn.execute("SELECT * FROM foundry_resources").fetchall()]
             alerts_count = conn.execute("SELECT COUNT(*) AS cnt FROM alert_events WHERE created_at >= ?", (cutoff_24h,)).fetchone()["cnt"]
 
+            # 3-Path Source Breakdown: Built-in Gateway (:8787) vs External LiteLLM/NewAPI vs Direct Azure Monitor
+            ext_gw_agg = conn.execute(
+                """
+                SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens), 0) AS tokens, ROUND(COALESCE(SUM(cost_usd), 0.0), 4) AS cost_usd
+                FROM request_ledger
+                WHERE timestamp >= ? AND client_tool IN ('litellm-proxy', 'newapi-gateway')
+                """,
+                (cutoff_24h,),
+            ).fetchone()
+
+            direct_agg = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(requests_count), 0) AS calls,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                    COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                    ROUND(COALESCE(SUM(estimated_cost_usd), 0.0), 4) AS cost_usd
+                FROM cloud_direct_metrics
+                WHERE bucket_timestamp >= ?
+                """,
+                (cutoff_24h,),
+            ).fetchone()
+
+            direct_by_deployment = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT resource_name, region, deployment_name, model_name,
+                           SUM(requests_count) AS calls,
+                           SUM(prompt_tokens) AS prompt_tokens,
+                           SUM(cache_read_tokens) AS cache_read_tokens,
+                           SUM(output_tokens) AS output_tokens,
+                           SUM(total_tokens) AS total_tokens,
+                           ROUND(SUM(estimated_cost_usd), 4) AS cost_usd,
+                           MAX(bucket_timestamp) AS latest_bucket
+                    FROM cloud_direct_metrics
+                    WHERE bucket_timestamp >= ?
+                    GROUP BY resource_name, region, deployment_name, model_name
+                    ORDER BY latest_bucket DESC, total_tokens DESC
+                    LIMIT 12
+                    """,
+                    (cutoff_24h,),
+                ).fetchall()
+            ]
+
         # Calculate Security Posture Score (0-100) + actionable findings
         score = 100
         findings: list[dict[str, Any]] = []
@@ -372,6 +431,27 @@ class TelemetryEngine:
                 "cache_savings_usd": round(float(agg["cache_savings_usd"]), 4),
                 "blocked_or_error_count": int(agg["blocked_or_error_count"]),
                 "alerts_triggered": int(alerts_count),
+            },
+            "three_path_sources": {
+                "builtin_gateway": {
+                    "calls": max(0, int(agg["total_requests"]) - int(ext_gw_agg["calls"])),
+                    "tokens": max(0, int(agg["total_tokens"]) - int(ext_gw_agg["tokens"])),
+                    "cost_usd": round(max(0.0, float(agg["total_cost_usd"]) - float(ext_gw_agg["cost_usd"])), 4),
+                },
+                "external_gateways": {
+                    "calls": int(ext_gw_agg["calls"]),
+                    "tokens": int(ext_gw_agg["tokens"]),
+                    "cost_usd": float(ext_gw_agg["cost_usd"]),
+                },
+                "azure_monitor_direct": {
+                    "calls": int(direct_agg["calls"]),
+                    "prompt_tokens": int(direct_agg["prompt_tokens"]),
+                    "cache_read_tokens": int(direct_agg["cache_read_tokens"]),
+                    "output_tokens": int(direct_agg["output_tokens"]),
+                    "total_tokens": int(direct_agg["total_tokens"]),
+                    "cost_usd": float(direct_agg["cost_usd"]),
+                    "by_deployment": direct_by_deployment,
+                },
             },
             "top_callers": by_caller,
             "by_region": by_region,

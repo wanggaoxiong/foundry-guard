@@ -40,9 +40,53 @@ export interface Watermark {
   avg_ttft_ms: number;
 }
 
+export interface ThreePathSources {
+  builtin_gateway: { calls: number; tokens: number; cost_usd: number };
+  external_gateways: { calls: number; tokens: number; cost_usd: number };
+  azure_monitor_direct: {
+    calls: number;
+    prompt_tokens: number;
+    cache_read_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+    cost_usd: number;
+    by_deployment: Array<{
+      resource_name: string;
+      region: string;
+      deployment_name: string;
+      model_name: string;
+      calls: number;
+      prompt_tokens: number;
+      cache_read_tokens: number;
+      output_tokens: number;
+      total_tokens: number;
+      cost_usd: number;
+      latest_bucket: string;
+    }>;
+  };
+}
+
+export interface DaemonStatus {
+  pid: number;
+  os: string;
+  arch: string;
+  supervisor_mode: string;
+  bind_host: string;
+  bind_port: number;
+  started_at: string;
+  uptime_seconds: number;
+  background_collector_alive: boolean;
+  last_azure_monitor_sync_at?: string | null;
+  last_external_gateway_poll_at?: string | null;
+  last_collector_note?: string;
+  service_commands: Record<string, string>;
+}
+
 export interface PulseSummary {
   workspace_mode?: WorkspaceMode;
   cache_meta?: CacheMeta;
+  daemon?: DaemonStatus;
+  three_path_sources?: ThreePathSources;
   security_score: number;
   security_findings: Array<{
     resource_id: string;

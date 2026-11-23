@@ -384,12 +384,13 @@ export const SettingsAndOnboardingView: React.FC<{
   const [subsList, setSubsList] = useState<Array<{ id: string; name: string; is_default: boolean }>>([]);
   const [subFilter, setSubFilter] = useState("");
   const [azProbe, setAzProbe] = useState<Record<string, unknown> | null>(null);
+  const [daemonInfo, setDaemonInfo] = useState<Record<string, unknown> | null>(null);
   const [azActionMsg, setAzActionMsg] = useState<string | null>(null);
   const [deviceLoginInfo, setDeviceLoginInfo] = useState<{ user_code?: string; verification_url?: string; message?: string } | null>(null);
   const [saving, setSaving] = useState(false);
 
   const loadSettings = async () => {
-    const [conn, subs] = await Promise.all([
+    const [conn, subs, dm] = await Promise.all([
       apiFetch<{
         settings: {
           workspace_mode: WorkspaceMode;
@@ -406,7 +407,9 @@ export const SettingsAndOnboardingView: React.FC<{
         az_cli: Record<string, unknown>;
       }>("/api/v1/settings/connection"),
       apiFetch<{ items: Array<{ id: string; name: string; is_default: boolean }> }>("/api/v1/settings/subscriptions"),
+      apiFetch<Record<string, unknown>>("/api/v1/system/daemon"),
     ]);
+    setDaemonInfo(dm);
     const s = conn.settings;
     setWorkspaceMode(s.workspace_mode);
     setAuthMethod(s.auth_method);
@@ -729,6 +732,61 @@ export const SettingsAndOnboardingView: React.FC<{
           />
         </div>
       </div>
+
+      {/* 4. Production Long-Running Service Daemon Card (macOS launchd / Linux systemd) */}
+      {daemonInfo && (
+        <div className="apple-card p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-5 w-5 text-emerald-600" />
+              <div>
+                <h4 className="text-[15px] font-semibold text-[#1D1D1F]">
+                  生产级常驻后台守护服务管理（告别 Terminal 前台挂机）
+                </h4>
+                <p className="text-[12px] text-[#86868B]">
+                  原生支持 macOS `launchd` 开机自启崩溃自愈、Ubuntu/CentOS `systemd` 系统服务及通用后台 PID 守护模式
+                </p>
+              </div>
+            </div>
+            <span className="rounded-full bg-emerald-500/12 px-3 py-1 text-[11px] font-mono-tabular font-semibold text-emerald-800">
+              ● PID {String(daemonInfo.pid)} · {String(daemonInfo.supervisor_mode)} · 运行 {String(daemonInfo.uptime_seconds)}s
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 text-[12px] font-mono-tabular">
+            <div className="rounded-xl bg-[#F5F5F7]/70 p-3">
+              <div className="font-sans text-[11px] text-[#86868B]">当前监听端点</div>
+              <div className="mt-1 font-semibold text-[#1D1D1F]">
+                http://{String(daemonInfo.bind_host)}:{String(daemonInfo.bind_port)}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#F5F5F7]/70 p-3">
+              <div className="font-sans text-[11px] text-[#86868B]">后台三路采集守护线程</div>
+              <div className="mt-1 font-semibold text-emerald-700">
+                {daemonInfo.background_collector_alive ? "✓ 运行中 (每 120s 自动归集)" : "按需触发模式"}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#F5F5F7]/70 p-3">
+              <div className="font-sans text-[11px] text-[#86868B]">最近云端直连指标同步</div>
+              <div className="mt-1 font-semibold text-[#1D1D1F]">
+                {String(daemonInfo.last_azure_monitor_sync_at || "等待首次同步").slice(0, 19)}
+              </div>
+            </div>
+          </div>
+
+          <pre className="rounded-xl bg-[#1D1D1F] p-4 text-[11px] text-white/90 font-mono-tabular overflow-x-auto">
+{`# 1. 在当前 Mac 或未来 Linux 服务器注册为常驻自启系统服务（关掉 Terminal 依然 7x24 运行，崩溃 3s 自愈）
+./service-ctl.sh install --host 127.0.0.1 --port 8787    # 个人 Mac 推荐绑定 127.0.0.1
+./service-ctl.sh install --host 0.0.0.0 --port 8787      # 远端 Linux / Mac 服务器对内网开放时使用
+
+# 2. 日常运维状态检查、日志追踪、平滑重启与卸载
+./service-ctl.sh status
+./service-ctl.sh logs --lines 100
+./service-ctl.sh restart
+./service-ctl.sh uninstall`}
+          </pre>
+        </div>
+      )}
     </div>
   );
 };

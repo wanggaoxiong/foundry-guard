@@ -35,8 +35,21 @@ Foundry Guard 为企业安全、可观测、零摩擦地使用 **Microsoft Azure
 默认启动与测试完全隔离在仓库内 `.foundry-guard-data/` 目录，**绝不会修改你现有的 `~/.codex/config.toml` 或系统环境变量**：
 
 ```bash
-chmod +x ./start-mac.sh
-./start-mac.sh
+chmod +x ./start-mac.sh ./service-ctl.sh
+
+# 方式 A：生产级常驻自启系统服务（强烈推荐 · 关闭 Terminal 依然 7x24 运行，崩溃自动重启）
+# macOS 自动注册为 launchd LaunchAgent；Ubuntu / CentOS 自动注册为 systemd 服务
+./service-ctl.sh install --host 127.0.0.1 --port 8787    # 个人电脑使用
+./service-ctl.sh install --host 0.0.0.0 --port 8787      # 独立 Linux / Mac 服务器对内网开放使用
+
+# 日常服务运维管理
+./service-ctl.sh status
+./service-ctl.sh logs --lines 80
+./service-ctl.sh restart
+
+# 方式 B：开发调试前台或后台单次启动
+./start-mac.sh --daemon   # 后台脱离终端运行
+./start-mac.sh            # 前台实时日志运行
 ```
 
 浏览器打开 `http://127.0.0.1:8787` 即可体验完整控制台与顶部语音指令舱（快捷键 `⌘K`）。

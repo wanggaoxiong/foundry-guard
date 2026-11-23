@@ -1,0 +1,475 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+import logging
+import os
+import platform
+import re
+import threading
+import time
+from typing import Any
+
+import httpx
+
+from .alerts_and_guardrails import AlertAndGuardrailEngine
+from .database import Database, utc_now_iso
+from .pricing_and_telemetry import TelemetryEngine
+from .security_and_azure import AzureFoundryControlEngine, build_resilient_http_client
+
+logger = logging.getLogger("foundry_guard.collectors")
+
+
+def _parse_foundry_resource_from_url(api_base: str) -> str:
+    if not api_base:
+        return "external-gateway-upstream"
+    m = re.search(r"https?://([a-zA-Z0-9\-]+)\.(?:cognitiveservices|openai|services\.ai)\.azure\.com", api_base)
+    return m.group(1) if m else api_base[:40]
+
+
+class OmniTelemetryCollector:
+    """
+    Unifies all 3 real-world enterprise traffic paths without blind spots:
+      Path 1: Direct-to-Azure calls (bypassing gateway, e.g. native Codex `-sts`) via Azure Monitor Metrics API
+      Path 2: Built-in Governed Proxy (`:8787/v1`) in-process ledger
+      Path 3: Remote/External LiteLLM (`:4000`) & NewAPI (`:3000`) via Active Pull Poller + Webhook Push Receiver
+    """
+
+    def __init__(
+        self,
+        db: Database,
+        azure_ctl: AzureFoundryControlEngine,
+        telemetry: TelemetryEngine,
+        alerts: AlertAndGuardrailEngine,
+    ) -> None:
+        self.db = db
+        self.azure_ctl = azure_ctl
+        self.telemetry = telemetry
+        self.alerts = alerts
+        self._lock = threading.Lock()
+        self._stop_evt = threading.Event()
+        self._worker: threading.Thread | None = None
+        self.started_at_mono = time.monotonic()
+        self.started_at_iso = utc_now_iso()
+        self._last_monitor_sync_mono: float = 0.0
+        self.last_monitor_sync_iso: str | None = None
+        self.last_gateway_poll_iso: str | None = None
+        self.last_collector_note: str = "ready"
+
+    # --- Path 1: Zero-Intrusive Azure Monitor Direct Metrics Sync ---
+    def sync_azure_monitor_metrics(self, force: bool = False) -> dict[str, Any]:
+        cfg = self.db.get_setting("connection_settings")
+        if self.azure_ctl.mode == "twin" or cfg.get("workspace_mode") == "demo_sandbox":
+            return {"status": "skipped_demo_mode", "buckets_upserted": 0}
+
+        now_mono = time.monotonic()
+        if not force and self._last_monitor_sync_mono > 0 and (now_mono - self._last_monitor_sync_mono < 120.0):
+            return {"status": "cached_fresh", "last_synced_at": self.last_monitor_sync_iso, "buckets_upserted": 0}
+
+        if not self._lock.acquire(blocking=False):
+            return {"status": "already_running", "buckets_upserted": 0}
+
+        try:
+            arm_token = self.azure_ctl.get_bearer_token("https://management.azure.com")
+            if not arm_token:
+                return {"status": "unauthenticated", "buckets_upserted": 0}
+
+            with self.db.connect() as conn:
+                resources = [dict(r) for r in conn.execute("SELECT * FROM foundry_resources").fetchall()]
+                dep_models = {
+                    (r["resource_name"], r["deployment_name"]): r["model_name"]
+                    for r in conn.execute("SELECT resource_name, deployment_name, model_name FROM foundry_deployments").fetchall()
+                }
+
+            if not resources:
+                return {"status": "no_resources", "buckets_upserted": 0}
+
+            now_utc = datetime.now(timezone.utc).replace(microsecond=0)
+            start_utc = now_utc - timedelta(hours=24)
+            timespan = f"{start_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}/{now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+            synced_iso = now_utc.isoformat()
+            upserted_rows: list[tuple[Any, ...]] = []
+
+            with build_resilient_http_client(headers={"Authorization": f"Bearer {arm_token}"}) as http:
+                for res in resources:
+                    sub_id = res["subscription_id"]
+                    rg = res["resource_group"]
+                    r_name = res["name"]
+                    reg = res["region"]
+                    url = (
+                        f"https://management.azure.com/subscriptions/{sub_id}/resourceGroups/{rg}"
+                        f"/providers/Microsoft.CognitiveServices/accounts/{r_name}/providers/microsoft.insights/metrics"
+                    )
+                    try:
+                        resp = http.get(
+                            url,
+                            params={
+                                "api-version": "2021-05-01",
+                                "timespan": timespan,
+                                "interval": "PT15M",
+                                "metricnames": "AzureOpenAIRequests,ProcessedPromptTokens,GeneratedTokens,cacheReadInputTokens",
+                                "aggregation": "Total",
+                                "$filter": "ModelDeploymentName eq '*'",
+                            },
+                        )
+                        if resp.status_code != 200:
+                            continue
+                        payload = resp.json()
+                    except httpx.HTTPError as exc:
+                        self.last_collector_note = f"monitor_timeout:{r_name}:{exc.__class__.__name__}"
+                        logger.warning("Azure Monitor metrics fetch skipped on %s (%s)", r_name, exc.__class__.__name__)
+                        continue
+                    except Exception:
+                        continue
+
+                    # Pivot by (deployment_name, timestamp)
+                    buckets: dict[tuple[str, str], dict[str, int]] = {}
+                    for m_obj in payload.get("value", []):
+                        m_name = (m_obj.get("name") or {}).get("value", "")
+                        for ts_series in m_obj.get("timeseries", []):
+                            meta_vals = ts_series.get("metadatavalues") or []
+                            dep_name = next(
+                                (mv.get("value") for mv in meta_vals if (mv.get("name") or {}).get("value", "").lower() == "modeldeploymentname"),
+                                "unmapped",
+                            )
+                            for pt in ts_series.get("data", []):
+                                val = int(round(float(pt.get("total") or 0.0)))
+                                if val <= 0:
+                                    continue
+                                raw_ts = str(pt.get("timeStamp") or "")
+                                norm_ts = raw_ts.replace("Z", "+00:00") if raw_ts.endswith("Z") else raw_ts
+                                cell = buckets.setdefault(
+                                    (dep_name, norm_ts),
+                                    {"reqs": 0, "prompt": 0, "cache_read": 0, "output": 0},
+                                )
+                                if m_name == "AzureOpenAIRequests":
+                                    cell["reqs"] += val
+                                elif m_name == "ProcessedPromptTokens":
+                                    cell["prompt"] += val
+                                elif m_name == "GeneratedTokens":
+                                    cell["output"] += val
+                                elif m_name == "cacheReadInputTokens":
+                                    cell["cache_read"] += val
+
+                    for (dep_name, norm_ts), vals in buckets.items():
+                        if vals["reqs"] == 0 and vals["prompt"] == 0 and vals["output"] == 0:
+                            continue
+                        model_name = dep_models.get((r_name, dep_name), dep_name)
+                        uncached_in = max(0, vals["prompt"] - vals["cache_read"])
+                        cost_res = self.telemetry.calculate_cost(
+                            model_name,
+                            {
+                                "uncached_input_tokens": uncached_in,
+                                "cache_read_tokens": vals["cache_read"],
+                                "cache_write_tokens": 0,
+                                "output_tokens": vals["output"],
+                            },
+                        )
+                        bucket_id = hashlib.sha256(f"{r_name}:{dep_name}:{norm_ts}".encode()).hexdigest()[:20]
+                        upserted_rows.append(
+                            (
+                                bucket_id,
+                                norm_ts,
+                                reg,
+                                r_name,
+                                dep_name,
+                                model_name,
+                                max(1, vals["reqs"]),
+                                vals["prompt"],
+                                vals["cache_read"],
+                                vals["output"],
+                                vals["prompt"] + vals["output"],
+                                cost_res["cost_usd"],
+                                synced_iso,
+                            )
+                        )
+
+            if upserted_rows:
+                with self.db.connect() as conn:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO cloud_direct_metrics VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        upserted_rows,
+                    )
+
+            self._last_monitor_sync_mono = time.monotonic()
+            self.last_monitor_sync_iso = synced_iso
+            self.last_collector_note = f"synced_{len(upserted_rows)}_buckets"
+            return {
+                "status": "ok",
+                "buckets_upserted": len(upserted_rows),
+                "last_synced_at": synced_iso,
+            }
+        finally:
+            self._lock.release()
+
+    # --- Path 3A: LiteLLM Standard Webhook Push Receiver ---
+    def ingest_litellm_webhook(self, payload: dict[str, Any] | list[dict[str, Any]], node_id: str = "litellm-webhook") -> dict[str, Any]:
+        entries = payload if isinstance(payload, list) else [payload]
+        ingested: list[str] = []
+        skipped_dup = 0
+        alerts_triggered: list[dict[str, Any]] = []
+
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            raw_id = str(item.get("request_id") or item.get("id") or item.get("call_id") or "")
+            if not raw_id:
+                raw_id = hashlib.sha256(str(item).encode()).hexdigest()[:16]
+            ext_uid = f"litellm:{raw_id}"
+
+            with self.db.connect() as conn:
+                if conn.execute("SELECT 1 FROM ingested_external_logs WHERE external_uid = ?", (ext_uid,)).fetchone():
+                    skipped_dup += 1
+                    continue
+                res_region_map = {r["name"]: r["region"] for r in conn.execute("SELECT name, region FROM foundry_resources").fetchall()}
+
+            meta = item.get("metadata") or (item.get("litellm_params") or {}).get("metadata") or {}
+            email = str(
+                item.get("user")
+                or meta.get("user_api_key_user_email")
+                or meta.get("user_api_key_alias")
+                or "litellm-caller@gateway"
+            )
+            team = str(item.get("team_id") or meta.get("user_api_key_team_alias") or "LiteLLM Gateway")
+            client_ip = str(meta.get("requester_ip_address") or item.get("requester_ip_address") or "10.0.0.1")
+            model_name = str(item.get("model") or item.get("model_group") or "gpt-5.4").replace("azure/", "")
+            api_base = str(item.get("api_base") or (item.get("litellm_params") or {}).get("api_base") or "")
+            res_name = _parse_foundry_resource_from_url(api_base)
+            region = res_region_map.get(res_name, "eastus2")
+
+            # Extract usage across LiteLLM webhook / spend-log shapes
+            resp_obj = item.get("response") or item.get("response_obj") or {}
+            usage = resp_obj.get("usage") if isinstance(resp_obj, dict) and isinstance(resp_obj.get("usage"), dict) else {}
+            if not usage and ("prompt_tokens" in item or "total_tokens" in item):
+                usage = {
+                    "prompt_tokens": int(item.get("prompt_tokens") or 0),
+                    "prompt_tokens_details": {"cached_tokens": int(item.get("cache_read_input_tokens") or 0)},
+                    "completion_tokens": int(item.get("completion_tokens") or 0),
+                }
+
+            latency_ms = int(float(item.get("response_time") or 0.85) * (1000 if float(item.get("response_time") or 0.85) < 60 else 1))
+            ttft_ms = max(40, int(latency_ms * 0.28))
+            status_code = 200 if str(item.get("status", "success")).lower() != "failure" else 500
+            raw_ts = item.get("startTime") or item.get("created_at")
+            override_ts = str(raw_ts)[:19] + "+00:00" if isinstance(raw_ts, str) and len(raw_ts) >= 19 else None
+
+            rec = self.telemetry.record_invocation(
+                principal_email=email,
+                team=team,
+                client_ip=client_ip,
+                geo_location=None,
+                user_agent="litellm-proxy",
+                auth_mode="key_vault",
+                region=region,
+                resource_name=res_name,
+                deployment_name=model_name,
+                model_name=model_name,
+                wire_api="responses",
+                status_code=status_code,
+                ttft_ms=ttft_ms,
+                latency_ms=max(50, latency_ms),
+                usage=usage,
+                prompt_preview=f"[Synced from LiteLLM Gateway · {node_id}]",
+                override_timestamp=override_ts,
+            )
+            with self.db.connect() as conn:
+                conn.execute(
+                    "INSERT OR IGNORE INTO ingested_external_logs VALUES (?,?,?,?)",
+                    (ext_uid, node_id, rec["id"], utc_now_iso()),
+                )
+            ingested.append(rec["id"])
+            alerts_triggered.extend(self.alerts.evaluate_post_invocation(rec))
+
+        return {"ingested_count": len(ingested), "skipped_duplicates": skipped_dup, "alerts_triggered": alerts_triggered}
+
+    # --- Path 3B: Active Pull Poller for Remote LiteLLM (/spend/logs) & NewAPI (/api/log) ---
+    def poll_external_gateways(self, target_node_id: str | None = None) -> dict[str, Any]:
+        with self.db.connect() as conn:
+            sql = """
+                SELECT g.*, COALESCE(c.admin_key, '') AS admin_key
+                FROM gateway_nodes g
+                LEFT JOIN gateway_node_credentials c ON g.id = c.node_id
+            """
+            params: tuple[Any, ...] = ()
+            if target_node_id:
+                sql += " WHERE g.id = ?"
+                params = (target_node_id,)
+            nodes = [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+        if not nodes:
+            return {"polled_nodes": 0, "total_ingested": 0, "details": []}
+
+        total_ingested = 0
+        details: list[dict[str, Any]] = []
+        now_iso = utc_now_iso()
+
+        with build_resilient_http_client() as http:
+            for node in nodes:
+                nid = node["id"]
+                endpoint = str(node["endpoint"]).rstrip("/")
+                admin_key = str(node.get("admin_key") or "").strip()
+                headers = {"Accept": "application/json"}
+                if admin_key:
+                    headers["Authorization"] = f"Bearer {admin_key}"
+
+                node_ingested = 0
+                status_note = "ok"
+                try:
+                    if node["engine"] == "litellm":
+                        resp = http.get(f"{endpoint}/spend/logs", headers=headers)
+                        if resp.status_code == 200:
+                            logs_payload = resp.json()
+                            items = logs_payload if isinstance(logs_payload, list) else logs_payload.get("data", [])
+                            res = self.ingest_litellm_webhook(items[:80], node_id=nid)
+                            node_ingested = int(res["ingested_count"])
+                        else:
+                            status_note = f"http_{resp.status_code}"
+                    else:
+                        # NewAPI consumption log endpoint (type=2 = token consumption logs)
+                        headers["New-Api-User"] = "1"
+                        resp = http.get(f"{endpoint}/api/log/?p=0&size=50&type=2", headers=headers)
+                        if resp.status_code == 200:
+                            body = resp.json()
+                            data_obj = body.get("data")
+                            items = data_obj.get("items", []) if isinstance(data_obj, dict) else (data_obj if isinstance(data_obj, list) else [])
+                            node_ingested = self._ingest_newapi_log_items(items, nid)
+                        else:
+                            status_note = f"http_{resp.status_code}"
+                except httpx.HTTPError as exc:
+                    status_note = f"unreachable:{exc.__class__.__name__}"
+                except Exception as exc:
+                    status_note = f"parse_err:{exc.__class__.__name__}"
+
+                with self.db.connect() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO gateway_node_credentials (node_id, admin_key, callback_url, last_polled_at, ingested_count)
+                        VALUES (?, ?, '', ?, ?)
+                        ON CONFLICT(node_id) DO UPDATE SET
+                            last_polled_at = excluded.last_polled_at,
+                            ingested_count = gateway_node_credentials.ingested_count + ?
+                        """,
+                        (nid, admin_key, now_iso, node_ingested, node_ingested),
+                    )
+                total_ingested += node_ingested
+                details.append({"node_id": nid, "engine": node["engine"], "status": status_note, "ingested": node_ingested})
+
+        self.last_gateway_poll_iso = now_iso
+        return {"polled_nodes": len(nodes), "total_ingested": total_ingested, "polled_at": now_iso, "details": details}
+
+    def _ingest_newapi_log_items(self, items: list[dict[str, Any]], node_id: str) -> int:
+        count = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            log_id = item.get("id")
+            if log_id is None:
+                continue
+            ext_uid = f"newapi:{node_id}:{log_id}"
+            with self.db.connect() as conn:
+                if conn.execute("SELECT 1 FROM ingested_external_logs WHERE external_uid = ?", (ext_uid,)).fetchone():
+                    continue
+
+            username = str(item.get("username") or item.get("token_name") or "newapi-user")
+            email = username if "@" in username else f"{username}@newapi.gateway"
+            ip_addr = str(item.get("ip") or "10.0.0.2")
+            model_name = str(item.get("model_name") or "gpt-5.4")
+            prompt_toks = int(item.get("prompt_tokens") or 0)
+            comp_toks = int(item.get("completion_tokens") or 0)
+            use_time_s = float(item.get("use_time") or 1.0)
+            latency_ms = max(60, int(use_time_s * 1000))
+            created_unix = item.get("created_at")
+            override_ts = (
+                datetime.fromtimestamp(int(created_unix), tz=timezone.utc).replace(microsecond=0).isoformat()
+                if isinstance(created_unix, (int, float)) and created_unix > 1_000_000_000
+                else None
+            )
+
+            rec = self.telemetry.record_invocation(
+                principal_email=email,
+                team=f"NewAPI ({item.get('channel_name') or item.get('channel') or 'Channel'})",
+                client_ip=ip_addr,
+                geo_location=None,
+                user_agent="newapi-gateway",
+                auth_mode="key_vault",
+                region="eastus2",
+                resource_name=f"newapi:{node_id}",
+                deployment_name=model_name,
+                model_name=model_name,
+                wire_api="chat",
+                status_code=200,
+                ttft_ms=int(latency_ms * 0.3),
+                latency_ms=latency_ms,
+                usage={"prompt_tokens": prompt_toks, "completion_tokens": comp_toks},
+                prompt_preview=f"[Synced from Remote NewAPI · Token: {item.get('token_name', 'default')}]",
+                override_timestamp=override_ts,
+            )
+            with self.db.connect() as conn:
+                conn.execute("INSERT OR IGNORE INTO ingested_external_logs VALUES (?,?,?,?)", (ext_uid, node_id, rec["id"], utc_now_iso()))
+            self.alerts.evaluate_post_invocation(rec)
+            count += 1
+        return count
+
+    # --- Long-Running Background Daemon Loop ---
+    def start_background_loop(self, interval_seconds: int = 120) -> None:
+        if os.environ.get("FG_AZURE_MODE") == "twin" or os.environ.get("FG_DISABLE_BG_COLLECTOR") == "true":
+            return
+        if self._worker and self._worker.is_alive():
+            return
+
+        self._stop_evt.clear()
+
+        def _loop() -> None:
+            # Initial non-blocking warm-up 1.5s after boot so direct Codex calls appear immediately!
+            if not self._stop_evt.wait(1.5):
+                try:
+                    self.sync_azure_monitor_metrics(force=False)
+                    self.poll_external_gateways()
+                except Exception as exc:
+                    logger.warning("Initial collector cycle warning: %s", exc)
+
+            while not self._stop_evt.wait(interval_seconds):
+                try:
+                    self.sync_azure_monitor_metrics(force=False)
+                    self.poll_external_gateways()
+                except Exception as exc:
+                    logger.warning("Background collector cycle warning: %s", exc)
+
+        self._worker = threading.Thread(target=_loop, name="fg-omni-collector", daemon=True)
+        self._worker.start()
+
+    def stop_background_loop(self) -> None:
+        self._stop_evt.set()
+
+    def get_daemon_status(self) -> dict[str, Any]:
+        sys_name = platform.system()
+        supervisor = os.environ.get("FG_SUPERVISOR_MODE", "foreground_terminal")
+        if sys_name == "Darwin" and os.path.exists(os.path.expanduser("~/Library/LaunchAgents/com.foundryguard.server.plist")):
+            supervisor = os.environ.get("FG_SUPERVISOR_MODE", "macos_launchd_service")
+        elif sys_name == "Linux" and (
+            os.path.exists("/etc/systemd/system/foundry-guard.service")
+            or os.path.exists(os.path.expanduser("~/.config/systemd/user/foundry-guard.service"))
+        ):
+            supervisor = os.environ.get("FG_SUPERVISOR_MODE", "linux_systemd_service")
+
+        return {
+            "pid": os.getpid(),
+            "os": sys_name.lower(),
+            "arch": platform.machine(),
+            "supervisor_mode": supervisor,
+            "bind_host": os.environ.get("FG_HOST", "127.0.0.1"),
+            "bind_port": int(os.environ.get("FG_PORT", "8787")),
+            "started_at": self.started_at_iso,
+            "uptime_seconds": int(time.monotonic() - self.started_at_mono),
+            "background_collector_alive": bool(self._worker and self._worker.is_alive()),
+            "last_azure_monitor_sync_at": self.last_monitor_sync_iso,
+            "last_external_gateway_poll_at": self.last_gateway_poll_iso,
+            "last_collector_note": self.last_collector_note,
+            "service_commands": {
+                "install_autostart": "./service-ctl.sh install --host 0.0.0.0 --port 8787",
+                "status": "./service-ctl.sh status",
+                "logs": "./service-ctl.sh logs",
+                "restart": "./service-ctl.sh restart",
+                "uninstall": "./service-ctl.sh uninstall",
+            },
+        }

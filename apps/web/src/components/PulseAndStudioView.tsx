@@ -237,6 +237,103 @@ export const PulseView: React.FC<{
             </div>
           )}
 
+          {/* 3-Path Omni-Telemetry Strip (Direct Cloud + Built-in :8787 + Remote LiteLLM/NewAPI) */}
+          {pulse.three_path_sources && (
+            <div className="apple-card p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
+                    三路全景流量采集中心（直连云端 + 内置网关 + 远端 LiteLLM/NewAPI）
+                    <HelpTip
+                      term="为什么分三路采集？"
+                      what="1) 直连云端旁路：无需修改客户端配置（如你现有的 Codex -sts），自动从 Azure Monitor 拉取真实云端指标；2) 内置网关 (:8787/v1)：进程内毫秒级 5W1H 明细与秒级熔断；3) 远端网关：主动穿透内网轮询或 Webhook 接收远端 LiteLLM / NewAPI 日志。"
+                    />
+                  </h3>
+                  <p className="text-[12px] text-[#86868B]">无论客户端是直连微软云还是走本地/远端网关，消耗均无盲区呈现</p>
+                </div>
+
+                <ActionButton
+                  size="sm"
+                  variant="secondary"
+                  label="立即拉取 Azure Monitor 直连流量"
+                  busyLabel="拉取云端指标..."
+                  doneLabel="直连指标已同步"
+                  actionHint="向 Azure Monitor 查询所有纳管资源过去 24h 的真实直连调用次数与 Token 消耗（免改 ~/.codex 配置）"
+                  onClick={async () => {
+                    await apiFetch("/api/v1/telemetry/sync-cloud-monitor", { method: "POST" });
+                    await onRefreshPulse();
+                  }}
+                />
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 text-[12px]">
+                <div className="rounded-2xl border border-emerald-500/20 bg-emerald-50/40 p-4 space-y-1">
+                  <div className="flex items-center justify-between text-[11px] font-medium text-emerald-800">
+                    <span>路径 1 · 直连微软云旁路 (Azure Monitor)</span>
+                    <span className="font-mono-tabular">零侵入</span>
+                  </div>
+                  <div className="text-xl font-semibold font-mono-tabular text-[#1D1D1F]">
+                    {pulse.three_path_sources.azure_monitor_direct.calls} calls · {formatNumber(pulse.three_path_sources.azure_monitor_direct.total_tokens)} tok
+                  </div>
+                  <div className="text-[11px] font-mono-tabular text-emerald-700">
+                    预估云端直连成本 {formatUsd(pulse.three_path_sources.azure_monitor_direct.cost_usd)}
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-black/[0.06] bg-[#F5F5F7]/70 p-4 space-y-1">
+                  <div className="flex items-center justify-between text-[11px] font-medium text-[#515154]">
+                    <span>路径 2 · 内置受控网关 (:8787/v1)</span>
+                    <span className="font-mono-tabular">毫秒级 5W1H</span>
+                  </div>
+                  <div className="text-xl font-semibold font-mono-tabular text-[#1D1D1F]">
+                    {pulse.three_path_sources.builtin_gateway.calls} calls · {formatNumber(pulse.three_path_sources.builtin_gateway.tokens)} tok
+                  </div>
+                  <div className="text-[11px] font-mono-tabular text-[#515154]">
+                    网关实付 {formatUsd(pulse.three_path_sources.builtin_gateway.cost_usd)}
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-black/[0.06] bg-[#F5F5F7]/70 p-4 space-y-1">
+                  <div className="flex items-center justify-between text-[11px] font-medium text-[#515154]">
+                    <span>路径 3 · 远端独立网关 (LiteLLM / NewAPI)</span>
+                    <span className="font-mono-tabular">Pull + Webhook</span>
+                  </div>
+                  <div className="text-xl font-semibold font-mono-tabular text-[#1D1D1F]">
+                    {pulse.three_path_sources.external_gateways.calls} calls · {formatNumber(pulse.three_path_sources.external_gateways.tokens)} tok
+                  </div>
+                  <div className="text-[11px] font-mono-tabular text-[#515154]">
+                    远端网关归集 {formatUsd(pulse.three_path_sources.external_gateways.cost_usd)}
+                  </div>
+                </div>
+              </div>
+
+              {pulse.three_path_sources.azure_monitor_direct.by_deployment.length > 0 && (
+                <div className="rounded-xl bg-[#F5F5F7]/60 p-3.5 space-y-2">
+                  <div className="text-[11px] font-semibold text-[#515154]">
+                    Azure Monitor 捕获到的真实云端模型调用明细（含未经过本机网关的 Codex / SDK 直连流量）
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 text-[12px] font-mono-tabular">
+                    {pulse.three_path_sources.azure_monitor_direct.by_deployment.map((d) => (
+                      <div
+                        key={`${d.resource_name}-${d.deployment_name}`}
+                        className="rounded-lg bg-white border border-black/[0.05] px-3 py-2 flex items-center justify-between"
+                      >
+                        <div className="truncate pr-2">
+                          <div className="font-sans font-semibold text-[#1D1D1F]">{d.deployment_name}</div>
+                          <div className="text-[10px] text-[#86868B]">{d.resource_name} ({d.region})</div>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <div className="font-semibold text-[#0071E3]">{d.calls} calls · {formatNumber(d.total_tokens)}</div>
+                          <div className="text-[10px] text-emerald-700">{formatUsd(d.cost_usd)}</div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* 4D Cache Token Distribution Card */}
           <div className="apple-card p-6">
             <div className="flex flex-wrap items-center justify-between gap-2">

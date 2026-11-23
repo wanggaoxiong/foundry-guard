@@ -587,3 +587,107 @@ def test_quota_cleansing_provider_grouping_benchmark_arena_and_local_edge_dashbo
     assert "privacy_locality" in edge_json["telemetry"]
 
 
+def test_three_path_remote_gateway_pull_webhook_dedup_and_alert_cooldown(client: TestClient) -> None:
+    # 1. LiteLLM Webhook Push + Idempotent Retry Deduplication
+    webhook_payload = {
+        "call_id": "call-litellm-9911",
+        "user": "remote-dev@contoso.com",
+        "team_id": "Remote Team",
+        "model": "azure/gpt-6.2-sol",
+        "api_base": "https://foundry-eastus2-prod.cognitiveservices.azure.com",
+        "response_time": 0.92,
+        "metadata": {"requester_ip_address": "20.112.52.89"},
+        "response_obj": {
+            "usage": {
+                "prompt_tokens": 10000,
+                "prompt_tokens_details": {"cached_tokens": 8000},
+                "completion_tokens": 500,
+            }
+        },
+    }
+    wh1 = client.post("/api/v1/telemetry/litellm-webhook", json=webhook_payload).json()
+    assert wh1["ingested_count"] == 1
+    # Retry with exact same call_id must be skipped cleanly
+    wh2 = client.post("/api/v1/telemetry/litellm-webhook", json=webhook_payload).json()
+    assert wh2["ingested_count"] == 0
+    assert wh2["skipped_duplicates"] == 1
+
+    # 2. Remote NewAPI Active Pull Poller (works across NAT without public IP on Guard!)
+    class MockRemoteNewAPIHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.startswith("/api/status"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"success":true,"data":{"version":"v0.9.4"}}')
+            elif self.path.startswith("/api/log/"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                payload = {
+                    "success": True,
+                    "data": {
+                        "items": [
+                            {
+                                "id": 7001,
+                                "username": "newapi_alice",
+                                "token_name": "prod-token",
+                                "model_name": "gpt-5.4",
+                                "prompt_tokens": 6400,
+                                "completion_tokens": 420,
+                                "ip": "52.184.91.12",
+                                "use_time": 1.2,
+                            }
+                        ]
+                    },
+                }
+                self.wfile.write(json.dumps(payload).encode("utf-8"))
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    httpd = HTTPServer(("127.0.0.1", 0), MockRemoteNewAPIHandler)
+    remote_port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        reg = client.post(
+            "/api/v1/gateways/bootstrap",
+            json={
+                "target_type": "external_url",
+                "external_endpoint": f"http://127.0.0.1:{remote_port}",
+                "admin_key": "newapi-root-token",
+                "engine": "newapi",
+            },
+        )
+        assert reg.status_code == 200
+        assert reg.json()["action"] == "adopted_remote_url"
+
+        polled1 = client.post("/api/v1/gateways/poll").json()
+        assert polled1["total_ingested"] == 1
+        # Polling again must deduplicate log id 7001!
+        polled2 = client.post("/api/v1/gateways/poll").json()
+        assert polled2["total_ingested"] == 0
+    finally:
+        httpd.shutdown()
+
+    pulse = client.get("/api/v1/pulse").json()
+    assert pulse["three_path_sources"]["external_gateways"]["calls"] == 2
+
+    # 3. Verify 5-Minute Alert Deduplication Cooldown (no duplicate alert spam on subsequent calls!)
+    before_alerts = len(client.get("/api/v1/alerts").json()["events"])
+    client.post("/api/v1/ledger/simulate?scenario=theft")
+    client.post("/api/v1/ledger/simulate?scenario=normal")
+    client.post("/api/v1/ledger/simulate?scenario=normal")
+    after_alerts = len(client.get("/api/v1/alerts").json()["events"])
+    assert (after_alerts - before_alerts) == 1
+
+    # 4. Verify Daemon status endpoint
+    dm = client.get("/api/v1/system/daemon")
+    assert dm.status_code == 200
+    assert dm.json()["pid"] > 0
+
+
+

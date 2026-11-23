@@ -9,7 +9,6 @@ import {
   Server,
   Shield,
   ShieldCheck,
-  Terminal,
   Unlock,
   UserPlus,
 } from "lucide-react";
@@ -32,15 +31,22 @@ interface GatewayNode {
   detected_version: string;
   synced_models_count: number;
   last_checked_at: string;
+  has_admin_key?: number;
+  callback_url?: string;
+  last_polled_at?: string | null;
+  ingested_count?: number;
 }
 
 export const GatewaysBootstrapView: React.FC<{
   gateways: GatewayNode[];
   onRefreshGateways: () => Promise<void>;
 }> = ({ gateways, onRefreshGateways }) => {
-  const [targetType, setTargetType] = useState<"local" | "ssh">("local");
+  const [targetType, setTargetType] = useState<"local" | "ssh" | "external_url">("local");
   const [sshHost, setSshHost] = useState("ubuntu@10.0.1.24");
   const [sshPort, setSshPort] = useState(22);
+  const [externalUrl, setExternalUrl] = useState("http://10.0.1.24:4000");
+  const [adminKey, setAdminKey] = useState("");
+  const [callbackBase, setCallbackBase] = useState("");
   const [engine, setEngine] = useState<"litellm" | "newapi">("litellm");
   const [mode, setMode] = useState<"auto" | "check-only" | "provision">("auto");
   const [port, setPort] = useState(4000);
@@ -54,6 +60,9 @@ export const GatewaysBootstrapView: React.FC<{
         target_type: targetType,
         ssh_host: targetType === "ssh" ? sshHost : null,
         ssh_port: sshPort,
+        external_endpoint: targetType === "external_url" ? externalUrl : null,
+        admin_key: adminKey,
+        callback_base_url: callbackBase,
         engine,
         mode,
         port,
@@ -61,6 +70,12 @@ export const GatewaysBootstrapView: React.FC<{
         wire_foundry_channels: true,
       }),
     });
+    setLastReport(res);
+    await onRefreshGateways();
+  };
+
+  const pollRemoteLogs = async () => {
+    const res = await apiFetch<Record<string, unknown>>("/api/v1/gateways/poll", { method: "POST" });
     setLastReport(res);
     await onRefreshGateways();
   };
@@ -111,22 +126,41 @@ export const GatewaysBootstrapView: React.FC<{
             </button>
           </div>
 
-          <div className="grid grid-cols-2 gap-2 rounded-xl bg-[#F5F5F7] p-1 text-[12px]">
+          <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#F5F5F7] p-1 text-[11px]">
             <button
               type="button"
               onClick={() => setTargetType("local")}
               className={`rounded-lg py-1.5 font-medium transition ${targetType === "local" ? "bg-white shadow-sm text-[#1D1D1F]" : "text-[#86868B]"}`}
             >
-              本机环境 (macOS/Linux)
+              本机部署
             </button>
             <button
               type="button"
               onClick={() => setTargetType("ssh")}
               className={`rounded-lg py-1.5 font-medium transition ${targetType === "ssh" ? "bg-white shadow-sm text-[#1D1D1F]" : "text-[#86868B]"}`}
             >
-              远程服务器 (Agentless SSH)
+              远端 SSH 部署
+            </button>
+            <button
+              type="button"
+              onClick={() => setTargetType("external_url")}
+              className={`rounded-lg py-1.5 font-medium transition ${targetType === "external_url" ? "bg-white shadow-sm text-[#1D1D1F]" : "text-[#86868B]"}`}
+            >
+              纳管已有远端 URL
             </button>
           </div>
+
+          {targetType === "external_url" && (
+            <div>
+              <label className="block text-[11px] text-[#86868B] mb-1">远端网关访问地址 (支持跨内网主动拉取日志)</label>
+              <input
+                value={externalUrl}
+                onChange={(e) => setExternalUrl(e.target.value)}
+                placeholder="http://10.0.1.24:4000"
+                className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 font-mono-tabular text-[12px]"
+              />
+            </div>
+          )}
 
           {targetType === "ssh" && (
             <div className="grid grid-cols-3 gap-2">
@@ -174,10 +208,40 @@ export const GatewaysBootstrapView: React.FC<{
             </div>
           </div>
 
-          <label className="flex items-center gap-2 text-[12px] text-[#515154]">
-            <input type="checkbox" checked={dryRun} onChange={(e) => setDryRun(e.target.checked)} />
-            安全预演模式（仅生成 Compose 与渠道配置，不拉取大镜像）
-          </label>
+          <div className="space-y-2.5 text-[12px]">
+            <div>
+              <label className="block text-[11px] text-[#86868B] mb-1">
+                网关 Admin / Master Key（选填 · 用于主动轮询拉取远端调用日志）
+              </label>
+              <input
+                type="password"
+                value={adminKey}
+                onChange={(e) => setAdminKey(e.target.value)}
+                placeholder="sk-litellm-master-... 或 NewAPI Root Token"
+                className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 font-mono-tabular text-[12px]"
+              />
+            </div>
+            {engine === "litellm" && targetType !== "external_url" && (
+              <div>
+                <label className="block text-[11px] text-[#86868B] mb-1">
+                  Foundry Guard 可达回调地址（选填 · 同网段服务器可开启实时 Webhook 推送）
+                </label>
+                <input
+                  value={callbackBase}
+                  onChange={(e) => setCallbackBase(e.target.value)}
+                  placeholder="例如 http://10.0.1.5:8787 (本机在内网可留空，自动走 Pull 拉取)"
+                  className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 font-mono-tabular text-[11px]"
+                />
+              </div>
+            )}
+          </div>
+
+          {targetType !== "external_url" && (
+            <label className="flex items-center gap-2 text-[12px] text-[#515154]">
+              <input type="checkbox" checked={dryRun} onChange={(e) => setDryRun(e.target.checked)} />
+              安全预演模式（仅生成 Compose 与渠道配置，不拉取大镜像）
+            </label>
+          )}
 
           <ActionButton
             size="full"
@@ -191,9 +255,18 @@ export const GatewaysBootstrapView: React.FC<{
 
         <div className="apple-card p-6 lg:col-span-3 flex flex-col justify-between space-y-4">
           <div>
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-[15px] font-semibold text-[#1D1D1F]">流水线执行回执与已纳管网关节点</h3>
-              <Terminal className="h-4 w-4 text-[#86868B]" />
+              <ActionButton
+                size="sm"
+                variant="secondary"
+                label="立即拉取远端网关日志"
+                busyLabel="正在轮询远端日志..."
+                doneLabel="日志已同步至账本"
+                actionHint="主动请求已注册 LiteLLM (/spend/logs) 与 NewAPI (/api/log) 接口，穿透内网 NAT 拉回调用明细并去重入库"
+                icon={<RefreshCw className="h-3 w-3" />}
+                onClick={pollRemoteLogs}
+              />
             </div>
 
             {lastReport && (
@@ -226,8 +299,12 @@ export const GatewaysBootstrapView: React.FC<{
                       </div>
                     </div>
                     <div className="text-right text-[12px]">
-                      <div className="font-semibold text-[#1D1D1F]">已绑定 {gw.synced_models_count} 个 Foundry 模型</div>
-                      <div className="text-[11px] text-[#86868B] font-mono-tabular">{gw.detected_version}</div>
+                      <div className="font-semibold text-[#1D1D1F]">
+                        已绑定 {gw.synced_models_count} 个模型 · 归集 {gw.ingested_count ?? 0} 条日志
+                      </div>
+                      <div className="text-[11px] text-[#86868B] font-mono-tabular">
+                        {gw.detected_version} {gw.last_polled_at ? `· 轮询 ${gw.last_polled_at.slice(11, 19)}` : ""}
+                      </div>
                     </div>
                   </div>
                 ))

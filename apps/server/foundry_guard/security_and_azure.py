@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import logging
 import os
 import re
 import secrets
@@ -12,12 +13,21 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
 from .az_cli_manager import AzCliManager
 from .database import Database, utc_now_iso
 from .schemas import DeploymentCreateRequest, GatewayBootstrapRequest, SecurityModeUpdateRequest
+
+logger = logging.getLogger("foundry_guard.azure")
+
+
+def build_resilient_http_client(headers: dict[str, str] | None = None) -> httpx.Client:
+    transport = httpx.HTTPTransport(retries=2)
+    timeout = httpx.Timeout(connect=6.0, read=15.0, write=10.0, pool=10.0)
+    return httpx.Client(headers=headers or {}, transport=transport, timeout=timeout)
 
 
 def _mask_secret(raw: str) -> str:
@@ -99,8 +109,24 @@ class AzureFoundryControlEngine:
         self._subs_cache: tuple[list[dict[str, Any]], float] | None = None
         self._last_sync_ts: float = 0.0
         self._last_synced_iso: str | None = None
+        self._last_network_warning: str | None = None
         self._bg_syncing: bool = False
         self._purge_non_model_quotas()
+
+    def _safe_get_json(self, http: httpx.Client, url: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        try:
+            resp = http.get(url, params=params)
+            if resp.status_code == 200:
+                return resp.json()
+            return None
+        except httpx.HTTPError as exc:
+            msg = f"{exc.__class__.__name__} on {urlparse(url).path}"
+            self._last_network_warning = msg
+            logger.warning("Transient Azure HTTP warning (gracefully handled): %s", msg)
+            return None
+        except Exception as exc:
+            logger.warning("Unexpected Azure response parse warning: %s", exc)
+            return None
 
     def _purge_non_model_quotas(self) -> None:
         with self.db.connect() as conn:
@@ -251,25 +277,22 @@ class AzureFoundryControlEngine:
         if not arm_token:
             return []
         try:
-            resp = httpx.get(
-                "https://management.azure.com/subscriptions?api-version=2022-12-01",
-                headers={"Authorization": f"Bearer {arm_token}"},
-                timeout=8.0,
-            )
-            if resp.status_code == 200:
-                items = resp.json().get("value", [])
-                parsed = [
-                    {
-                        "id": s["subscriptionId"],
-                        "name": s.get("displayName", s["subscriptionId"]),
-                        "state": s.get("state", "Enabled"),
-                        "is_default": s["subscriptionId"] == default_sub_id,
-                    }
-                    for s in items
-                    if s.get("state") == "Enabled"
-                ]
-                self._subs_cache = (parsed, now + 300.0)
-                return parsed
+            with build_resilient_http_client(headers={"Authorization": f"Bearer {arm_token}"}) as http:
+                body = self._safe_get_json(http, "https://management.azure.com/subscriptions?api-version=2022-12-01")
+                if body is not None:
+                    items = body.get("value", [])
+                    parsed = [
+                        {
+                            "id": s["subscriptionId"],
+                            "name": s.get("displayName", s["subscriptionId"]),
+                            "state": s.get("state", "Enabled"),
+                            "is_default": s["subscriptionId"] == default_sub_id,
+                        }
+                        for s in items
+                        if s.get("state") == "Enabled"
+                    ]
+                    self._subs_cache = (parsed, now + 300.0)
+                    return parsed
         except Exception:
             pass
         return []
@@ -296,21 +319,24 @@ class AzureFoundryControlEngine:
                 account_slots: dict[str, dict[str, int]] = {}
                 active_regions: set[str] = set()
 
-                with httpx.Client(headers=headers, timeout=12.0) as http:
+                self._last_network_warning = None
+                with build_resilient_http_client(headers=headers) as http:
                     for sub_id in selected_subs[:8]:
-                        acct_resp = http.get(
+                        acct_body = self._safe_get_json(
+                            http,
                             f"https://management.azure.com/subscriptions/{sub_id}/resources",
                             params={"$filter": "resourceType eq 'Microsoft.CognitiveServices/accounts'", "api-version": "2021-04-01"},
                         )
-                        accounts = acct_resp.json().get("value", []) if acct_resp.status_code == 200 else []
+                        accounts = acct_body.get("value", []) if acct_body else []
                         ai_accounts = [a for a in accounts if a.get("kind") in ("AIServices", "OpenAI")]
 
-                        proj_resp = http.get(
+                        proj_body = self._safe_get_json(
+                            http,
                             f"https://management.azure.com/subscriptions/{sub_id}/resources",
                             params={"$filter": "resourceType eq 'Microsoft.CognitiveServices/accounts/projects'", "api-version": "2021-04-01"},
                         )
-                        if proj_resp.status_code == 200:
-                            for prj in proj_resp.json().get("value", []):
+                        if proj_body:
+                            for prj in proj_body.get("value", []):
                                 full_name = prj.get("name", "")
                                 parent_acct, _, short_proj = full_name.partition("/")
                                 rg = _extract_rg_from_arm_id(prj.get("id", ""))
@@ -331,15 +357,18 @@ class AzureFoundryControlEngine:
 
                         def _fetch_acct_details(acct_obj: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
                             aid = acct_obj["id"]
-                            full_acct = http.get(f"https://management.azure.com{aid}?api-version=2023-05-01")
-                            merged_acct = full_acct.json() if full_acct.status_code == 200 else acct_obj
-                            d_res = http.get(f"https://management.azure.com{aid}/deployments?api-version=2023-05-01")
-                            deps = d_res.json().get("value", []) if d_res.status_code == 200 else []
-                            diag_res = http.get(f"https://management.azure.com{aid}/providers/microsoft.insights/diagnosticSettings?api-version=2021-05-01-preview")
-                            has_diag = bool(diag_res.json().get("value")) if diag_res.status_code == 200 else False
+                            full_acct = self._safe_get_json(http, f"https://management.azure.com{aid}?api-version=2023-05-01")
+                            merged_acct = full_acct if full_acct else acct_obj
+                            d_body = self._safe_get_json(http, f"https://management.azure.com{aid}/deployments?api-version=2023-05-01")
+                            deps = d_body.get("value", []) if d_body else []
+                            diag_body = self._safe_get_json(
+                                http,
+                                f"https://management.azure.com{aid}/providers/microsoft.insights/diagnosticSettings?api-version=2021-05-01-preview",
+                            )
+                            has_diag = bool(diag_body.get("value")) if diag_body else False
                             return merged_acct, deps, has_diag
 
-                        with ThreadPoolExecutor(max_workers=6) as pool:
+                        with ThreadPoolExecutor(max_workers=4) as pool:
                             results = list(pool.map(_fetch_acct_details, ai_accounts))
 
                         for acct, deps, has_diag in results:
@@ -413,11 +442,12 @@ class AzureFoundryControlEngine:
                                 )
 
                         for reg in sorted(active_regions | {"eastus", "eastus2"}):
-                            u_resp = http.get(
-                                f"https://management.azure.com/subscriptions/{sub_id}/providers/Microsoft.CognitiveServices/locations/{reg}/usages?api-version=2023-05-01"
+                            u_body = self._safe_get_json(
+                                http,
+                                f"https://management.azure.com/subscriptions/{sub_id}/providers/Microsoft.CognitiveServices/locations/{reg}/usages?api-version=2023-05-01",
                             )
-                            if u_resp.status_code == 200:
-                                for u in u_resp.json().get("value", []):
+                            if u_body:
+                                for u in u_body.get("value", []):
                                     u_val = str((u.get("name") or {}).get("value") or "")
                                     parts = u_val.split(".")
                                     if len(parts) >= 3 and parts[0] in ("OpenAI", "AIServices"):
@@ -537,6 +567,7 @@ class AzureFoundryControlEngine:
                 "last_synced_at": self._last_synced_iso or utc_now_iso(),
                 "age_seconds": age_sec,
                 "syncing_in_background": self._bg_syncing,
+                "last_network_warning": self._last_network_warning,
             },
             "account_slots": self.db.get_setting("account_slots"),
             "discovered_live_accounts": discovered_live or len(resources),
@@ -1033,49 +1064,93 @@ class AzureFoundryControlEngine:
 
     def bootstrap_gateway_node(self, req: GatewayBootstrapRequest) -> dict[str, Any]:
         port = req.port or (4000 if req.engine == "litellm" else 3000)
-        install_dir = str(Path.cwd() / ".foundry-guard-data" / f"gateway-{req.engine}-{port}")
-
-        cmd_args = [
-            "--engine",
-            req.engine,
-            "--mode",
-            req.mode,
-            "--port",
-            str(port),
-            "--install-dir",
-            install_dir,
-            "--json-only",
-        ]
-        if req.dry_run:
-            cmd_args.append("--dry-run")
-
-        if req.target_type == "local":
-            cmd = ["bash", str(self.bootstrap_script), *cmd_args]
-            host_label = "localhost"
-        else:
-            if not req.ssh_host:
-                raise ValueError("ssh_host is required when target_type='ssh'")
-            ssh_cmd = ["bash", str(self.remote_script), "--host", req.ssh_host, "--ssh-port", str(req.ssh_port)]
-            if req.ssh_key_path:
-                ssh_cmd.extend(["--ssh-key", req.ssh_key_path])
-            ssh_cmd.extend(["--", *cmd_args])
-            cmd = ssh_cmd
-            host_label = req.ssh_host
-
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(f"Gateway bootstrap failed: {proc.stderr.strip() or proc.stdout.strip()}")
-
-        report = json.loads(proc.stdout.strip())
         now_iso = utc_now_iso()
+        cb_url = f"{req.callback_base_url.rstrip('/')}/api/v1/telemetry/litellm-webhook" if req.callback_base_url.strip() else ""
+
+        # Direct HTTP adoption of an already-running remote/external LiteLLM or NewAPI URL (no SSH needed!)
+        if req.target_type == "external_url":
+            if not req.external_endpoint:
+                raise ValueError("external_endpoint is required when target_type='external_url'")
+            parsed = urlparse(req.external_endpoint.strip())
+            host_label = parsed.hostname or "remote-gateway"
+            port = parsed.port or port
+            endpoint_clean = req.external_endpoint.strip().rstrip("/")
+            detected_ver = "remote-adopted"
+            try:
+                with build_resilient_http_client() as http:
+                    if req.engine == "litellm":
+                        r = http.get(f"{endpoint_clean}/health/readiness")
+                        if r.status_code == 200:
+                            detected_ver = r.json().get("litellm_version", "healthy")
+                    else:
+                        r = http.get(f"{endpoint_clean}/api/status")
+                        if r.status_code == 200:
+                            detected_ver = (r.json().get("data") or {}).get("version", "healthy")
+            except Exception:
+                detected_ver = "registered-offline"
+
+            report = {
+                "engine": req.engine,
+                "action": "adopted_remote_url",
+                "skipped_install": True,
+                "existing_detected": True,
+                "detected_version": str(detected_ver),
+                "os_family": "remote",
+                "port": port,
+                "endpoint": endpoint_clean,
+                "responses_api_ready": True,
+                "message": f"Registered external {req.engine} gateway ({endpoint_clean}) for automatic log polling.",
+            }
+        else:
+            install_dir = str(Path.cwd() / ".foundry-guard-data" / f"gateway-{req.engine}-{port}")
+            cmd_args = [
+                "--engine",
+                req.engine,
+                "--mode",
+                req.mode,
+                "--port",
+                str(port),
+                "--install-dir",
+                install_dir,
+                "--json-only",
+            ]
+            if req.admin_key.strip():
+                cmd_args.extend(["--admin-key", req.admin_key.strip()])
+            if cb_url:
+                cmd_args.extend(["--callback-url", cb_url])
+            if req.dry_run:
+                cmd_args.append("--dry-run")
+
+            if req.target_type == "local":
+                cmd = ["bash", str(self.bootstrap_script), *cmd_args]
+                host_label = "localhost"
+            else:
+                if not req.ssh_host:
+                    raise ValueError("ssh_host is required when target_type='ssh'")
+                ssh_cmd = ["bash", str(self.remote_script), "--host", req.ssh_host, "--ssh-port", str(req.ssh_port)]
+                if req.ssh_key_path:
+                    ssh_cmd.extend(["--ssh-key", req.ssh_key_path])
+                ssh_cmd.extend(["--", *cmd_args])
+                cmd = ssh_cmd
+                host_label = req.ssh_host
+
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+            if proc.returncode != 0:
+                raise RuntimeError(f"Gateway bootstrap failed: {proc.stderr.strip() or proc.stdout.strip()}")
+
+            report = json.loads(proc.stdout.strip())
+            if req.target_type == "ssh" and report.get("endpoint", "").startswith("http://127.0.0.1"):
+                ssh_hostname = host_label.split("@")[-1]
+                report["endpoint"] = f"http://{ssh_hostname}:{port}"
 
         with self.db.connect() as conn:
             dep_count = conn.execute("SELECT COUNT(*) AS cnt FROM foundry_deployments").fetchone()["cnt"]
-            node_id = f"gw-{req.engine}-{host_label.replace('@', '-').replace('.', '-')}-{port}"
+            node_id = f"gw-{req.engine}-{host_label.replace('@', '-').replace('.', '-').replace(':', '-')}-{port}"
             conn.execute(
                 """
                 INSERT INTO gateway_nodes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET
+                    endpoint = excluded.endpoint,
                     action = excluded.action,
                     skipped_install = excluded.skipped_install,
                     detected_version = excluded.detected_version,
@@ -1099,9 +1174,20 @@ class AzureFoundryControlEngine:
                     now_iso,
                 ),
             )
+            conn.execute(
+                """
+                INSERT INTO gateway_node_credentials (node_id, admin_key, callback_url, last_polled_at, ingested_count)
+                VALUES (?, ?, ?, NULL, 0)
+                ON CONFLICT(node_id) DO UPDATE SET
+                    admin_key = CASE WHEN excluded.admin_key != '' THEN excluded.admin_key ELSE gateway_node_credentials.admin_key END,
+                    callback_url = CASE WHEN excluded.callback_url != '' THEN excluded.callback_url ELSE gateway_node_credentials.callback_url END
+                """,
+                (node_id, req.admin_key.strip(), cb_url),
+            )
 
         return {
             "node_id": node_id,
             "synced_foundry_deployments": dep_count if req.wire_foundry_channels else 0,
+            "telemetry_collection_mode": "pull_and_webhook" if cb_url else "active_pull_poller",
             **report,
         }

@@ -63,7 +63,32 @@ class AlertAndGuardrailEngine:
         principal_email: str | None,
         channels: list[str],
         auto_action_taken: str,
+        dedup_window_minutes: int = 5,
     ) -> dict[str, Any]:
+        # 5-Minute Alert Deduplication Cooldown: suppress repeated identical alerts within active window
+        if dedup_window_minutes > 0:
+            cutoff_iso = (datetime.now(timezone.utc) - timedelta(minutes=dedup_window_minutes)).replace(microsecond=0).isoformat()
+            with self.db.connect() as conn:
+                dup = conn.execute(
+                    """
+                    SELECT id, created_at FROM alert_events
+                    WHERE rule_name = ? AND COALESCE(principal_email, '') = COALESCE(?, '') AND created_at >= ?
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (rule_name, principal_email, cutoff_iso),
+                ).fetchone()
+            if dup:
+                return {
+                    "id": dup["id"],
+                    "deduplicated": True,
+                    "rule_name": rule_name,
+                    "severity": severity,
+                    "title": title,
+                    "principal_email": principal_email,
+                    "auto_action_taken": auto_action_taken,
+                    "created_at": dup["created_at"],
+                }
+
         notif_cfg = self.db.get_setting("notification_channels")
         teams_card = self.build_teams_adaptive_card(severity, title, detail, principal_email, auto_action_taken)
         delivery_results: dict[str, str] = {}
@@ -186,8 +211,10 @@ class AlertAndGuardrailEngine:
                         principal_email=email,
                         channels=channels,
                         auto_action_taken=action,
+                        dedup_window_minutes=int(rule["window_minutes"]),
                     )
-                    triggered.append(evt)
+                    if not evt.get("deduplicated"):
+                        triggered.append(evt)
 
             # 2. Daily Budget Cap Protection
             elif rule["metric_type"] == "daily_budget_pct" and principal:

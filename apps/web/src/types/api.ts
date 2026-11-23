@@ -3,12 +3,20 @@ export type WorkspaceMode = "azure_live" | "demo_sandbox";
 export type TabId =
   | "pulse"
   | "studio"
+  | "benchmark"
   | "local"
   | "gateways"
   | "access"
   | "ledger"
   | "guardrails"
   | "settings";
+
+export interface CacheMeta {
+  ttl_seconds: number;
+  last_synced_at?: string;
+  age_seconds: number;
+  syncing_in_background: boolean;
+}
 
 export interface Watermark {
   id: string;
@@ -33,6 +41,8 @@ export interface Watermark {
 }
 
 export interface PulseSummary {
+  workspace_mode?: WorkspaceMode;
+  cache_meta?: CacheMeta;
   security_score: number;
   security_findings: Array<{
     resource_id: string;
@@ -100,6 +110,55 @@ export interface QuotaCell {
   total_tpm_k: number;
   used_tpm_k: number;
   available_tpm_k: number;
+  provider?: string;
+  capability?: string;
+  is_deployed?: boolean;
+  is_deployed_any_region?: boolean;
+  provenance?: string;
+}
+
+export interface LocalEdgeMetrics {
+  hardware: {
+    os: string;
+    arch: string;
+    chip_model: string;
+    cpu_cores: number;
+    cpu_load_pct: number;
+    load_avg_5m: number;
+    unified_memory_gb: number;
+    disk_free_gb: number;
+  };
+  runtime: {
+    os: string;
+    arch: string;
+    running_services: Array<{
+      engine: string;
+      label: string;
+      port: number;
+      bind_address: string;
+      exposed_lan: boolean;
+      endpoint: string;
+      models: string[];
+    }>;
+    cached_weights: Array<{
+      source: string;
+      cache_dir: string;
+      models: string[];
+      size_mb: number;
+    }>;
+  };
+  security_and_vault: {
+    sandbox_posture_score: number;
+    open_findings_count: number;
+    exposed_lan_services: number;
+    vault_snapshots_count: number;
+  };
+  telemetry: {
+    local_requests_24h: number;
+    local_tokens_24h: number;
+    shadow_cloud_savings_usd: number;
+    privacy_locality: string;
+  };
 }
 
 export interface Principal {

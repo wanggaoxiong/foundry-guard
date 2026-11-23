@@ -28,8 +28,13 @@ if [[ ! -x "${REPO_DIR}/.venv/bin/python" ]]; then
   python3 -m venv "${REPO_DIR}/.venv"
 fi
 
-echo "[2/3] Installing / verifying Foundry Guard v2.0 server & fg-cli in .venv..."
-"${REPO_DIR}/.venv/bin/pip" install --quiet -e "${REPO_DIR}/apps/server[dev]"
+if [[ ! -x "${REPO_DIR}/.venv/bin/uvicorn" ]] || ! "${REPO_DIR}/.venv/bin/python" -c "import foundry_guard" >/dev/null 2>&1; then
+  echo "[2/3] Installing Foundry Guard server & fg-cli in .venv..."
+  "${REPO_DIR}/.venv/bin/pip" install --quiet --no-build-isolation -e "${REPO_DIR}/apps/server[dev]" || \
+    "${REPO_DIR}/.venv/bin/pip" install --quiet -e "${REPO_DIR}/apps/server[dev]"
+else
+  echo "[2/3] Python editable environment (.venv) is already ready — skipping slow pip network check."
+fi
 
 echo "[3/3] Starting Foundry Guard on http://127.0.0.1:${PORT} ..."
 exec env FG_DB_PATH="${REPO_DIR}/.foundry-guard-data/foundry_guard_live.db" \

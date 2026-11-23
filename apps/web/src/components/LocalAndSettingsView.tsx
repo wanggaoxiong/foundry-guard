@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { apiFetch } from "../lib/api";
 import type { FoundryProject, FoundryResource, Watermark, WorkspaceMode } from "../types/api";
+import { ActionButton, ModuleGuideBanner } from "./ActionPrimitives";
 
 interface ScanFinding {
   id: string;
@@ -107,6 +108,17 @@ export const LocalRadarAndVaultView: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      <ModuleGuideBanner
+        storageKey="local_radar_vault"
+        title="本机 AI 环境体检与多版本时间机器 (Config Vault)"
+        summary="无需依赖 az CLI 即可探测本机运行的模型与缓存，并在不破坏现有配置的前提下提供随时可回滚的安全加固"
+        steps={[
+          { label: "① 100% 本地只读扫描", detail: "检测明文 Key 散落、.gitignore 缺失、0644 权限过宽及局域网裸奔端口，明文绝不出本机。" },
+          { label: "② 先看 Diff 再签字", detail: "先预览红绿对比差异，保留全部注释与无关别名，确认后生成 SHA-256 校验快照。" },
+          { label: "③ 多版本穿梭回滚", detail: "支持在网页或断网终端执行 fg-cli vault rollback v1 秒级恢复任意历史版本。" },
+        ]}
+      />
+
       {/* Scope Switcher Banner */}
       <div className="apple-card p-5 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3">
@@ -224,20 +236,22 @@ export const LocalRadarAndVaultView: React.FC = () => {
 
               {scope === "sandbox" && report.findings.some((f) => f.remediable) && (
                 <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void previewDiff()}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-black/15 bg-white px-3.5 py-1.5 text-[12px] font-medium text-[#1D1D1F] hover:bg-[#F5F5F7]"
-                  >
-                    <FileDiff className="h-3.5 w-3.5" /> 1. 预览加固 Diff
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void applyHardening()}
-                    className="inline-flex items-center gap-1.5 rounded-full bg-[#1D1D1F] px-4 py-1.5 text-[12px] font-medium text-white hover:bg-black"
-                  >
-                    <ShieldCheck className="h-3.5 w-3.5" /> 2. 生成快照并加固
-                  </button>
+                  <ActionButton
+                    variant="secondary"
+                    label="1. 预览加固 Diff"
+                    busyLabel="生成 Diff..."
+                    doneLabel="Diff 已生成"
+                    icon={<FileDiff className="h-3.5 w-3.5" />}
+                    onClick={previewDiff}
+                  />
+                  <ActionButton
+                    variant="primary"
+                    label="2. 生成快照并加固"
+                    busyLabel="创建快照加固中..."
+                    doneLabel="已完成加固"
+                    icon={<ShieldCheck className="h-3.5 w-3.5" />}
+                    onClick={applyHardening}
+                  />
                 </div>
               )}
             </div>
@@ -704,14 +718,15 @@ export const SettingsAndOnboardingView: React.FC<{
             )}
           </div>
 
-          <button
-            type="button"
+          <ActionButton
+            size="full"
             disabled={saving}
-            onClick={() => void saveAndSync()}
-            className="w-full rounded-full bg-[#1D1D1F] py-2.5 text-[13px] font-medium text-white hover:bg-black disabled:opacity-50"
-          >
-            {saving ? "正在并发同步订阅资产与模型目录..." : "保存连接设置并全树同步 Azure Foundry"}
-          </button>
+            label="保存连接设置并全树同步 Azure Foundry"
+            busyLabel="正在并发同步订阅资产与模型目录..."
+            doneLabel="云端资产同步完成"
+            actionHint="保存订阅与自举大脑设置，并立即拉取最新 Foundry 资源、Project、模型部署与区域配额"
+            onClick={() => saveAndSync()}
+          />
         </div>
       </div>
     </div>

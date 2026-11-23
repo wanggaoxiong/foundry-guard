@@ -2,37 +2,27 @@ import React, { useState } from "react";
 import { AlertTriangle, Bell, Copy, Check, Play, ShieldBan, Sliders, X } from "lucide-react";
 import { apiFetch, formatNumber, formatUsd } from "../lib/api";
 import type { LedgerEntry, Principal } from "../types/api";
+import { ActionButton, HelpTip, ModuleGuideBanner } from "./ActionPrimitives";
 
 export const LiveLedgerView: React.FC<{
   entries: LedgerEntry[];
   pricing: Record<string, { input_per_1m: number; cache_read_per_1m: number; cache_write_per_1m: number; output_per_1m: number }>;
   principals: Principal[];
-  onRefresh: () => Promise<void>;
-}> = ({ entries, pricing, principals, onRefresh }) => {
+  onRefreshLedger: () => Promise<void>;
+}> = ({ entries, pricing, principals, onRefreshLedger }) => {
   const [selected, setSelected] = useState<LedgerEntry | null>(null);
   const [filterRegion, setFilterRegion] = useState("");
-  const [simulating, setSimulating] = useState(false);
 
   const filtered = entries.filter((e) => !filterRegion || e.region === filterRegion);
 
   const simulateNormalCall = async () => {
-    setSimulating(true);
-    try {
-      await apiFetch("/api/v1/ledger/simulate?scenario=normal", { method: "POST" });
-      await onRefresh();
-    } finally {
-      setSimulating(false);
-    }
+    await apiFetch("/api/v1/ledger/simulate?scenario=normal", { method: "POST" });
+    await onRefreshLedger();
   };
 
   const simulateTheftAttack = async () => {
-    setSimulating(true);
-    try {
-      await apiFetch("/api/v1/ledger/simulate?scenario=theft", { method: "POST" });
-      await onRefresh();
-    } finally {
-      setSimulating(false);
-    }
+    await apiFetch("/api/v1/ledger/simulate?scenario=theft", { method: "POST" });
+    await onRefreshLedger();
   };
 
   const freezePrincipalByEmail = async (email: string) => {
@@ -42,11 +32,22 @@ export const LiveLedgerView: React.FC<{
       method: "PATCH",
       body: JSON.stringify({ status: "frozen" }),
     });
-    await onRefresh();
+    await onRefreshLedger();
   };
 
   return (
     <div className="space-y-5">
+      <ModuleGuideBanner
+        storageKey="live_ledger"
+        title="5W1H 全链路实时调用账本"
+        summary="毫秒级追踪每一笔请求：谁、从哪个国家 IP、用什么终端、调了哪个 Region 的什么模型、花了多少钱"
+        steps={[
+          { label: "① 实时零延迟写入", detail: "不同于延迟 10 分钟以上的云端日志，网关账本在响应结束瞬间立即落库。" },
+          { label: "② 点击任意行看算式", detail: "点击表格任意记录可滑出右侧抽屉，查看四维缓存计费公式并支持一键封禁。" },
+          { label: "③ 内置攻防演练按钮", detail: "右上角可一键模拟正常缓存调用或跨国多 IP 盗刷，直观验证秒级自动熔断。" },
+        ]}
+      />
+
       {/* Top Filter & Live Verification Bar */}
       <div className="apple-card p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
@@ -57,6 +58,7 @@ export const LiveLedgerView: React.FC<{
             className="rounded-full border border-black/10 bg-[#F5F5F7] px-3 py-1 text-[12px]"
           >
             <option value="">全部 Foundry Regions</option>
+            <option value="eastus">eastus</option>
             <option value="eastus2">eastus2</option>
             <option value="swedencentral">swedencentral</option>
             <option value="westus3">westus3</option>
@@ -64,22 +66,24 @@ export const LiveLedgerView: React.FC<{
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={simulating}
-            onClick={() => void simulateNormalCall()}
-            className="inline-flex items-center gap-1.5 rounded-full bg-[#F5F5F7] px-3.5 py-1.5 text-[12px] font-medium text-[#1D1D1F] hover:bg-black/10"
-          >
-            <Play className="h-3.5 w-3.5 text-[#0071E3]" /> 发起真实受控调用 (/v1/responses)
-          </button>
-          <button
-            type="button"
-            disabled={simulating}
-            onClick={() => void simulateTheftAttack()}
-            className="inline-flex items-center gap-1.5 rounded-full border border-red-500/25 bg-red-50/70 px-3.5 py-1.5 text-[12px] font-medium text-red-700 hover:bg-red-100"
-          >
-            <AlertTriangle className="h-3.5 w-3.5" /> 模拟跨国多 IP 盗刷（验证秒级自动熔断）
-          </button>
+          <ActionButton
+            variant="secondary"
+            label="发起受控探测调用 (/v1/responses)"
+            busyLabel="调用写入中..."
+            doneLabel="已记录至账本"
+            actionHint="生成一笔带 80% Prompt 缓存命中的标准调用记录并实时核算费用"
+            icon={<Play className="h-3.5 w-3.5 text-[#0071E3]" />}
+            onClick={simulateNormalCall}
+          />
+          <ActionButton
+            variant="danger"
+            label="模拟跨国多 IP 盗刷（验证秒级熔断）"
+            busyLabel="模拟盗刷攻击..."
+            doneLabel="已触发自动冻结与告警"
+            actionHint="模拟同一密钥 1 分钟内从新加坡、法兰克福、圣保罗三地并发调用，触发自动冻结账号并推送告警"
+            icon={<AlertTriangle className="h-3.5 w-3.5" />}
+            onClick={simulateTheftAttack}
+          />
         </div>
       </div>
 
@@ -302,8 +306,7 @@ export const FleetAndGuardrailsView: React.FC<{
   const [teamsUrl, setTeamsUrl] = useState(alertsData.channels_config.teams_webhook_url || "");
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
 
-  const saveCodexFleet = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const saveCodexFleet = async () => {
     await apiFetch("/api/v1/codex/fleet", {
       method: "PUT",
       body: JSON.stringify({
@@ -368,6 +371,17 @@ wire_api = "${wireApi}"`;
 
   return (
     <div className="space-y-6">
+      <ModuleGuideBanner
+        storageKey="codex_and_alerts"
+        title="Codex 终端参数中心与多通道防盗刷告警"
+        summary="左侧集中下发团队 Codex 模型与推理强度（默认沙箱保护不改本机）；右侧管理异常自动熔断与通知渠道"
+        steps={[
+          { label: "① 零风险沙箱演练", detail: "点击「沙箱试同步」仅写入仓库隔离目录，绝不覆盖你现有的 ~/.codex/config.toml。" },
+          { label: "② 正式下发自带快照", detail: "员工运行同步命令前自动生成完整备份，随时一行 --rollback 原样恢复。" },
+          { label: "③ 秒级熔断 + 三通道通知", detail: "当检测到多 IP 盗刷或预算超限时，10ms 内自动冻结账号并推送 Teams/短信/邮件。" },
+        ]}
+      />
+
       {savedMsg && (
         <div className="apple-card p-3.5 text-[13px] text-emerald-700 bg-emerald-50/70 border-emerald-500/20">
           ✓ {savedMsg}
@@ -376,13 +390,19 @@ wire_api = "${wireApi}"`;
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         {/* 1. Codex Fleet Remote Parameter Management */}
-        <form onSubmit={(e) => void saveCodexFleet(e)} className="apple-card p-6 space-y-4">
+        <div className="apple-card p-6 space-y-4">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Sliders className="h-4 w-4 text-[#0071E3]" />
               <div>
-                <h3 className="text-[15px] font-semibold text-[#1D1D1F]">Codex 终端参数远程管控中心</h3>
-                <p className="text-[12px] text-[#86868B]">修改参数即刻更新受管 `~/.codex/config.toml` 与网关默认路由</p>
+                <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
+                  Codex 终端参数远程管控中心
+                  <HelpTip
+                    term="Wire API (responses vs chat)"
+                    what="新版 OpenAI Codex CLI 默认通过 /v1/responses 协议支持多工具推理与 Prompt 缓存复用，本网关已原生兼容。"
+                  />
+                </h3>
+                <p className="text-[12px] text-[#86868B]">修改参数即刻递增受管配置版本号并同步网关默认路由</p>
               </div>
             </div>
             <span className="rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[11px] font-mono-tabular">
@@ -459,20 +479,22 @@ wire_api = "${wireApi}"`;
           </div>
 
           <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={() => void runSandboxSync()}
-              className="rounded-full border border-black/10 bg-white py-2 text-[12px] font-medium text-[#1D1D1F] hover:bg-[#F5F5F7]"
-            >
-              沙箱试同步 (不碰真实 ~/.codex)
-            </button>
-            <button
-              type="button"
-              onClick={() => void runSandboxRollback()}
-              className="rounded-full border border-amber-500/30 bg-amber-50/70 py-2 text-[12px] font-medium text-amber-800 hover:bg-amber-100"
-            >
-              一键回滚快照验证
-            </button>
+            <ActionButton
+              variant="secondary"
+              label="沙箱试同步 (不碰真实 ~/.codex)"
+              busyLabel="写入沙箱中..."
+              doneLabel="沙箱已同步"
+              actionHint="仅在 .foundry-guard-data/codex-sandbox 内生成测试配置，你的本机 ~/.codex 100% 不受影响"
+              onClick={runSandboxSync}
+            />
+            <ActionButton
+              variant="amber"
+              label="一键回滚快照验证"
+              busyLabel="还原快照中..."
+              doneLabel="快照已还原"
+              actionHint="从上一次自动快照精确还原沙箱内的 config.toml 与环境变量"
+              onClick={runSandboxRollback}
+            />
           </div>
 
           {sandboxStatus && (
@@ -481,13 +503,15 @@ wire_api = "${wireApi}"`;
             </div>
           )}
 
-          <button
-            type="submit"
-            className="w-full rounded-full bg-[#1D1D1F] py-2.5 text-[13px] font-medium text-white hover:bg-black"
-          >
-            保存并推送 Codex 全局配置
-          </button>
-        </form>
+          <ActionButton
+            size="full"
+            label="保存并发布 Codex 全局配置版本"
+            busyLabel="正在递增版本并发布..."
+            doneLabel="新版本已生效"
+            actionHint="保存至控制面数据库并递增 Revision 版本号（毫秒级生效，不阻塞网络）"
+            onClick={saveCodexFleet}
+          />
+        </div>
 
         {/* 2. Multi-Channel Alerting & Guardrail Rules */}
         <div className="apple-card p-6 space-y-4">
@@ -527,13 +551,15 @@ wire_api = "${wireApi}"`;
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void saveChannelsAndTest()}
-            className="w-full rounded-full bg-[#0071E3] py-2 text-[12px] font-medium text-white hover:bg-[#0062C4]"
-          >
-            保存告警通道并发送全渠道测试通知
-          </button>
+          <ActionButton
+            size="full"
+            variant="blue"
+            label="保存告警通道并发送全渠道测试通知"
+            busyLabel="正在投递测试卡片..."
+            doneLabel="测试告警已投递"
+            actionHint="保存接收人配置，并立即生成一条 Teams Adaptive Card + 短信 + 邮件测试流水"
+            onClick={saveChannelsAndTest}
+          />
 
           <div className="divide-y divide-black/[0.05] pt-1">
             {alertsData.rules.map((r) => (

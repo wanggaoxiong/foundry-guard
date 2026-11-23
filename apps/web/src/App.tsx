@@ -1,19 +1,21 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Activity, BellRing, Cpu, KeyRound, Laptop, ListOrdered, RefreshCw, Server, Settings, Shield } from "lucide-react";
+import { Activity, BellRing, Cpu, Gauge, KeyRound, Laptop, ListOrdered, Loader2, RefreshCw, Server, Settings, Shield } from "lucide-react";
 import { apiFetch } from "./lib/api";
 import { OmniVoiceCapsule } from "./components/OmniVoiceCapsule";
 import { FoundryStudioView, PulseView } from "./components/PulseAndStudioView";
+import { BenchmarkArenaView } from "./components/BenchmarkArenaView";
 import { AccessAndKeysView, GatewaysBootstrapView } from "./components/GatewaysAndAccessView";
 import { FleetAndGuardrailsView, LiveLedgerView } from "./components/LedgerAndGuardrailsView";
 import { LocalRadarAndVaultView, SettingsAndOnboardingView } from "./components/LocalAndSettingsView";
-import type { FoundryProject, FoundryResource, LedgerEntry, Principal, PulseSummary, QuotaCell, TabId, WorkspaceMode } from "./types/api";
+import type { CacheMeta, FoundryProject, FoundryResource, LedgerEntry, Principal, PulseSummary, QuotaCell, TabId, WorkspaceMode } from "./types/api";
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; sub: string; icon: React.ComponentType<{ className?: string }> }> = [
-  { id: "pulse", label: "态势脉冲", sub: "Pulse & 4D Spend", icon: Activity },
+  { id: "pulse", label: "双域态势大盘", sub: "Cloud & Local Pulse", icon: Activity },
   { id: "studio", label: "模型与配额", sub: "Foundry Studio", icon: Cpu },
+  { id: "benchmark", label: "测速与比价", sub: "TTFT & Cost Arena", icon: Gauge },
   { id: "local", label: "本机体检与回滚", sub: "Local Radar & Vault", icon: Laptop },
   { id: "gateways", label: "网关部署舱", sub: "LiteLLM / NewAPI", icon: Server },
-  { id: "access", label: "权限与密钥", sub: "RBAC & SHA-256", icon: KeyRound },
+  { id: "access", label: "权限与密钥", sub: "2-Layer RBAC & Keys", icon: KeyRound },
   { id: "ledger", label: "全链路账本", sub: "5W1H Live Ledger", icon: ListOrdered },
   { id: "guardrails", label: "终端与告警", sub: "Codex & Alerts", icon: BellRing },
   { id: "settings", label: "连接与设置", sub: "Azure & AI Brain", icon: Settings },
@@ -22,11 +24,14 @@ const NAV_ITEMS: Array<{ id: TabId; label: string; sub: string; icon: React.Comp
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<TabId>("pulse");
   const [loading, setLoading] = useState(true);
+  const [bgActivity, setBgActivity] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const [pulse, setPulse] = useState<PulseSummary | null>(null);
   const [inventory, setInventory] = useState<{
     workspace_mode?: WorkspaceMode;
+    cache_meta?: CacheMeta;
+    account_slots?: Record<string, { used: number; limit: number; available: number }>;
     environment: { active_mode: string; user?: string; subscription_name?: string };
     resources: FoundryResource[];
     projects?: FoundryProject[];
@@ -56,6 +61,58 @@ export const App: React.FC = () => {
     events: [],
     channels_config: { email_to: "", smtp_host: "", sms_to: "", sms_webhook_url: "", teams_webhook_url: "" },
   });
+
+  // Granular, ultra-fast (<15ms) domain refreshers so buttons never trigger 7-way full-page lag!
+  const refreshPulseOnly = useCallback(async () => {
+    const p = await apiFetch<PulseSummary>("/api/v1/pulse");
+    setPulse(p);
+  }, []);
+
+  const refreshInventoryOnly = useCallback(async (force = false) => {
+    if (force) setBgActivity("正在向 Azure ARM 强制拉取最新拓扑与配额...");
+    try {
+      const [inv, p] = await Promise.all([
+        apiFetch<typeof inventory>(`/api/v1/foundry/inventory${force ? "?refresh=true" : ""}`),
+        apiFetch<PulseSummary>("/api/v1/pulse"),
+      ]);
+      setInventory(inv);
+      setPulse(p);
+    } finally {
+      if (force) setBgActivity(null);
+    }
+  }, []);
+
+  const refreshPrincipalsOnly = useCallback(async () => {
+    const pr = await apiFetch<{ items: Principal[] }>("/api/v1/principals");
+    setPrincipals(pr.items);
+  }, []);
+
+  const refreshLedgerAndAlerts = useCallback(async () => {
+    const [lg, pr, al, p] = await Promise.all([
+      apiFetch<typeof ledger>("/api/v1/ledger?limit=60"),
+      apiFetch<{ items: Principal[] }>("/api/v1/principals"),
+      apiFetch<typeof alertsData>("/api/v1/alerts"),
+      apiFetch<PulseSummary>("/api/v1/pulse"),
+    ]);
+    setLedger(lg);
+    setPrincipals(pr.items);
+    setAlertsData(al);
+    setPulse(p);
+  }, []);
+
+  const refreshGatewaysOnly = useCallback(async () => {
+    const gw = await apiFetch<{ items: never[] }>("/api/v1/gateways");
+    setGateways(gw.items);
+  }, []);
+
+  const refreshCodexAndAlertsOnly = useCallback(async () => {
+    const [cf, al] = await Promise.all([
+      apiFetch<Record<string, unknown>>("/api/v1/codex/fleet"),
+      apiFetch<typeof alertsData>("/api/v1/alerts"),
+    ]);
+    setCodexFleet(cf);
+    setAlertsData(al);
+  }, []);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -118,6 +175,11 @@ export const App: React.FC = () => {
           <OmniVoiceCapsule onNavigateTab={setActiveTab} onRefreshAll={refreshAll} />
 
           <div className="hidden items-center gap-2.5 md:flex shrink-0">
+            {bgActivity && (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-[#0071E3]/10 px-3 py-1 text-[11px] font-medium text-[#0071E3]">
+                <Loader2 className="h-3 w-3 animate-spin" /> {bgActivity}
+              </span>
+            )}
             <button
               type="button"
               onClick={() => setActiveTab("settings")}
@@ -126,7 +188,7 @@ export const App: React.FC = () => {
                   ? "bg-amber-500/15 text-amber-800 hover:bg-amber-500/25"
                   : "bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20"
               }`}
-              title="点击进入连接与订阅设置"
+              title="点击切换真实 Azure 环境 / 演示沙箱，或配置订阅范围"
             >
               <span
                 className={`h-1.5 w-1.5 rounded-full ${
@@ -141,11 +203,11 @@ export const App: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => void refreshAll()}
+              onClick={() => void refreshInventoryOnly(true)}
               className="rounded-full p-2 text-[#515154] hover:bg-black/5"
-              title="刷新实时状态"
+              title="强制跳过 5m 缓存并从 Azure 云端同步"
             >
-              <RefreshCw className="h-4 w-4" />
+              <RefreshCw className={`h-4 w-4 ${bgActivity ? "animate-spin text-[#0071E3]" : ""}`} />
             </button>
           </div>
         </div>
@@ -193,17 +255,28 @@ export const App: React.FC = () => {
             </div>
           ) : (
             <>
-              {activeTab === "pulse" && <PulseView pulse={pulse} onRefresh={refreshAll} />}
+              {activeTab === "pulse" && (
+                <PulseView
+                  pulse={pulse}
+                  onRefreshPulse={refreshPulseOnly}
+                  onForceCloudSync={() => refreshInventoryOnly(true)}
+                  onNavigateTab={setActiveTab}
+                />
+              )}
               {activeTab === "studio" && (
                 <FoundryStudioView
                   quotas={inventory.quotas}
+                  resources={inventory.resources}
+                  accountSlots={inventory.account_slots}
+                  cacheMeta={inventory.cache_meta}
                   deployments={pulse.watermarks}
-                  onRefresh={refreshAll}
+                  onRefreshInventory={refreshInventoryOnly}
                 />
               )}
+              {activeTab === "benchmark" && <BenchmarkArenaView availableModels={availableModels} />}
               {activeTab === "local" && <LocalRadarAndVaultView />}
               {activeTab === "gateways" && (
-                <GatewaysBootstrapView gateways={gateways} onRefresh={refreshAll} />
+                <GatewaysBootstrapView gateways={gateways} onRefreshGateways={refreshGatewaysOnly} />
               )}
               {activeTab === "access" && (
                 <AccessAndKeysView
@@ -211,7 +284,8 @@ export const App: React.FC = () => {
                   principals={principals}
                   rotations={inventory.recent_rotations}
                   availableModels={availableModels}
-                  onRefresh={refreshAll}
+                  onRefreshInventory={() => refreshInventoryOnly(false)}
+                  onRefreshPrincipals={refreshPrincipalsOnly}
                 />
               )}
               {activeTab === "ledger" && (
@@ -219,7 +293,7 @@ export const App: React.FC = () => {
                   entries={ledger.items}
                   pricing={ledger.pricing}
                   principals={principals}
-                  onRefresh={refreshAll}
+                  onRefreshLedger={refreshLedgerAndAlerts}
                 />
               )}
               {activeTab === "guardrails" && (
@@ -227,7 +301,7 @@ export const App: React.FC = () => {
                   codexFleet={codexFleet}
                   alertsData={alertsData}
                   availableModels={availableModels}
-                  onRefresh={refreshAll}
+                  onRefresh={refreshCodexAndAlertsOnly}
                 />
               )}
               {activeTab === "settings" && (

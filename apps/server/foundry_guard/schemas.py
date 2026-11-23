@@ -193,3 +193,20 @@ class LocalHardenRequest(BaseModel):
 class VaultRollbackRequest(BaseModel):
     version_id: str
     file_path: str | None = None
+
+
+class BenchmarkRunRequest(BaseModel):
+    target_models: list[str] = Field(default_factory=lambda: ["gpt-6.2-sol", "gpt-5.4", "DeepSeek-V4-Pro"])
+    prompt_preset: Literal["coding_refactor", "rag_synthesis", "agent_tool_call", "custom"] = "coding_refactor"
+    custom_prompt: str = ""
+    expected_output_tokens: int = Field(default=320, ge=32, le=4096)
+    live_probe: bool = False
+
+
+class CostSimulationRequest(BaseModel):
+    daily_requests: int = Field(default=5000, ge=1, le=10000000)
+    avg_input_tokens: int = Field(default=12000, ge=10, le=1000000)
+    cache_hit_ratio: float = Field(default=0.70, ge=0.0, le=0.99)
+    cache_write_ratio: float = Field(default=0.05, ge=0.0, le=0.50)
+    avg_output_tokens: int = Field(default=1200, ge=1, le=200000)
+

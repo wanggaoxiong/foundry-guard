@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from . import __version__
 from .alerts_and_guardrails import AlertAndGuardrailEngine
 from .az_cli_manager import AzCliManager
+from .benchmark_and_arena import BenchmarkAndFinOpsEngine
 from .database import Database, hash_virtual_key, utc_now_iso
 from .local_radar_and_vault import LocalRadarAndConfigVault
 from .pricing_and_telemetry import TelemetryEngine
@@ -26,9 +27,11 @@ from .schemas import (
     AlertRuleUpdateRequest,
     AuthLoginRequest,
     AzCliInstallRequest,
+    BenchmarkRunRequest,
     BlueprintExecuteRequest,
     CodexFleetConfigUpdate,
     ConnectionSettingsUpdate,
+    CostSimulationRequest,
     DeploymentCreateRequest,
     DeploymentScaleRequest,
     GatewayBootstrapRequest,
@@ -55,15 +58,25 @@ class WorkspaceBundle:
     alerts: AlertAndGuardrailEngine
     voice: FoundryVoiceCopilot
     proxy: GovernedInferenceProxy
+    benchmark: BenchmarkAndFinOpsEngine
 
 
-def _build_bundle(db: Database, az_mgr: AzCliManager) -> WorkspaceBundle:
+def _build_bundle(db: Database, az_mgr: AzCliManager, local_vault: LocalRadarAndConfigVault) -> WorkspaceBundle:
     telemetry = TelemetryEngine(db)
     azure_ctl = AzureFoundryControlEngine(db, az_manager=az_mgr)
     alerts = AlertAndGuardrailEngine(db, azure_ctl)
     voice = FoundryVoiceCopilot(db, azure_ctl, telemetry, alerts)
     proxy = GovernedInferenceProxy(db, telemetry, alerts, token_provider=azure_ctl.get_cognitive_bearer_token)
-    return WorkspaceBundle(db=db, telemetry=telemetry, azure_ctl=azure_ctl, alerts=alerts, voice=voice, proxy=proxy)
+    benchmark = BenchmarkAndFinOpsEngine(db, telemetry, local_vault, token_provider=azure_ctl.get_cognitive_bearer_token)
+    return WorkspaceBundle(
+        db=db,
+        telemetry=telemetry,
+        azure_ctl=azure_ctl,
+        alerts=alerts,
+        voice=voice,
+        proxy=proxy,
+        benchmark=benchmark,
+    )
 
 
 def create_app(db_path: str | None = None) -> FastAPI:
@@ -77,14 +90,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     if is_twin or base_db_str == ":memory:":
         single_db = Database(db_path=base_db_str, seed_demo=True)
-        live_bundle = _build_bundle(single_db, az_mgr)
+        live_bundle = _build_bundle(single_db, az_mgr, local_vault)
         demo_bundle = live_bundle
         active_mode = {"mode": "demo_sandbox"}
     else:
         live_path = str(state_dir / "foundry_guard_live.db")
         demo_path = str(state_dir / "foundry_guard_demo.db")
-        live_bundle = _build_bundle(Database(db_path=live_path, seed_demo=False), az_mgr)
-        demo_bundle = _build_bundle(Database(db_path=demo_path, seed_demo=True), az_mgr)
+        live_bundle = _build_bundle(Database(db_path=live_path, seed_demo=False), az_mgr, local_vault)
+        demo_bundle = _build_bundle(Database(db_path=demo_path, seed_demo=True), az_mgr, local_vault)
         saved_cfg = live_bundle.db.get_setting("connection_settings")
         # Default to azure_live when az CLI or token is ready; otherwise keep user's saved mode
         initial_mode = saved_cfg.get("workspace_mode", "azure_live")
@@ -193,6 +206,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         active_mode["mode"] = req.workspace_mode
         live_bundle.db.set_setting("connection_settings", merged)
         demo_bundle.db.set_setting("connection_settings", {**merged, "workspace_mode": req.workspace_mode})
+        live_bundle.azure_ctl.invalidate_caches()
 
         if req.workspace_mode == "azure_live" and not is_twin:
             live_bundle.azure_ctl.sync_azure_inventory(force_refresh=True)
@@ -200,8 +214,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return get_connection_settings()
 
     @app.get("/api/v1/settings/subscriptions")
-    def get_azure_subscriptions() -> dict[str, Any]:
-        subs = live_bundle.azure_ctl.list_subscriptions()
+    def get_azure_subscriptions(refresh: bool = False) -> dict[str, Any]:
+        subs = live_bundle.azure_ctl.list_subscriptions(force=refresh)
         cfg = live_bundle.db.get_setting("connection_settings")
         return {
             "items": subs,
@@ -223,16 +237,43 @@ def create_app(db_path: str | None = None) -> FastAPI:
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # --- 1. Pulse Overview, Dynamic Pricing & 4D Telemetry ---
+    # --- 1. Dual-Domain Pulse Overview (Cloud Foundry + Local Edge), Benchmark Arena & 4D Telemetry ---
     @app.get("/api/v1/pulse")
     def get_pulse() -> dict[str, Any]:
         b = ctx()
-        if active_mode["mode"] == "azure_live" and not is_twin:
-            b.azure_ctl.sync_azure_inventory(force_refresh=False)
+        inv = b.azure_ctl.sync_azure_inventory(force_refresh=False) if (active_mode["mode"] == "azure_live" and not is_twin) else None
         return {
             "workspace_mode": active_mode["mode"],
+            "cache_meta": inv["cache_meta"] if inv else {"ttl_seconds": 300, "age_seconds": 0, "syncing_in_background": False},
             **b.telemetry.get_pulse_summary(),
         }
+
+    @app.get("/api/v1/pulse/local-edge")
+    def get_local_edge_pulse() -> dict[str, Any]:
+        return ctx().benchmark.get_local_edge_metrics()
+
+    @app.get("/api/v1/benchmark/overview")
+    def get_benchmark_overview() -> dict[str, Any]:
+        b = ctx()
+        with b.db.connect() as conn:
+            runs = [
+                {**dict(r), "results": json.loads(r["results_json"])}
+                for r in conn.execute("SELECT * FROM benchmark_runs ORDER BY created_at DESC LIMIT 8").fetchall()
+            ]
+        default_sim = b.benchmark.simulate_equal_condition_costs(CostSimulationRequest())
+        return {
+            "passive_live_metrics": b.benchmark.get_passive_performance_summary(),
+            "recent_runs": runs,
+            "default_cost_simulation": default_sim,
+        }
+
+    @app.post("/api/v1/benchmark/run")
+    def execute_model_benchmark(req: BenchmarkRunRequest) -> dict[str, Any]:
+        return ctx().benchmark.run_benchmark(req)
+
+    @app.post("/api/v1/benchmark/cost-sim")
+    def execute_cost_simulation(req: CostSimulationRequest) -> dict[str, Any]:
+        return ctx().benchmark.simulate_equal_condition_costs(req)
 
     @app.get("/api/v1/pricing")
     def list_model_pricing() -> dict[str, Any]:

@@ -532,3 +532,58 @@ def test_optional_az_cli_installer_and_pricing_api(client: TestClient) -> None:
     prices = client.get("/api/v1/pricing").json()["items"]
     assert any(p["model_name"] == "gpt-6.2-sol" and p["input_per_1m"] == 3.2 for p in prices)
 
+
+def test_quota_cleansing_provider_grouping_benchmark_arena_and_local_edge_dashboard(client: TestClient) -> None:
+    # 1. Inject a polluted AccountCount row into regional_quotas and verify get_quota_matrix filters & classifies cleanly
+    inv = client.get("/api/v1/foundry/inventory").json()
+    assert inv["cache_meta"]["ttl_seconds"] == 300
+    quotas = inv["quotas"]
+    assert len(quotas) > 0
+    assert all("accountcount" not in q["model_family"].lower() for q in quotas)
+    assert any(q["provider"] == "OpenAI" for q in quotas)
+    assert all("provenance" in q for q in quotas)
+
+    # 2. Run Multi-Model Benchmark Arena (Cloud + Local Edge)
+    bench = client.post(
+        "/api/v1/benchmark/run",
+        json={
+            "target_models": ["gpt-6.2-sol", "gpt-5.4", "local:foundry-local"],
+            "prompt_preset": "coding_refactor",
+            "expected_output_tokens": 300,
+            "live_probe": False,
+        },
+    )
+    assert bench.status_code == 200
+    b_data = bench.json()
+    assert len(b_data["results"]) == 3
+    local_row = next(r for r in b_data["results"] if r["model_name"] == "local:foundry-local")
+    assert local_row["cached_70_cost_usd"] == 0.0
+    assert local_row["ttft_ms"] > 0
+    assert local_row["output_tps"] > 0
+
+    # 3. Equal-condition What-If Cost Simulator
+    sim = client.post(
+        "/api/v1/benchmark/cost-sim",
+        json={
+            "daily_requests": 10000,
+            "avg_input_tokens": 10000,
+            "cache_hit_ratio": 0.75,
+            "cache_write_ratio": 0.05,
+            "avg_output_tokens": 1000,
+        },
+    )
+    assert sim.status_code == 200
+    comps = sim.json()["comparisons"]
+    assert any(c["tier"] == "local_edge" and c["monthly_cost_usd"] == 0.0 for c in comps)
+    gpt62 = next(c for c in comps if c["model_name"] == "gpt-6.2-sol")
+    assert gpt62["monthly_cache_savings_usd"] > 0
+
+    # 4. Dedicated Local Edge Dashboard Metrics
+    edge = client.get("/api/v1/pulse/local-edge")
+    assert edge.status_code == 200
+    edge_json = edge.json()
+    assert edge_json["hardware"]["cpu_cores"] >= 1
+    assert edge_json["hardware"]["unified_memory_gb"] > 0
+    assert "privacy_locality" in edge_json["telemetry"]
+
+

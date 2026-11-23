@@ -30,22 +30,28 @@ Foundry Guard 为企业安全、可观测、零摩擦地使用 **Microsoft Azure
 
 ## 快速启动
 
-### 方式一：本地极速启动（单端口同时承载 API、受控网关与极简控制台）
+### 方式一：macOS (M1/M2/M3/M4 & Intel) 零侵入安全启动（推荐）
+
+默认启动与测试完全隔离在仓库内 `.foundry-guard-data/` 目录，**绝不会修改你现有的 `~/.codex/config.toml` 或系统环境变量**：
+
+```bash
+chmod +x ./start-mac.sh
+./start-mac.sh
+```
+
+浏览器打开 `http://127.0.0.1:8787` 即可体验完整控制台与顶部语音指令舱（快捷键 `⌘K`）。
+
+### 方式二：手动分步启动
 
 ```bash
 # 1. 构建前端极简控制台
-cd apps/web
-npm install
-npm run build
+cd apps/web && npm install && npm run build && cd ../..
 
-# 2. 启动后端控制面与数据面代理 (默认监听 http://127.0.0.1:8787)
-cd ../..
+# 2. 启动后端控制面与数据面代理
 python3 -m venv .venv
 .venv/bin/pip install -e "apps/server[dev]"
 .venv/bin/uvicorn foundry_guard.main:app --host 127.0.0.1 --port 8787
 ```
-
-浏览器打开 `http://127.0.0.1:8787` 即可体验完整控制台与顶部语音指令舱（快捷键 `⌘K`）。
 
 ### 方式二：Docker Compose 生产编排启动
 
@@ -67,12 +73,25 @@ docker compose -f deploy/docker-compose.yml up -d --build
 ./packages/bootstrap/remote-deploy.sh --host ubuntu@203.0.113.10 -- --engine newapi --mode auto
 ```
 
-### 2. 终端 Codex 配置文件一键同步
+### 2. 终端 Codex 配置文件沙箱验证、正式同步与一键回滚
 
 ```bash
+# A. 沙箱隔离测试（推荐先跑：仅写入 ./.foundry-guard-data/codex-sandbox，绝不碰真实的 ~/.codex）
+python3 packages/codex-sync/foundry-codex-sync.py \
+  --sandbox \
+  --server http://127.0.0.1:8787 \
+  --email alice@contoso.com
+
+# B. 正式应用到本机 ~/.codex/config.toml（每次写入前自动保存完整二进制快照与 launchctl 状态）
 python3 packages/codex-sync/foundry-codex-sync.py \
   --server http://127.0.0.1:8787 \
   --email alice@contoso.com
+
+# C. 查看历史备份快照列表
+python3 packages/codex-sync/foundry-codex-sync.py --list-backups
+
+# D. 一键无损回滚（精确恢复原有的 ~/.codex/config.toml、.zprofile 与 macOS launchctl 变量）
+python3 packages/codex-sync/foundry-codex-sync.py --rollback
 ```
 
 ### 3. Entra ID 60m STS 访问令牌自动续期守护进程

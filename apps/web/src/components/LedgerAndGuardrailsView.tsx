@@ -367,7 +367,24 @@ export const FleetAndGuardrailsView: React.FC<{
     await onRefresh();
   };
 
-  const syncCommand = `python3 packages/codex-sync/foundry-codex-sync.py --server http://127.0.0.1:8787 --email alice@contoso.com`;
+  const syncCommand = `python3 packages/codex-sync/foundry-codex-sync.py --sandbox --server http://127.0.0.1:8787 --email alice@contoso.com`;
+  const rollbackCommand = `python3 packages/codex-sync/foundry-codex-sync.py --rollback`;
+  const [sandboxStatus, setSandboxStatus] = useState<string | null>(null);
+
+  const runSandboxSync = async () => {
+    const res = await apiFetch<{ snapshot_id: string; config_file: string }>("/api/v1/codex/sandbox-sync", { method: "POST" });
+    setSandboxStatus(`沙箱同步完成（快照 ${res.snapshot_id}），隔离写入 ${res.config_file}，本机 ~/.codex 未受任何改动。`);
+  };
+
+  const runSandboxRollback = async () => {
+    try {
+      const res = await apiFetch<{ snapshot_id: string }>("/api/v1/codex/sandbox-rollback", { method: "POST" });
+      setSandboxStatus(`已一键回滚至快照 ${res.snapshot_id}，配置文件与环境块已精确还原！`);
+    } catch (err) {
+      setSandboxStatus(`提示：${(err as Error).message}`);
+    }
+  };
+
   const tomlPreview = `# Managed by Foundry Guard (revision ${String(codexFleet.revision || 1)})
 model = "${model}"
 model_provider = "foundry-guard"
@@ -453,20 +470,46 @@ wire_api = "${wireApi}"`;
             {tomlPreview}
           </pre>
 
-          <div className="flex items-center justify-between gap-2 rounded-xl bg-[#F5F5F7] px-3 py-2 text-[11px] font-mono-tabular">
-            <span className="truncate">{syncCommand}</span>
+          <div className="space-y-2 rounded-xl bg-[#F5F5F7] p-3 text-[11px] font-mono-tabular">
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate" title={syncCommand}>沙箱测试: {syncCommand}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(syncCommand);
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 1500);
+                }}
+                className="shrink-0 inline-flex items-center gap-1 text-[#0071E3]"
+              >
+                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />} 复制沙箱命令
+              </button>
+            </div>
+            <div className="text-[#515154]">正式环境一键回滚: {rollbackCommand}</div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
-              onClick={() => {
-                void navigator.clipboard?.writeText(syncCommand);
-                setCopied(true);
-                setTimeout(() => setCopied(false), 1500);
-              }}
-              className="shrink-0 inline-flex items-center gap-1 text-[#0071E3]"
+              onClick={() => void runSandboxSync()}
+              className="rounded-full border border-black/10 bg-white py-2 text-[12px] font-medium text-[#1D1D1F] hover:bg-[#F5F5F7]"
             >
-              {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />} 复制同步命令
+              沙箱试同步 (不碰真实 ~/.codex)
+            </button>
+            <button
+              type="button"
+              onClick={() => void runSandboxRollback()}
+              className="rounded-full border border-amber-500/30 bg-amber-50/70 py-2 text-[12px] font-medium text-amber-800 hover:bg-amber-100"
+            >
+              一键回滚快照验证
             </button>
           </div>
+
+          {sandboxStatus && (
+            <div className="rounded-xl bg-[#F5F5F7] px-3 py-2 text-[12px] text-[#1D1D1F]">
+              {sandboxStatus}
+            </div>
+          )}
 
           <button
             type="submit"

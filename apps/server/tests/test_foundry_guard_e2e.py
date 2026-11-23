@@ -282,8 +282,11 @@ def test_idempotent_bootstrap_adopt_vs_dry_run_provision(tmp_path: Path) -> None
 
 def test_codex_sync_cli_writes_responses_wire_api_and_shell_block(tmp_path: Path) -> None:
     fake_home = tmp_path / "dev-home"
-    fake_home.mkdir()
-    (fake_home / ".zprofile").write_text("# existing user zprofile\nexport PATH=$PATH:/usr/local/bin\n", encoding="utf-8")
+    (fake_home / ".codex").mkdir(parents=True)
+    original_toml = '# User original codex config\nmodel = "my-custom-model"\n'
+    original_zprofile = "# existing user zprofile\nexport PATH=$PATH:/usr/local/bin\n"
+    (fake_home / ".codex" / "config.toml").write_text(original_toml, encoding="utf-8")
+    (fake_home / ".zprofile").write_text(original_zprofile, encoding="utf-8")
 
     proc = subprocess.run(
         [
@@ -307,13 +310,34 @@ def test_codex_sync_cli_writes_responses_wire_api_and_shell_block(tmp_path: Path
     )
     summary = json.loads(proc.stdout)
     assert summary["status"] == "synced"
+    assert summary["snapshot_id"]
     toml_text = (fake_home / ".codex" / "config.toml").read_text(encoding="utf-8")
     assert 'wire_api = "responses"' in toml_text
     assert 'model = "gpt-5.4"' in toml_text
     assert 'model_reasoning_effort = "high"' in toml_text
     zprofile_text = (fake_home / ".zprofile").read_text(encoding="utf-8")
     assert "fg-vk-alice-testkey" in zprofile_text
-    assert "# existing user zprofile" in zprofile_text
+
+    # List snapshots and rollback -> must restore original config.toml and .zprofile byte-for-byte!
+    list_proc = subprocess.run(
+        [sys.executable, str(CODEX_SYNC_PY), "--home-dir", str(fake_home), "--list-backups"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    snaps = json.loads(list_proc.stdout)["snapshots"]
+    assert len(snaps) == 1
+    assert snaps[0]["had_original_config"] is True
+
+    rb_proc = subprocess.run(
+        [sys.executable, str(CODEX_SYNC_PY), "--home-dir", str(fake_home), "--rollback", "--no-os-env"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(rb_proc.stdout)["status"] == "rolled_back"
+    assert (fake_home / ".codex" / "config.toml").read_text(encoding="utf-8") == original_toml
+    assert (fake_home / ".zprofile").read_text(encoding="utf-8") == original_zprofile
 
 
 def test_gateway_bootstrap_api_and_codex_profile_endpoint(client: TestClient) -> None:
@@ -338,6 +362,14 @@ def test_gateway_bootstrap_api_and_codex_profile_endpoint(client: TestClient) ->
     assert prof.status_code == 200
     assert prof.json()["wire_api"] == "responses"
     assert prof.json()["api_key"].startswith("fg-vk-")
+
+    # Verify Dashboard isolated sandbox sync & one-click rollback API
+    sb_sync = client.post("/api/v1/codex/sandbox-sync?email=alice@contoso.com")
+    assert sb_sync.status_code == 200
+    assert sb_sync.json()["status"] == "synced"
+    sb_rb = client.post("/api/v1/codex/sandbox-rollback")
+    assert sb_rb.status_code == 200
+    assert sb_rb.json()["status"] == "rolled_back"
 
     spa = client.get("/")
     assert spa.status_code == 200

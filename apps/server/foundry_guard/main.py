@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import secrets
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -339,6 +341,46 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "principal_email": p["email"],
             "model": effective_model,
             "api_key": p["virtual_key"],
+        }
+
+    def _load_codex_sync_module() -> Any:
+        sync_script = Path(__file__).resolve().parents[3] / "packages" / "codex-sync" / "foundry-codex-sync.py"
+        spec = importlib.util.spec_from_file_location("foundry_codex_sync", str(sync_script))
+        if not spec or not spec.loader:
+            raise RuntimeError("Unable to load foundry-codex-sync.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["foundry_codex_sync"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    def _sandbox_codex_home() -> Path:
+        base = Path(db.db_path).resolve().parent if db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
+        return base / "codex-sandbox"
+
+    @app.post("/api/v1/codex/sandbox-sync")
+    def sandbox_sync_codex(email: str | None = None) -> dict[str, Any]:
+        """Applies Codex profile strictly inside isolated .foundry-guard-data/codex-sandbox (never touches real ~/.codex)."""
+        mod = _load_codex_sync_module()
+        prof = get_codex_user_profile(email=email)
+        sb_home = _sandbox_codex_home()
+        res = mod.apply_codex_profile(prof, home_dir=sb_home, apply_os_env=False)
+        return {
+            **res,
+            "snapshots": mod.list_snapshots(sb_home),
+        }
+
+    @app.post("/api/v1/codex/sandbox-rollback")
+    def sandbox_rollback_codex(snapshot_id: str | None = None) -> dict[str, Any]:
+        """Rolls back isolated sandbox Codex config to previous snapshot."""
+        mod = _load_codex_sync_module()
+        sb_home = _sandbox_codex_home()
+        try:
+            res = mod.rollback_snapshot(sb_home, snapshot_id=snapshot_id, apply_os_env=False)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            **res,
+            "snapshots": mod.list_snapshots(sb_home),
         }
 
     # --- 6. Guardrail Alert Rules & Multi-Channel Dispatch ---

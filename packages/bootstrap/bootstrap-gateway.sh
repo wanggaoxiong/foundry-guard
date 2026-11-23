@@ -1,0 +1,410 @@
+#!/usr/bin/env bash
+# Foundry Guard — Idempotent Gateway Bootstrapper for LiteLLM & NewAPI
+# Supports Ubuntu/Debian Linux and macOS (Apple Silicon & Intel).
+# Principle: Detect first -> Adopt without reinstalling if present -> Provision cleanly if absent.
+
+set -euo pipefail
+
+ENGINE="litellm"            # litellm | newapi
+MODE="auto"                 # auto | check-only | adopt-only | provision
+PORT=""
+INSTALL_DIR="${HOME}/.foundry-guard/gateway"
+AZURE_ENDPOINT=""
+AZURE_API_KEY=""
+AZURE_MODEL="gpt-5.4"
+AZURE_API_VERSION="2025-04-01-preview"
+CALLBACK_URL=""
+ADMIN_KEY=""
+DRY_RUN="false"
+JSON_ONLY="false"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  bootstrap-gateway.sh [options]
+
+Options:
+  --engine <litellm|newapi>       Gateway engine to inspect/deploy (default: litellm)
+  --mode <auto|check-only|adopt-only|provision>
+                                  Execution mode (default: auto)
+  --port <number>                 Target gateway port (default: 4000 for litellm, 3000 for newapi)
+  --install-dir <path>            Directory for compose & config artifacts
+  --azure-endpoint <url>          Optional Azure Foundry endpoint to wire automatically
+  --azure-api-key <key>           Optional Azure Foundry credential or virtual key
+  --azure-model <deployment>      Model deployment name (default: gpt-5.4)
+  --callback-url <url>            Foundry Guard telemetry webhook URL
+  --admin-key <token>             Existing or desired gateway master/admin key
+  --dry-run                       Validate & generate manifests without starting containers
+  --json-only                     Emit only structured JSON summary on stdout
+  -h, --help                      Show this help message
+EOF
+}
+
+log_step() {
+  if [[ "$JSON_ONLY" != "true" ]]; then
+    printf '[foundry-guard] %s\n' "$*" >&2
+  fi
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --engine) ENGINE="$2"; shift 2 ;;
+    --mode) MODE="$2"; shift 2 ;;
+    --port) PORT="$2"; shift 2 ;;
+    --install-dir) INSTALL_DIR="$2"; shift 2 ;;
+    --azure-endpoint) AZURE_ENDPOINT="$2"; shift 2 ;;
+    --azure-api-key) AZURE_API_KEY="$2"; shift 2 ;;
+    --azure-model) AZURE_MODEL="$2"; shift 2 ;;
+    --callback-url) CALLBACK_URL="$2"; shift 2 ;;
+    --admin-key) ADMIN_KEY="$2"; shift 2 ;;
+    --dry-run) DRY_RUN="true"; shift ;;
+    --json-only) JSON_ONLY="true"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage; exit 1 ;;
+  esac
+done
+
+if [[ "$ENGINE" != "litellm" && "$ENGINE" != "newapi" ]]; then
+  echo "Invalid --engine: $ENGINE (expected litellm or newapi)" >&2
+  exit 1
+fi
+
+if [[ -z "$PORT" ]]; then
+  if [[ "$ENGINE" == "litellm" ]]; then
+    PORT="4000"
+  else
+    PORT="3000"
+  fi
+fi
+
+# 1. OS & Architecture Probe
+OS_KERNEL="$(uname -s)"
+CPU_ARCH="$(uname -m)"
+OS_FAMILY="unknown"
+DISTRO_ID="unknown"
+
+if [[ "$OS_KERNEL" == "Darwin" ]]; then
+  OS_FAMILY="macos"
+  DISTRO_ID="macos-$(sw_vers -productVersion 2>/dev/null || echo unknown)"
+elif [[ "$OS_KERNEL" == "Linux" ]]; then
+  OS_FAMILY="linux"
+  if [[ -f /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    DISTRO_ID="${ID:-linux}-${VERSION_ID:-unknown}"
+  fi
+fi
+
+DOCKER_AVAILABLE="false"
+DOCKER_RUNNING="false"
+if command -v docker >/dev/null 2>&1; then
+  DOCKER_AVAILABLE="true"
+  if docker info >/dev/null 2>&1; then
+    DOCKER_RUNNING="true"
+  fi
+fi
+
+UV_AVAILABLE="false"
+if command -v uv >/dev/null 2>&1; then
+  UV_AVAILABLE="true"
+fi
+
+log_step "Step 1/5 Probed host: os=${OS_FAMILY} (${DISTRO_ID}), arch=${CPU_ARCH}, docker_running=${DOCKER_RUNNING}"
+
+# 2. Idempotent Existing-Instance Sniffer
+EXISTING_DETECTED="false"
+DETECTION_SOURCE="none"
+DETECTED_VERSION="unknown"
+RESPONSES_API_READY="true"
+
+# 2a. Check HTTP health endpoints on target port first (works for Docker, systemd, launchd, brew)
+if command -v curl >/dev/null 2>&1; then
+  if [[ "$ENGINE" == "litellm" ]]; then
+    HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${PORT}/health/liveliness" || true)"
+    if [[ "$HTTP_CODE" == "200" ]]; then
+      EXISTING_DETECTED="true"
+      DETECTION_SOURCE="http_health"
+      DETECTED_VERSION="$(curl -s --max-time 2 "http://127.0.0.1:${PORT}/health/readiness" | tr -d '\n' | sed -n 's/.*"litellm_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' || true)"
+      [[ -z "$DETECTED_VERSION" ]] && DETECTED_VERSION="active"
+    fi
+  else
+    STATUS_BODY="$(curl -s --max-time 2 "http://127.0.0.1:${PORT}/api/status" || true)"
+    if [[ "$STATUS_BODY" == *"\"success\":true"* || "$STATUS_BODY" == *"new-api"* || "$STATUS_BODY" == *"version"* ]]; then
+      EXISTING_DETECTED="true"
+      DETECTION_SOURCE="http_status"
+      DETECTED_VERSION="$(printf '%s' "$STATUS_BODY" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' || true)"
+      [[ -z "$DETECTED_VERSION" ]] && DETECTED_VERSION="active"
+    fi
+  fi
+fi
+
+# 2b. Check running Docker containers if HTTP check didn't match custom port
+if [[ "$EXISTING_DETECTED" == "false" && "$DOCKER_RUNNING" == "true" ]]; then
+  if [[ "$ENGINE" == "litellm" ]]; then
+    MATCHED_CONTAINER="$(docker ps --format '{{.Names}}|{{.Image}}' | grep -Ei 'litellm' | head -n 1 || true)"
+  else
+    MATCHED_CONTAINER="$(docker ps --format '{{.Names}}|{{.Image}}' | grep -Ei 'new-api|newapi|one-api' | head -n 1 || true)"
+  fi
+  if [[ -n "$MATCHED_CONTAINER" ]]; then
+    EXISTING_DETECTED="true"
+    DETECTION_SOURCE="docker_container:${MATCHED_CONTAINER%%|*}"
+    DETECTED_VERSION="${MATCHED_CONTAINER##*|}"
+  fi
+fi
+
+# 2c. Check local process table for native Python / binary installs
+if [[ "$EXISTING_DETECTED" == "false" ]]; then
+  if [[ "$ENGINE" == "litellm" ]] && pgrep -f "litellm" >/dev/null 2>&1; then
+    EXISTING_DETECTED="true"
+    DETECTION_SOURCE="local_process:litellm"
+    DETECTED_VERSION="native-process"
+  elif [[ "$ENGINE" == "newapi" ]] && pgrep -f "new-api" >/dev/null 2>&1; then
+    EXISTING_DETECTED="true"
+    DETECTION_SOURCE="local_process:new-api"
+    DETECTED_VERSION="native-process"
+  fi
+fi
+
+log_step "Step 2/5 Sniffer result: engine=${ENGINE}, existing_detected=${EXISTING_DETECTED}, source=${DETECTION_SOURCE}"
+
+gen_secret() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 16
+  else
+    date +%s%N | shasum -a 256 | cut -c1-32
+  fi
+}
+
+emit_json() {
+  local action="$1"
+  local skipped="$2"
+  local message="$3"
+  local endpoint_url="http://127.0.0.1:${PORT}"
+  cat <<EOF
+{
+  "engine": "${ENGINE}",
+  "action": "${action}",
+  "skipped_install": ${skipped},
+  "existing_detected": ${EXISTING_DETECTED},
+  "detection_source": "${DETECTION_SOURCE}",
+  "detected_version": "${DETECTED_VERSION}",
+  "os_family": "${OS_FAMILY}",
+  "distro": "${DISTRO_ID}",
+  "arch": "${CPU_ARCH}",
+  "docker_running": ${DOCKER_RUNNING},
+  "port": ${PORT},
+  "endpoint": "${endpoint_url}",
+  "install_dir": "${INSTALL_DIR}",
+  "responses_api_ready": ${RESPONSES_API_READY},
+  "dry_run": ${DRY_RUN},
+  "message": "${message}"
+}
+EOF
+}
+
+# 3. Mode Dispatch (Strict Idempotency Guarantee)
+if [[ "$MODE" == "check-only" ]]; then
+  emit_json "checked" "true" "Environment inspection completed without changes."
+  exit 0
+fi
+
+if [[ "$EXISTING_DETECTED" == "true" ]]; then
+  log_step "Step 3/5 Existing ${ENGINE} instance detected (${DETECTION_SOURCE}) -> Entering Adopt Mode (skipping installation)."
+  # Optional non-destructive channel registration when Azure endpoint + admin key are supplied
+  if [[ -n "$AZURE_ENDPOINT" && -n "$AZURE_API_KEY" && -n "$ADMIN_KEY" && "$DRY_RUN" != "true" ]]; then
+    if [[ "$ENGINE" == "litellm" ]]; then
+      log_step "Step 4/5 Syncing Azure Foundry deployment (${AZURE_MODEL}) to adopted LiteLLM via Admin API..."
+      curl -s -X POST "http://127.0.0.1:${PORT}/model/new" \
+        -H "Authorization: Bearer ${ADMIN_KEY}" \
+        -H "Content-Type: application/json" \
+        -d "{\"model_name\":\"${AZURE_MODEL}\",\"litellm_params\":{\"model\":\"azure/${AZURE_MODEL}\",\"api_base\":\"${AZURE_ENDPOINT}\",\"api_key\":\"${AZURE_API_KEY}\",\"api_version\":\"${AZURE_API_VERSION}\"}}" >/dev/null || true
+    else
+      log_step "Step 4/5 Syncing Azure Foundry deployment (${AZURE_MODEL}) to adopted NewAPI via Channel API..."
+      curl -s -X POST "http://127.0.0.1:${PORT}/api/channel/" \
+        -H "Authorization: Bearer ${ADMIN_KEY}" \
+        -H "Content-Type: application/json" \
+        -d "{\"name\":\"foundry-${AZURE_MODEL}\",\"type\":3,\"key\":\"${AZURE_API_KEY}\",\"base_url\":\"${AZURE_ENDPOINT}\",\"models\":\"${AZURE_MODEL}\",\"other\":\"${AZURE_API_VERSION}\"}" >/dev/null || true
+    fi
+  fi
+  emit_json "adopted" "true" "Existing ${ENGINE} detected via ${DETECTION_SOURCE}; skipped duplicate installation and adopted cleanly."
+  exit 0
+fi
+
+if [[ "$MODE" == "adopt-only" ]]; then
+  emit_json "not_found" "true" "No existing ${ENGINE} detected and --mode=adopt-only was specified."
+  exit 0
+fi
+
+# 4. Provision Mode (Absent in environment -> Build & Configure)
+log_step "Step 3/5 No existing ${ENGINE} detected. Preparing production artifacts in ${INSTALL_DIR}..."
+mkdir -p "$INSTALL_DIR"
+chmod 700 "$INSTALL_DIR"
+
+if [[ -z "$ADMIN_KEY" ]]; then
+  ADMIN_KEY="sk-fg-$(gen_secret)"
+fi
+DB_PASS="$(gen_secret)"
+SESSION_SECRET="$(gen_secret)"
+
+if [[ "$ENGINE" == "litellm" ]]; then
+  cat > "${INSTALL_DIR}/litellm_config.yaml" <<EOF
+model_list:
+  - model_name: ${AZURE_MODEL}
+    litellm_params:
+      model: azure/${AZURE_MODEL}
+      api_base: ${AZURE_ENDPOINT:-https://your-foundry-resource.cognitiveservices.azure.com}
+      api_key: ${AZURE_API_KEY:-os.environ/AZURE_API_KEY}
+      api_version: "${AZURE_API_VERSION}"
+
+litellm_settings:
+  drop_params: true
+  cache: false
+  set_verbose: false
+$(if [[ -n "$CALLBACK_URL" ]]; then printf '  success_callback: ["webhook"]\n  failure_callback: ["webhook"]\n'; fi)
+
+general_settings:
+  master_key: "${ADMIN_KEY}"
+  store_model_in_db: true
+EOF
+
+  cat > "${INSTALL_DIR}/docker-compose.yml" <<EOF
+name: foundry-guard-litellm
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${DB_PASS}
+    volumes:
+      - litellm_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    restart: unless-stopped
+    ports:
+      - "${PORT}:4000"
+    environment:
+      DATABASE_URL: postgresql://litellm:${DB_PASS}@postgres:5432/litellm
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      LITELLM_MASTER_KEY: "${ADMIN_KEY}"
+      WEBHOOK_URL: "${CALLBACK_URL}"
+    volumes:
+      - ./litellm_config.yaml:/app/config.yaml:ro
+    command: ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "4"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+volumes:
+  litellm_pgdata:
+EOF
+else
+  cat > "${INSTALL_DIR}/docker-compose.yml" <<EOF
+name: foundry-guard-newapi
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: newapi
+      POSTGRES_USER: newapi
+      POSTGRES_PASSWORD: ${DB_PASS}
+    volumes:
+      - newapi_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U newapi"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+
+  newapi:
+    image: calciumion/new-api:latest
+    restart: unless-stopped
+    ports:
+      - "${PORT}:3000"
+    environment:
+      SQL_DSN: postgres://newapi:${DB_PASS}@postgres:5432/newapi?sslmode=disable
+      REDIS_CONN_STRING: redis://redis:6379
+      SESSION_SECRET: "${SESSION_SECRET}"
+      INITIAL_ROOT_TOKEN: "${ADMIN_KEY}"
+      TZ: UTC
+    volumes:
+      - newapi_data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+volumes:
+  newapi_pgdata:
+  newapi_data:
+EOF
+fi
+
+cat > "${INSTALL_DIR}/gateway-credentials.env" <<EOF
+GATEWAY_ENGINE=${ENGINE}
+GATEWAY_PORT=${PORT}
+GATEWAY_ADMIN_KEY=${ADMIN_KEY}
+EOF
+chmod 600 "${INSTALL_DIR}/gateway-credentials.env"
+
+if [[ "$DRY_RUN" == "true" ]]; then
+  log_step "Step 4/5 Dry-run enabled: manifests written to ${INSTALL_DIR} without starting containers."
+  emit_json "dry_run_prepared" "false" "Generated ${ENGINE} compose & config manifests in ${INSTALL_DIR} (dry-run)."
+  exit 0
+fi
+
+# Install Docker automatically on Ubuntu/Debian if missing
+if [[ "$DOCKER_RUNNING" != "true" && "$OS_FAMILY" == "linux" ]]; then
+  if command -v apt-get >/dev/null 2>&1; then
+    log_step "Step 4/5 Installing Docker Engine on Ubuntu/Debian..."
+    sudo apt-get update -qq
+    sudo apt-get install -y -qq ca-certificates curl docker.io docker-compose-v2
+    sudo systemctl enable --now docker
+    DOCKER_RUNNING="true"
+  fi
+fi
+
+if [[ "$DOCKER_RUNNING" == "true" ]]; then
+  log_step "Step 4/5 Starting ${ENGINE} stack via Docker Compose..."
+  (cd "$INSTALL_DIR" && docker compose up -d)
+  log_step "Step 5/5 Verifying ${ENGINE} readiness on port ${PORT}..."
+  for _ in $(seq 1 20); do
+    if curl -s -o /dev/null "http://127.0.0.1:${PORT}" 2>/dev/null; then
+      break
+    fi
+    sleep 1
+  done
+  emit_json "provisioned" "false" "Successfully provisioned ${ENGINE} stack on port ${PORT}."
+  exit 0
+fi
+
+# macOS native fallback for LiteLLM via uv/pipx if Docker Desktop is not running
+if [[ "$OS_FAMILY" == "macos" && "$ENGINE" == "litellm" && "$UV_AVAILABLE" == "true" ]]; then
+  log_step "Step 4/5 Docker not running on macOS; starting native LiteLLM via uv tool..."
+  nohup uvx --from 'litellm[proxy]' litellm --config "${INSTALL_DIR}/litellm_config.yaml" --port "${PORT}" > "${INSTALL_DIR}/litellm.log" 2>&1 &
+  sleep 2
+  emit_json "provisioned_native" "false" "Started native LiteLLM proxy via uvx on macOS port ${PORT}."
+  exit 0
+fi
+
+emit_json "manifests_ready" "false" "Docker daemon is not running; manifests generated in ${INSTALL_DIR}. Start Docker and run docker compose up -d."

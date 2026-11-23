@@ -1,0 +1,161 @@
+export type SecurityMode = "entra_rbac" | "key_vault" | "auto_rotation";
+export type TabId = "pulse" | "studio" | "gateways" | "access" | "ledger" | "guardrails";
+
+export interface Watermark {
+  id: string;
+  resource_id: string;
+  resource_name: string;
+  region: string;
+  deployment_name: string;
+  model_name: string;
+  model_version: string;
+  sku: string;
+  capacity_tpm_k: number;
+  rpm_limit: number;
+  is_voice_brain: number;
+  allocated_tpm: number;
+  live_tpm: number;
+  tpm_utilization_pct: number;
+  allocated_rpm: number;
+  live_rpm: number;
+  rpm_utilization_pct: number;
+  throttled_429_count: number;
+  avg_ttft_ms: number;
+}
+
+export interface PulseSummary {
+  security_score: number;
+  security_findings: Array<{
+    resource_id: string;
+    resource_name: string;
+    region: string;
+    issue: string;
+    action: string;
+  }>;
+  window_24h: {
+    total_requests: number;
+    uncached_input_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
+    output_tokens: number;
+    reasoning_tokens: number;
+    total_tokens: number;
+    cache_hit_rate_pct: number;
+    total_cost_usd: number;
+    baseline_cost_usd: number;
+    cache_savings_usd: number;
+    blocked_or_error_count: number;
+    alerts_triggered: number;
+  };
+  top_callers: Array<{
+    principal_email: string;
+    team: string;
+    calls: number;
+    cost_usd: number;
+    tokens: number;
+  }>;
+  by_region: Array<{
+    region: string;
+    calls: number;
+    cost_usd: number;
+    cache_read_tokens: number;
+  }>;
+  watermarks: Watermark[];
+}
+
+export interface FoundryResource {
+  id: string;
+  name: string;
+  subscription_id: string;
+  resource_group: string;
+  region: string;
+  endpoint: string;
+  kind: string;
+  security_mode: SecurityMode;
+  disable_local_auth: number;
+  diagnostic_logging: number;
+  key_vault_name: string;
+  active_key_slot: string;
+  key1_masked: string;
+  key2_masked: string;
+  token_renewal_minutes: number;
+  token_expires_at: string;
+  rotation_interval_days: number;
+  last_rotated_at: string;
+}
+
+export interface QuotaCell {
+  region: string;
+  model_family: string;
+  sku: string;
+  total_tpm_k: number;
+  used_tpm_k: number;
+  available_tpm_k: number;
+}
+
+export interface Principal {
+  id: string;
+  email: string;
+  display_name: string;
+  team: string;
+  role: string;
+  auth_mode: SecurityMode;
+  virtual_key: string;
+  virtual_key_masked: string;
+  allowed_regions: string[];
+  allowed_models: string[];
+  rpm_limit: number;
+  tpm_limit: number;
+  daily_budget_usd: number;
+  spent_today_usd: number;
+  status: "active" | "frozen";
+}
+
+export interface LedgerEntry {
+  id: string;
+  timestamp: string;
+  principal_email: string;
+  team: string;
+  client_ip: string;
+  geo_location: string;
+  client_tool: string;
+  auth_mode: SecurityMode;
+  region: string;
+  resource_name: string;
+  deployment_name: string;
+  model_name: string;
+  wire_api: string;
+  status_code: number;
+  ttft_ms: number;
+  latency_ms: number;
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  baseline_cost_usd: number;
+  cache_savings_usd: number;
+  prompt_preview: string;
+}
+
+export interface VoiceCommandResponse {
+  risk_tier: "L0_READ" | "L1_MUTATE" | "L2_CRITICAL";
+  requires_confirmation: boolean;
+  spoken_reply: string;
+  navigate_tab?: TabId;
+  estimated_pricing?: {
+    input_per_1m: number;
+    cache_read_per_1m: number;
+    output_per_1m: number;
+  };
+  blueprint?: {
+    id: string;
+    risk_tier: string;
+    intent: string;
+    summary: string;
+    params: Record<string, unknown>;
+    steps: string[];
+  };
+}

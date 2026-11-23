@@ -1,0 +1,15 @@
+FROM python:3.12-slim
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl openssh-client ca-certificates bash \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY apps/server /app/apps/server
+COPY packages /app/packages
+
+RUN pip install --no-cache-dir -e /app/apps/server
+
+EXPOSE 8787
+CMD ["uvicorn", "foundry_guard.main:app", "--host", "0.0.0.0", "--port", "8787"]

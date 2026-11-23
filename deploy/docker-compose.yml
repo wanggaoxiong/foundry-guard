@@ -1,0 +1,39 @@
+name: foundry-guard
+
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.server
+    container_name: foundry-guard-server
+    restart: unless-stopped
+    ports:
+      - "${FOUNDRY_GUARD_PORT:-8787}:8787"
+    environment:
+      - FG_DB_PATH=/data/foundry_guard.db
+      - FG_AZURE_MODE=${FG_AZURE_MODE:-auto}
+      - FG_ADMIN_TOKEN=${FG_ADMIN_TOKEN:-fg-admin-local-dev}
+      - FG_CORS_ORIGINS=${FG_CORS_ORIGINS:-http://localhost:5173,http://localhost:8787}
+    volumes:
+      - foundry_guard_data:/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/api/v1/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  web:
+    build:
+      context: ../apps/web
+      dockerfile: ../../deploy/Dockerfile.web
+    container_name: foundry-guard-web
+    restart: unless-stopped
+    ports:
+      - "${FOUNDRY_GUARD_WEB_PORT:-5173}:80"
+    depends_on:
+      server:
+        condition: service_healthy
+
+volumes:
+  foundry_guard_data:

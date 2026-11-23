@@ -1,0 +1,94 @@
+# Foundry Guard
+
+**Apple × Figma 极简风格 · Azure Foundry 安全治理、4D 缓存计费监控、语音原生控制与 LiteLLM / NewAPI 跨平台幂等部署平台**
+
+Foundry Guard 为企业安全、可观测、零摩擦地使用 **Microsoft Azure Foundry** 提供一站式闭环控制舱，彻底解决 API Key 共享泄露、Token 被盗刷、跨 Region 盲试配额失败、以及多网关/Codex 终端配置割裂等痛点。
+
+---
+
+## 核心闭环能力
+
+1. **NewAPI / LiteLLM 跨平台幂等构建与纳管 (`packages/bootstrap`)**
+   - 支持 **Ubuntu/Debian Linux** 与 **macOS (Apple Silicon / Intel)** 本机直装或 **Agentless SSH 远程一键交付**。
+   - **严格幂等检测**：自动探测目标机器的 HTTP 健康端点、Docker 容器与本地进程——**若已存在存量实例，自动进入「无损纳管模式 (Adopt Mode)」跳过重复安装**；若不存在，则一键编排 `PostgreSQL + Redis + LiteLLM / NewAPI` 并自动同步 Azure Foundry 模型渠道与 `/v1/responses` 协议兼容。
+2. **三重账号与密钥安全自动化 (`apps/server/foundry_guard/security_and_azure.py`)**
+   - **Entra ID + RBAC 免密模式**：支持服务端托管标识与客户端定时（默认 45 分钟，早于 60 分钟窗口）通过 `az account get-access-token` 自动续期短期令牌，并支持一键开启 `disableLocalAuth=true`。
+   - **Azure Key Vault 托管隔离**：真实 Azure Key 托管于 Key Vault，向终端研发人员签发绑定最小权限的独立 **Virtual Key (`fg-vk-...`)**。
+   - **双 Key (`Key1` / `Key2`) 6 步零停机自动轮换**：`确认在用槽位 → 重新生成备用 Key → 写入 Key Vault → 热刷 LiteLLM/NewAPI 渠道 → 200 OK 探活 → 销毁旧 Key`，全程零 `401` 闪断。
+3. **5W1H 全链路调用账本 + TPM/RPM 水位 + 4D 缓存 Token 精准计费**
+   - 追踪每一笔请求的 **Who**（SSO 邮箱/团队）、**Where**（客户端 IP、GeoIP 归属地、工具指纹如 `codex-cli`）、**Auth**（鉴权策略）、**Target**（Azure Region + Foundry 资源 + Deployment）。
+   - 实时监控各 Region 模型的 **TPM / RPM 分配额度水位**、TTFT 首字延迟与端到端延迟。
+   - 精准拆解 **Uncached Input · Cache Read（缓存读取命中）· Cache Write（缓存构建写入）· Output（含 Reasoning 推理）** 四维 Token 及实时实付成本与缓存节省金额。
+4. **自举式语音智能控制舱 (Foundry Voice Copilot)**
+   - 原生接入客户自家 Azure Foundry 模型（支持 `gpt-realtime` WebRTC 临时令牌协商、`gpt-4o-transcribe` 云原生术语纠偏与 `gpt-5.4` 规划器）。
+   - 支持直接通过语音查询账单配额（L0 免确认秒回）、在指定 Region 直接创建 Azure Foundry 模型部署并跨区智能预检配额（L1 Dry-Run 蓝图卡确认）、以及紧急封禁盗刷账号并轮换密钥（L2 高危审计确认）。
+5. **Codex 配置远程热下发 + 多通道告警熔断 (`packages/codex-sync`)**
+   - 在 Dashboard 修改默认模型、`reasoning_effort` 或网关地址后，通过零依赖 CLI `foundry-codex-sync.py` 原子更新终端 `~/.codex/config.toml`（原生支持 `wire_api = "responses"`）与系统环境变量。
+   - 内置**跨国/多 IP 并发盗刷秒级自动冻结**、日预算水位保护与 `401/403` 爆破拦截，实时联动 **Microsoft Teams Adaptive Card、短信网关与邮件通知**。
+
+---
+
+## 快速启动
+
+### 方式一：本地极速启动（单端口同时承载 API、受控网关与极简控制台）
+
+```bash
+# 1. 构建前端极简控制台
+cd apps/web
+npm install
+npm run build
+
+# 2. 启动后端控制面与数据面代理 (默认监听 http://127.0.0.1:8787)
+cd ../..
+python3 -m venv .venv
+.venv/bin/pip install -e "apps/server[dev]"
+.venv/bin/uvicorn foundry_guard.main:app --host 127.0.0.1 --port 8787
+```
+
+浏览器打开 `http://127.0.0.1:8787` 即可体验完整控制台与顶部语音指令舱（快捷键 `⌘K`）。
+
+### 方式二：Docker Compose 生产编排启动
+
+```bash
+docker compose -f deploy/docker-compose.yml up -d --build
+```
+
+---
+
+## 独立工具链使用示例
+
+### 1. 本机或远程 Ubuntu / macOS 幂等部署 LiteLLM / NewAPI
+
+```bash
+# 本机自动检测（已存在则跳过安装直接纳管，不存在则自动部署）
+./packages/bootstrap/bootstrap-gateway.sh --engine litellm --mode auto
+
+# 通过 SSH 对远程 Ubuntu 服务器执行 NewAPI 幂等部署
+./packages/bootstrap/remote-deploy.sh --host ubuntu@203.0.113.10 -- --engine newapi --mode auto
+```
+
+### 2. 终端 Codex 配置文件一键同步
+
+```bash
+python3 packages/codex-sync/foundry-codex-sync.py \
+  --server http://127.0.0.1:8787 \
+  --email alice@contoso.com
+```
+
+### 3. Entra ID 60m STS 访问令牌自动续期守护进程
+
+```bash
+./packages/bootstrap/entra-token-daemon.sh --interval-minutes 45
+```
+
+---
+
+## 运行全量自动化测试
+
+```bash
+# 后端治理引擎、幂等部署脚本、语音蓝图与 Codex 同步 E2E 测试
+.venv/bin/pytest -v apps/server/tests
+
+# 前端单元测试与生产构建校验
+cd apps/web && npm test && npm run build
+```

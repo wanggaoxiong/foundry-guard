@@ -20,6 +20,7 @@ import type {
   CacheMeta,
   FoundryResource,
   LocalEdgeMetrics,
+  PathFilter,
   PulseSummary,
   QuotaCell,
   SecurityMode,
@@ -27,13 +28,16 @@ import type {
   Watermark,
 } from "../types/api";
 import { ActionButton, FreshnessBadge, HelpTip, ModuleGuideBanner } from "./ActionPrimitives";
+import { Model4DBreakdownCard, MultiDimensionBreakdownCard, TrendTimeSeriesCard } from "./AnalyticsCharts";
 
 export const PulseView: React.FC<{
   pulse: PulseSummary;
+  pathFilter: PathFilter;
+  onChangePathFilter: (pf: PathFilter) => void;
   onRefreshPulse: () => Promise<void>;
   onForceCloudSync: () => Promise<void>;
   onNavigateTab: (tab: TabId) => void;
-}> = ({ pulse, onRefreshPulse, onForceCloudSync, onNavigateTab }) => {
+}> = ({ pulse, pathFilter, onChangePathFilter, onRefreshPulse, onForceCloudSync, onNavigateTab }) => {
   const [domain, setDomain] = useState<"cloud" | "local">("cloud");
   const [localEdge, setLocalEdge] = useState<LocalEdgeMetrics | null>(null);
 
@@ -49,7 +53,6 @@ export const PulseView: React.FC<{
   };
 
   const w = pulse.window_24h;
-  const total4d = Math.max(1, w.uncached_input_tokens + w.cache_read_tokens + w.cache_write_tokens + w.output_tokens);
 
   const handleQuickFix = async (resourceId: string, action: string) => {
     if (action === "enable_diagnostics") {
@@ -105,11 +108,34 @@ export const PulseView: React.FC<{
         </div>
 
         {domain === "cloud" ? (
-          <FreshnessBadge
-            cacheMeta={pulse.cache_meta}
-            provenanceLabel="云端拓扑 5m 缓存 · 账本实时"
-            onForceSync={onForceCloudSync}
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[11px]">
+              {(
+                [
+                  ["all", "全景合流 (3路)"],
+                  ["direct", "仅云端直连"],
+                  ["builtin", "仅内置网关"],
+                  ["external", "仅远端网关"],
+                ] as const
+              ).map(([pf, lbl]) => (
+                <button
+                  key={pf}
+                  type="button"
+                  onClick={() => onChangePathFilter(pf)}
+                  className={`rounded-lg px-2.5 py-1 font-medium transition ${
+                    pathFilter === pf ? "bg-[#1D1D1F] text-white shadow-2xs" : "text-[#515154] hover:text-[#1D1D1F]"
+                  }`}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+            <FreshnessBadge
+              cacheMeta={pulse.cache_meta}
+              provenanceLabel="拓扑 5m 缓存 · 账本实时"
+              onForceSync={onForceCloudSync}
+            />
+          </div>
         ) : (
           <ActionButton
             size="sm"
@@ -334,61 +360,15 @@ export const PulseView: React.FC<{
             </div>
           )}
 
-          {/* 4D Cache Token Distribution Card */}
-          <div className="apple-card p-6">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
-                  4D Token 缓存与计费结构拆解
-                  <HelpTip
-                    term="四维 (4D) Token 拆解原理"
-                    what="传统监控只看 Input/Output 两维；但现代模型中 Cache Read 单价仅为常规输入的 10%，而 Claude 等模型的 Cache Write 单价是输入的 1.25 倍。"
-                    basis="自动兼容解析 OpenAI Responses API (cached_tokens) 与 Anthropic (cache_creation_input_tokens / cache_read_input_tokens)。"
-                  />
-                </h3>
-                <p className="text-[12px] text-[#86868B]">精准区分未命中输入、缓存读取（Read）、缓存构建写（Write）与模型输出</p>
-              </div>
-              <span className="text-[12px] font-mono-tabular text-[#515154]">
-                Total {formatNumber(w.total_tokens)} tokens
-              </span>
-            </div>
+          {/* 24h Interactive 3-Path Trend Chart (Area Line <-> Stacked Bar) */}
+          {pulse.timeseries_24h && pulse.timeseries_24h.length > 0 && (
+            <TrendTimeSeriesCard buckets={pulse.timeseries_24h} />
+          )}
 
-            <div className="mt-4 flex h-3.5 w-full overflow-hidden rounded-full bg-[#F5F5F7]">
-              <div style={{ width: `${(w.uncached_input_tokens / total4d) * 100}%` }} className="bg-[#1D1D1F] transition-all" title="Uncached Input" />
-              <div style={{ width: `${(w.cache_read_tokens / total4d) * 100}%` }} className="bg-indigo-500 transition-all" title="Cache Read" />
-              <div style={{ width: `${(w.cache_write_tokens / total4d) * 100}%` }} className="bg-amber-500 transition-all" title="Cache Write" />
-              <div style={{ width: `${(w.output_tokens / total4d) * 100}%` }} className="bg-[#0071E3] transition-all" title="Output" />
-            </div>
+          {/* 4D Cache Token Distribution & Per-Model Bar Chart */}
+          <Model4DBreakdownCard window24h={w} byModel={pulse.by_model || []} />
 
-            <div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-4">
-              <div className="rounded-xl bg-[#F5F5F7]/70 p-3">
-                <div className="flex items-center gap-1.5 text-[11px] text-[#86868B]">
-                  <span className="h-2 w-2 rounded-full bg-[#1D1D1F]" /> Uncached Input (原价)
-                </div>
-                <div className="mt-1 text-[16px] font-semibold font-mono-tabular">{formatNumber(w.uncached_input_tokens)}</div>
-              </div>
-              <div className="rounded-xl bg-[#F5F5F7]/70 p-3">
-                <div className="flex items-center gap-1.5 text-[11px] text-[#86868B]">
-                  <span className="h-2 w-2 rounded-full bg-indigo-500" /> Cache Read (享 ~90% 折扣)
-                </div>
-                <div className="mt-1 text-[16px] font-semibold font-mono-tabular text-indigo-600">{formatNumber(w.cache_read_tokens)}</div>
-              </div>
-              <div className="rounded-xl bg-[#F5F5F7]/70 p-3">
-                <div className="flex items-center gap-1.5 text-[11px] text-[#86868B]">
-                  <span className="h-2 w-2 rounded-full bg-amber-500" /> Cache Write (显式构建写)
-                </div>
-                <div className="mt-1 text-[16px] font-semibold font-mono-tabular">{formatNumber(w.cache_write_tokens)}</div>
-              </div>
-              <div className="rounded-xl bg-[#F5F5F7]/70 p-3">
-                <div className="flex items-center gap-1.5 text-[11px] text-[#86868B]">
-                  <span className="h-2 w-2 rounded-full bg-[#0071E3]" /> Output + Reasoning
-                </div>
-                <div className="mt-1 text-[16px] font-semibold font-mono-tabular">{formatNumber(w.output_tokens)}</div>
-              </div>
-            </div>
-          </div>
-
-          {/* Live Region x Deployment TPM / RPM Watermarks + Top Callers */}
+          {/* Live Region x Deployment TPM / RPM Watermarks + Multi-Dimension Donut/Bar/List Attribution */}
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
             <div className="apple-card p-6 lg:col-span-2">
               <div className="flex items-center justify-between">
@@ -397,8 +377,8 @@ export const PulseView: React.FC<{
                     已部署模型 TPM / RPM 实时限额水位
                     <HelpTip
                       term="TPM / RPM 滑动水位"
-                      what="对比每个模型部署在 Azure 上分配的容量上限与网关实时滑动窗口请求吞吐，提前预警 429 限流。"
-                      basis="分母源自 Azure Deployment SKU Capacity；分子源自本网关过去 15m 滑动窗口实测吞吐。"
+                      what="对比每个模型部署在 Azure 上分配的容量上限与实时滑动窗口吞吐（自动合并网关与云端直连峰值），提前预警 429 限流。"
+                      basis="分母源自 Azure Deployment SKU Capacity；分子源自过去 15~30m 实测吞吐。"
                     />
                   </h3>
                   <p className="text-[12px] text-[#86868B]">共纳管 {pulse.watermarks.length} 个云端模型部署</p>
@@ -441,53 +421,7 @@ export const PulseView: React.FC<{
               </div>
             </div>
 
-            <div className="apple-card p-6 flex flex-col justify-between space-y-6">
-              <div>
-                <h3 className="text-[15px] font-semibold text-[#1D1D1F]">Top 调用身份归因</h3>
-                <p className="text-[12px] text-[#86868B]">按实付美元成本排序</p>
-                {pulse.top_callers.length === 0 ? (
-                  <div className="mt-4 rounded-xl bg-[#F5F5F7]/70 p-4 text-[12px] text-[#515154] space-y-2">
-                    <div>当前真实环境账本暂无新请求。</div>
-                    <button
-                      type="button"
-                      onClick={() => onNavigateTab("ledger")}
-                      className="text-[#0071E3] font-medium hover:underline"
-                    >
-                      前往「全链路账本」发起验证调用 →
-                    </button>
-                  </div>
-                ) : (
-                  <div className="mt-4 divide-y divide-black/[0.05]">
-                    {pulse.top_callers.map((c) => (
-                      <div key={c.principal_email} className="flex items-center justify-between py-2.5">
-                        <div>
-                          <div className="text-[13px] font-medium text-[#1D1D1F]">{c.principal_email}</div>
-                          <div className="text-[11px] text-[#86868B]">{c.team} · {c.calls} calls</div>
-                        </div>
-                        <div className="text-right font-mono-tabular">
-                          <div className="text-[13px] font-semibold text-[#1D1D1F]">{formatUsd(c.cost_usd)}</div>
-                          <div className="text-[11px] text-[#86868B]">{formatNumber(c.tokens)} tok</div>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <div className="border-t border-black/[0.06] pt-4">
-                <div className="text-[12px] font-medium text-[#86868B] mb-2">Foundry Region 成本分布</div>
-                <div className="space-y-1.5">
-                  {pulse.by_region.map((r) => (
-                    <div key={r.region} className="flex items-center justify-between text-[12px]">
-                      <span className="font-mono-tabular text-[#515154]">{r.region}</span>
-                      <span className="font-mono-tabular font-medium text-[#1D1D1F]">
-                        {r.calls} calls · {formatUsd(r.cost_usd)}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
+            <MultiDimensionBreakdownCard pulse={pulse} />
           </div>
         </>
       ) : (

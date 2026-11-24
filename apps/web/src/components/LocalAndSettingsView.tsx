@@ -15,8 +15,8 @@ import {
   Terminal,
 } from "lucide-react";
 import { apiFetch } from "../lib/api";
-import type { FoundryProject, FoundryResource, Watermark, WorkspaceMode } from "../types/api";
-import { ActionButton, ModuleGuideBanner } from "./ActionPrimitives";
+import type { CloudAccount, FoundryProject, FoundryResource, Watermark, WorkspaceMode } from "../types/api";
+import { ActionButton, HelpTip, ModuleGuideBanner } from "./ActionPrimitives";
 
 interface ScanFinding {
   id: string;
@@ -385,12 +385,21 @@ export const SettingsAndOnboardingView: React.FC<{
   const [subFilter, setSubFilter] = useState("");
   const [azProbe, setAzProbe] = useState<Record<string, unknown> | null>(null);
   const [daemonInfo, setDaemonInfo] = useState<Record<string, unknown> | null>(null);
+  const [daemonLogs, setDaemonLogs] = useState<string[] | null>(null);
+  const [accounts, setAccounts] = useState<CloudAccount[]>([]);
+  const [newAcctAlias, setNewAcctAlias] = useState("");
+  const [newAcctEnv, setNewAcctEnv] = useState<"AzureCloud" | "AzureChinaCloud">("AzureCloud");
+  const [newAcctAuth, setNewAcctAuth] = useState<"isolated_az_profile" | "service_principal">("isolated_az_profile");
+  const [newSpTenant, setNewSpTenant] = useState("");
+  const [newSpClient, setNewSpClient] = useState("");
+  const [newSpSecret, setNewSpSecret] = useState("");
+  const [acctDeviceCode, setAcctDeviceCode] = useState<{ accountId: string; code?: string; url?: string } | null>(null);
   const [azActionMsg, setAzActionMsg] = useState<string | null>(null);
   const [deviceLoginInfo, setDeviceLoginInfo] = useState<{ user_code?: string; verification_url?: string; message?: string } | null>(null);
   const [saving, setSaving] = useState(false);
 
   const loadSettings = async () => {
-    const [conn, subs, dm] = await Promise.all([
+    const [conn, subs, dm, accts] = await Promise.all([
       apiFetch<{
         settings: {
           workspace_mode: WorkspaceMode;
@@ -406,10 +415,12 @@ export const SettingsAndOnboardingView: React.FC<{
         };
         az_cli: Record<string, unknown>;
       }>("/api/v1/settings/connection"),
-      apiFetch<{ items: Array<{ id: string; name: string; is_default: boolean }> }>("/api/v1/settings/subscriptions"),
+      apiFetch<{ items: Array<{ id: string; name: string; is_default: boolean; account_alias?: string }> }>("/api/v1/settings/subscriptions"),
       apiFetch<Record<string, unknown>>("/api/v1/system/daemon"),
+      apiFetch<{ items: CloudAccount[] }>("/api/v1/accounts"),
     ]);
     setDaemonInfo(dm);
+    setAccounts(accts.items);
     const s = conn.settings;
     setWorkspaceMode(s.workspace_mode);
     setAuthMethod(s.auth_method);
@@ -733,7 +744,166 @@ export const SettingsAndOnboardingView: React.FC<{
         </div>
       </div>
 
-      {/* 4. Production Long-Running Service Daemon Card (macOS launchd / Linux systemd) */}
+      {/* 4. Multi-Account / Multi-Tenant Connector Pool (Isolated AZURE_CONFIG_DIR + SP) */}
+      <div className="apple-card p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h4 className="text-[15px] font-semibold text-[#1D1D1F]">
+              多 Azure 账号 / 跨租户连接池（支持多账号并存，绝不覆盖本机 `~/.azure`）
+              <HelpTip
+                term="多账号隔离共存原理"
+                what="新增的隔离 CLI 账号会自动分配专属的 AZURE_CONFIG_DIR 沙箱目录；即使同时登录个人测试号、公司生产号或世纪互联账号，彼此令牌也完全隔离、互不踢号。"
+              />
+            </h4>
+            <p className="text-[12px] text-[#86868B]">支持同时纳管全球版 AzureCloud 与世纪互联 AzureChinaCloud 下的多个租户与订阅</p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          {accounts.map((ac) => (
+            <div key={ac.id} className="rounded-2xl border border-black/[0.06] bg-[#F5F5F7]/60 p-4 flex flex-col justify-between gap-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className={`h-2 w-2 rounded-full ${ac.enabled ? "bg-emerald-500" : "bg-[#86868B]"}`} />
+                    <span className="text-[13px] font-semibold text-[#1D1D1F]">{ac.alias}</span>
+                    <span className="rounded bg-white px-2 py-0.5 text-[10px] font-mono-tabular border border-black/[0.05]">
+                      {ac.cloud_env}
+                    </span>
+                  </div>
+                  <div className="mt-1 text-[11px] font-mono-tabular text-[#515154]">
+                    模式: {ac.auth_type} {ac.user_principal ? `· ${ac.user_principal}` : ""} · 已发现 {ac.discovered_subscriptions.length} 个订阅
+                  </div>
+                </div>
+
+                {ac.id !== "acct-host-default" && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await apiFetch(`/api/v1/accounts/${ac.id}`, { method: "DELETE" });
+                      await loadSettings();
+                      await onRefreshAll();
+                    }}
+                    className="text-[11px] text-red-600 hover:underline"
+                  >
+                    移除
+                  </button>
+                )}
+              </div>
+
+              {ac.auth_type === "isolated_az_profile" && (
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <span className="text-[10px] font-mono-tabular text-[#86868B] truncate">隔离目录: {ac.az_config_dir.split("/").slice(-2).join("/")}</span>
+                  <ActionButton
+                    size="sm"
+                    variant="blue"
+                    label="扫码登录此隔离账号"
+                    busyLabel="申请验证码..."
+                    doneLabel="验证码已生成"
+                    onClick={async () => {
+                      const flow = await apiFetch<{ user_code?: string; verification_url?: string }>(`/api/v1/accounts/${ac.id}/device-login`, {
+                        method: "POST",
+                      });
+                      setAcctDeviceCode({ accountId: ac.id, code: flow.user_code, url: flow.verification_url });
+                    }}
+                  />
+                </div>
+              )}
+
+              {acctDeviceCode?.accountId === ac.id && acctDeviceCode.code && (
+                <div className="rounded-xl bg-white border border-[#0071E3]/30 p-2.5 text-[11px]">
+                  验证码 <strong className="font-mono-tabular text-[#0071E3] text-[13px]">{acctDeviceCode.code}</strong> ·{" "}
+                  <a href={acctDeviceCode.url || "https://microsoft.com/devicelogin"} target="_blank" rel="noreferrer" className="text-[#0071E3] underline">
+                    点击打开登录页
+                  </a>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+
+        {/* Add Additional Cloud Account Form */}
+        <div className="rounded-2xl border border-dashed border-black/15 p-4 space-y-3 text-[12px]">
+          <div className="font-semibold text-[#1D1D1F]">+ 新增额外 Azure 账号 / 租户连接器</div>
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            <input
+              placeholder="账号别名 (如：集团生产租户 / 海外订阅)"
+              value={newAcctAlias}
+              onChange={(e) => setNewAcctAlias(e.target.value)}
+              className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5"
+            />
+            <select
+              value={newAcctEnv}
+              onChange={(e) => setNewAcctEnv(e.target.value as "AzureCloud" | "AzureChinaCloud")}
+              className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5"
+            >
+              <option value="AzureCloud">AzureCloud (全球公有云)</option>
+              <option value="AzureChinaCloud">AzureChinaCloud (世纪互联)</option>
+            </select>
+            <select
+              value={newAcctAuth}
+              onChange={(e) => setNewAcctAuth(e.target.value as "isolated_az_profile" | "service_principal")}
+              className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5"
+            >
+              <option value="isolated_az_profile">隔离 az 扫码登录 (不顶掉现有账号)</option>
+              <option value="service_principal">Service Principal (免 CLI)</option>
+            </select>
+          </div>
+
+          {newAcctAuth === "service_principal" && (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <input
+                placeholder="Tenant ID"
+                value={newSpTenant}
+                onChange={(e) => setNewSpTenant(e.target.value)}
+                className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 font-mono-tabular"
+              />
+              <input
+                placeholder="Client ID"
+                value={newSpClient}
+                onChange={(e) => setNewSpClient(e.target.value)}
+                className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 font-mono-tabular"
+              />
+              <input
+                type="password"
+                placeholder="Client Secret"
+                value={newSpSecret}
+                onChange={(e) => setNewSpSecret(e.target.value)}
+                className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 font-mono-tabular"
+              />
+            </div>
+          )}
+
+          <div className="flex justify-end">
+            <ActionButton
+              size="sm"
+              label="添加账号至连接池"
+              busyLabel="注册连接器..."
+              doneLabel="账号已添加"
+              onClick={async () => {
+                if (!newAcctAlias.trim()) return;
+                await apiFetch("/api/v1/accounts", {
+                  method: "POST",
+                  body: JSON.stringify({
+                    alias: newAcctAlias.trim(),
+                    cloud_env: newAcctEnv,
+                    auth_type: newAcctAuth,
+                    tenant_id: newSpTenant,
+                    client_id: newSpClient,
+                    client_secret: newSpSecret,
+                  }),
+                });
+                setNewAcctAlias("");
+                setNewSpSecret("");
+                await loadSettings();
+                await onRefreshAll();
+              }}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* 5. Production Long-Running Service Daemon Card (Full Lifecycle + Online Log Viewer) */}
       {daemonInfo && (
         <div className="apple-card p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -741,16 +911,30 @@ export const SettingsAndOnboardingView: React.FC<{
               <ShieldCheck className="h-5 w-5 text-emerald-600" />
               <div>
                 <h4 className="text-[15px] font-semibold text-[#1D1D1F]">
-                  生产级常驻后台守护服务管理（告别 Terminal 前台挂机）
+                  生产级常驻后台守护服务全生命周期管理（`service-ctl.sh`）
                 </h4>
                 <p className="text-[12px] text-[#86868B]">
-                  原生支持 macOS `launchd` 开机自启崩溃自愈、Ubuntu/CentOS `systemd` 系统服务及通用后台 PID 守护模式
+                  支持 `install / start / stop / restart / reload / upgrade / enable / disable / status / logs -f` 全套指令
                 </p>
               </div>
             </div>
-            <span className="rounded-full bg-emerald-500/12 px-3 py-1 text-[11px] font-mono-tabular font-semibold text-emerald-800">
-              ● PID {String(daemonInfo.pid)} · {String(daemonInfo.supervisor_mode)} · 运行 {String(daemonInfo.uptime_seconds)}s
-            </span>
+
+            <div className="flex items-center gap-2">
+              <span className="rounded-full bg-emerald-500/12 px-3 py-1 text-[11px] font-mono-tabular font-semibold text-emerald-800">
+                ● PID {String(daemonInfo.pid)} · {String(daemonInfo.supervisor_mode)} · 运行 {String(daemonInfo.uptime_seconds)}s
+              </span>
+              <ActionButton
+                size="sm"
+                variant="secondary"
+                label={daemonLogs ? "刷新在线日志" : "查看在线服务日志"}
+                busyLabel="读取中..."
+                doneLabel="日志已更新"
+                onClick={async () => {
+                  const lg = await apiFetch<{ lines: string[] }>("/api/v1/system/logs?lines=60");
+                  setDaemonLogs(lg.lines);
+                }}
+              />
+            </div>
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 text-[12px] font-mono-tabular">
@@ -774,16 +958,20 @@ export const SettingsAndOnboardingView: React.FC<{
             </div>
           </div>
 
-          <pre className="rounded-xl bg-[#1D1D1F] p-4 text-[11px] text-white/90 font-mono-tabular overflow-x-auto">
-{`# 1. 在当前 Mac 或未来 Linux 服务器注册为常驻自启系统服务（关掉 Terminal 依然 7x24 运行，崩溃 3s 自愈）
-./service-ctl.sh install --host 127.0.0.1 --port 8787    # 个人 Mac 推荐绑定 127.0.0.1
-./service-ctl.sh install --host 0.0.0.0 --port 8787      # 远端 Linux / Mac 服务器对内网开放时使用
+          {daemonLogs && (
+            <pre className="rounded-xl bg-[#1D1D1F] p-3.5 text-[10px] text-emerald-300 font-mono-tabular overflow-x-auto max-h-48">
+              {daemonLogs.join("\n")}
+            </pre>
+          )}
 
-# 2. 日常运维状态检查、日志追踪、平滑重启与卸载
-./service-ctl.sh status
-./service-ctl.sh logs --lines 100
-./service-ctl.sh restart
-./service-ctl.sh uninstall`}
+          <pre className="rounded-xl bg-[#1D1D1F] p-4 text-[11px] text-white/90 font-mono-tabular overflow-x-auto">
+{`# 全生命周期守护进程命令（macOS launchd / Linux systemd 自适应）
+./service-ctl.sh install --host 127.0.0.1 --port 8787    # 注册并启动开机自启守护服务
+./service-ctl.sh stop                                    # 平滑停止服务（保留配置）
+./service-ctl.sh start                                   # 随时重新启动服务（自动检测端口冲突，支持 --force）
+./service-ctl.sh restart                                 # 零状态丢失平滑重启
+./service-ctl.sh upgrade                                 # 一键 git pull + 自动编译变更前端 + 平滑重启
+./service-ctl.sh logs -f                                 # 实时流式跟踪后台日志`}
           </pre>
         </div>
       )}

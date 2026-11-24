@@ -320,6 +320,32 @@ class Database:
                     ledger_id TEXT NOT NULL,
                     ingested_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS cloud_accounts (
+                    id TEXT PRIMARY KEY,
+                    alias TEXT NOT NULL,
+                    cloud_env TEXT NOT NULL DEFAULT 'AzureCloud',
+                    auth_type TEXT NOT NULL DEFAULT 'host_az_cli',
+                    az_config_dir TEXT NOT NULL DEFAULT '',
+                    tenant_id TEXT NOT NULL DEFAULT '',
+                    client_id TEXT NOT NULL DEFAULT '',
+                    client_secret TEXT NOT NULL DEFAULT '',
+                    bearer_token TEXT NOT NULL DEFAULT '',
+                    selected_subscriptions_json TEXT NOT NULL DEFAULT '[]',
+                    user_principal TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS subscription_registry (
+                    subscription_id TEXT PRIMARY KEY,
+                    subscription_name TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    account_alias TEXT NOT NULL,
+                    tenant_id TEXT NOT NULL DEFAULT '',
+                    cloud_env TEXT NOT NULL DEFAULT 'AzureCloud',
+                    synced_at TEXT NOT NULL
+                );
                 """
             )
             # Seamless schema upgrade for pre-existing local SQLite databases
@@ -357,9 +383,50 @@ class Database:
                 ]
                 conn.executemany("INSERT INTO alert_rules VALUES (?,?,?,?,?,?,?,?,?)", rules)
 
+            # Always ensure default Host Azure CLI connector exists in cloud_accounts
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO cloud_accounts
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    "acct-host-default",
+                    "本机默认 Azure CLI 账号 (~/.azure)",
+                    "AzureCloud",
+                    "host_az_cli",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "[]",
+                    "",
+                    1,
+                    now_iso,
+                ),
+            )
+
             # Always ensure default platform settings exist
             default_ws_mode = "demo_sandbox" if self.seed_demo else "azure_live"
             default_settings = [
+                (
+                    "consent_policy",
+                    json.dumps(
+                        {
+                            "l1_read_only_inventory": True,
+                            "l1_azure_monitor_metrics": True,
+                            "l2_log_analytics_ingestion": False,
+                            "l2_app_insights_prompt_trace": False,
+                            "l2_live_benchmark_probes": False,
+                            "l2_sms_paid_channel": False,
+                            "l3_allow_resource_mutations": False,
+                            "estimated_daily_log_gb": 0.5,
+                            "confirmed_by": "system_default_safe",
+                            "updated_at": now_iso,
+                        }
+                    ),
+                    now_iso,
+                ),
                 (
                     "connection_settings",
                     json.dumps(

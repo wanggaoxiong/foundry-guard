@@ -42,10 +42,17 @@ chmod +x ./start-mac.sh ./service-ctl.sh
 ./service-ctl.sh install --host 127.0.0.1 --port 8787    # 个人电脑使用
 ./service-ctl.sh install --host 0.0.0.0 --port 8787      # 独立 Linux / Mac 服务器对内网开放使用
 
-# 日常服务运维管理
-./service-ctl.sh status
-./service-ctl.sh logs --lines 80
-./service-ctl.sh restart
+# 日常全生命周期服务运维管理
+./service-ctl.sh status               # 查看守护进程状态、运行时长与三路采集器心跳
+./service-ctl.sh stop                 # 平滑停止服务（保留配置）
+./service-ctl.sh start                # 重新启动服务（支持 --force 自动接管被占用的端口）
+./service-ctl.sh restart              # 零状态丢失平滑重启
+./service-ctl.sh reload               # 检测前端变更自动编译并重启
+./service-ctl.sh upgrade              # 一键 git pull + 编译更新 + 平滑重启
+./service-ctl.sh enable               # 开启开机自启
+./service-ctl.sh disable              # 暂停开机自启（保留服务文件）
+./service-ctl.sh logs -f              # 实时流式跟踪日志（或 --lines 80 查看最近日志）
+./service-ctl.sh uninstall            # 彻底移除系统自启服务并停止进程
 
 # 方式 B：开发调试前台或后台单次启动
 ./start-mac.sh --daemon   # 后台脱离终端运行

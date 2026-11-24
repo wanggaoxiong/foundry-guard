@@ -21,6 +21,8 @@ HOST="${FG_HOST:-127.0.0.1}"
 PORT="${FG_PORT:-8787}"
 SYSTEM_WIDE="false"
 TAIL_LINES="60"
+FOLLOW_LOGS="false"
+FORCE_PORT="false"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -28,23 +30,30 @@ while [[ $# -gt 0 ]]; do
     --port) PORT="$2"; shift 2 ;;
     --system) SYSTEM_WIDE="true"; shift ;;
     --lines|-n) TAIL_LINES="$2"; shift 2 ;;
+    --follow|-f) FOLLOW_LOGS="true"; shift ;;
+    --force) FORCE_PORT="true"; shift ;;
     -h|--help)
       cat <<'EOF'
 Usage:
   ./service-ctl.sh <command> [options]
 
-Commands:
-  start        Start Foundry Guard in detached background mode (or via OS service if installed)
-  stop         Stop running Foundry Guard daemon / service cleanly
-  restart      Restart Foundry Guard with zero state loss
-  status       Show live PID, supervisor mode, health check, and log path
-  logs         Print recent server logs (--lines 60)
-  install      Install persistent OS auto-start service (macOS launchd / Linux systemd)
+Full-Lifecycle Commands:
+  install      Install & start persistent OS auto-start service (macOS launchd / Linux systemd)
   uninstall    Remove persistent OS auto-start service and stop daemon
+  start        Start Foundry Guard service / background daemon cleanly
+  stop         Stop running Foundry Guard service / daemon cleanly
+  restart      Smoothly restart Foundry Guard with zero state loss
+  reload       Rebuild changed Web assets if needed and restart service
+  upgrade      Pull latest git commits, rebuild assets, and restart service
+  enable       Enable OS boot/login auto-start without deleting unit/plist
+  disable      Disable OS boot/login auto-start while keeping config intact
+  status       Show live PID, supervisor mode, health check, and collector state
+  logs         Print recent logs (--lines 60) or stream live with -f / --follow
 
 Options:
   --host <ip>  Bind address (default: 127.0.0.1; use 0.0.0.0 on Linux/Mac servers)
   --port <num> Bind port (default: 8787)
+  --force      Automatically reclaim port if occupied by a leftover foreground uvicorn
   --system     Install system-wide /etc/systemd/system unit on Linux (requires sudo/root)
 EOF
       exit 0
@@ -115,6 +124,26 @@ is_pid_running() {
   return 1
 }
 
+check_port_conflict() {
+  if command -v lsof >/dev/null 2>&1; then
+    local port_pid
+    port_pid="$(lsof -tiTCP:"${PORT}" -sTCP:LISTEN 2>/dev/null | head -n 1 || true)"
+    local managed_pid=""
+    managed_pid="$(is_pid_running || true)"
+    if [[ -n "$port_pid" && "$port_pid" != "$managed_pid" ]]; then
+      if [[ "$FORCE_PORT" == "true" ]]; then
+        echo "[foundry-guard] Reclaiming port ${PORT} from unmanaged PID ${port_pid} (--force)..."
+        kill "$port_pid" 2>/dev/null || true
+        sleep 0.6
+      else
+        echo "[foundry-guard] Port ${PORT} is already in use by PID ${port_pid} (likely a foreground terminal session)." >&2
+        echo "[foundry-guard] Stop that terminal process first or re-run with '--force' to reclaim automatically." >&2
+        exit 1
+      fi
+    fi
+  fi
+}
+
 start_detached_pid() {
   ensure_built
   rotate_logs_if_needed
@@ -123,6 +152,7 @@ start_detached_pid() {
     echo "[foundry-guard] Already running in background (PID ${existing_pid}) -> http://${HOST}:${PORT}"
     return 0
   fi
+  check_port_conflict
 
   nohup env \
     PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH}" \
@@ -280,14 +310,20 @@ WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo mult
 
   start)
     if [[ "$OS_KERNEL" == "Darwin" && -f "$MAC_PLIST" ]]; then
+      check_port_conflict || true
+      launchctl bootstrap "gui/$(id -u)" "$MAC_PLIST" >/dev/null 2>&1 || true
+      launchctl enable "gui/$(id -u)/com.foundryguard.server" >/dev/null 2>&1 || true
       launchctl kickstart -k "gui/$(id -u)/com.foundryguard.server"
-      echo "[foundry-guard] Started via macOS launchd."
+      wait_for_health "$HOST" || true
+      echo "[foundry-guard] Started via macOS launchd -> http://${HOST}:${PORT}"
     elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_SYS_UNIT" ]]; then
       sudo systemctl start foundry-guard.service
-      echo "[foundry-guard] Started via Linux systemd (system)."
+      wait_for_health "$HOST" || true
+      echo "[foundry-guard] Started via Linux systemd (system) -> http://${HOST}:${PORT}"
     elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_USER_UNIT" ]]; then
       systemctl --user start foundry-guard.service
-      echo "[foundry-guard] Started via Linux systemd (user)."
+      wait_for_health "$HOST" || true
+      echo "[foundry-guard] Started via Linux systemd (user) -> http://${HOST}:${PORT}"
     else
       start_detached_pid
     fi
@@ -296,24 +332,58 @@ WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo mult
   stop)
     if [[ "$OS_KERNEL" == "Darwin" && -f "$MAC_PLIST" ]]; then
       launchctl bootout "gui/$(id -u)" "$MAC_PLIST" >/dev/null 2>&1 || true
-      echo "[foundry-guard] Stopped macOS launchd service (plist retained; run './service-ctl.sh install' or bootstrap to re-enable)."
+      echo "[foundry-guard] Stopped macOS launchd service (run './service-ctl.sh start' anytime to resume)."
     elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_SYS_UNIT" ]]; then
       sudo systemctl stop foundry-guard.service
+      echo "[foundry-guard] Stopped Linux systemd service (system)."
     elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_USER_UNIT" ]]; then
       systemctl --user stop foundry-guard.service
+      echo "[foundry-guard] Stopped Linux systemd service (user)."
     fi
     stop_detached_pid
     ;;
 
   restart)
     "$0" stop --host "$HOST" --port "$PORT" || true
+    "$0" start --host "$HOST" --port "$PORT" --force
+    ;;
+
+  reload)
+    ensure_built
+    "$0" restart --host "$HOST" --port "$PORT"
+    ;;
+
+  upgrade)
+    echo "[foundry-guard] Pulling latest updates from git remote..."
+    git -C "$REPO_DIR" pull --ff-only
+    ensure_built
+    "$0" restart --host "$HOST" --port "$PORT"
+    ;;
+
+  enable)
     if [[ "$OS_KERNEL" == "Darwin" && -f "$MAC_PLIST" ]]; then
+      launchctl enable "gui/$(id -u)/com.foundryguard.server"
       launchctl bootstrap "gui/$(id -u)" "$MAC_PLIST" >/dev/null 2>&1 || true
-      launchctl kickstart -k "gui/$(id -u)/com.foundryguard.server"
-      wait_for_health "$HOST" || true
-      echo "[foundry-guard] Restarted macOS launchd service."
+      echo "[foundry-guard] Enabled macOS launchd auto-start."
+    elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_SYS_UNIT" ]]; then
+      sudo systemctl enable foundry-guard.service
+    elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_USER_UNIT" ]]; then
+      systemctl --user enable foundry-guard.service
     else
-      "$0" start --host "$HOST" --port "$PORT"
+      echo "[foundry-guard] Run './service-ctl.sh install' first to register OS auto-start." >&2
+      exit 1
+    fi
+    ;;
+
+  disable)
+    if [[ "$OS_KERNEL" == "Darwin" && -f "$MAC_PLIST" ]]; then
+      launchctl bootout "gui/$(id -u)" "$MAC_PLIST" >/dev/null 2>&1 || true
+      launchctl disable "gui/$(id -u)/com.foundryguard.server"
+      echo "[foundry-guard] Disabled macOS launchd auto-start (plist retained; run './service-ctl.sh enable' to restore)."
+    elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_SYS_UNIT" ]]; then
+      sudo systemctl disable foundry-guard.service
+    elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_USER_UNIT" ]]; then
+      systemctl --user disable foundry-guard.service
     fi
     ;;
 
@@ -333,14 +403,18 @@ WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo mult
 
   logs)
     if [[ -f "$LOG_FILE" ]]; then
-      tail -n "$TAIL_LINES" "$LOG_FILE"
+      if [[ "$FOLLOW_LOGS" == "true" ]]; then
+        tail -n "$TAIL_LINES" -f "$LOG_FILE"
+      else
+        tail -n "$TAIL_LINES" "$LOG_FILE"
+      fi
     else
       echo "[foundry-guard] No log file yet at ${LOG_FILE}"
     fi
     ;;
 
   *)
-    echo "Unknown command: $ACTION (expected start|stop|restart|status|logs|install|uninstall)" >&2
+    echo "Unknown command: $ACTION (expected install|uninstall|start|stop|restart|reload|upgrade|enable|disable|status|logs)" >&2
     exit 1
     ;;
 esac

@@ -684,10 +684,99 @@ def test_three_path_remote_gateway_pull_webhook_dedup_and_alert_cooldown(client:
     after_alerts = len(client.get("/api/v1/alerts").json()["events"])
     assert (after_alerts - before_alerts) == 1
 
-    # 4. Verify Daemon status endpoint
+    # 4. Verify Daemon status & online logs endpoints
     dm = client.get("/api/v1/system/daemon")
     assert dm.status_code == 200
     assert dm.json()["pid"] > 0
+    logs_resp = client.get("/api/v1/system/logs?lines=20")
+    assert logs_resp.status_code == 200
+    assert "lines" in logs_resp.json()
+
+
+def test_unified_3path_attribution_timeseries_multi_account_and_consent(client: TestClient) -> None:
+    from foundry_guard.database import utc_now_iso
+
+    pulse_before = client.get("/api/v1/pulse").json()
+    base_cost = pulse_before["window_24h"]["total_cost_usd"]
+    base_calls = pulse_before["window_24h"]["total_requests"]
+
+    # 1. Insert direct Azure Monitor bucket (simulating unproxied Codex `gpt-6-astra` on eastus2)
+    now_iso = utc_now_iso()
+    db = client.app.state.demo_bundle.db
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT INTO cloud_direct_metrics VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "bkt-direct-gpt6-astra",
+                now_iso,
+                "eastus2",
+                "foundry-eastus2-prod",
+                "gpt-6-astra",
+                "gpt-6-astra",
+                11,
+                400000,
+                100000,
+                6000,
+                406000,
+                0.835,
+                now_iso,
+            ),
+        )
+
+    pulse_merged = client.get("/api/v1/pulse?path_filter=all").json()
+    assert pulse_merged["window_24h"]["total_requests"] == base_calls + 11
+    assert pulse_merged["window_24h"]["total_cost_usd"] > base_cost + 0.8
+    # Top callers must now include the unproxied direct bypass entry!
+    assert any("云端直连旁路" in c["principal_email"] for c in pulse_merged["top_callers"])
+    # Path filter = direct isolates ONLY the 11 direct calls
+    pulse_direct_only = client.get("/api/v1/pulse?path_filter=direct").json()
+    assert pulse_direct_only["window_24h"]["total_requests"] == 11
+    # Path filter = builtin isolates ONLY the gateway calls
+    pulse_builtin_only = client.get("/api/v1/pulse?path_filter=builtin").json()
+    assert pulse_builtin_only["window_24h"]["total_requests"] == base_calls
+
+    # 2. Multi-Account Connector Pool (Isolated AZURE_CONFIG_DIR + Sovereign Cloud)
+    acct_resp = client.post(
+        "/api/v1/accounts",
+        json={
+            "alias": "Subsidiary China Cloud",
+            "cloud_env": "AzureChinaCloud",
+            "auth_type": "isolated_az_profile",
+        },
+    )
+    assert acct_resp.status_code == 200
+    created_acct = acct_resp.json()
+    assert created_acct["cloud_env"] == "AzureChinaCloud"
+    assert "az-profiles" in created_acct["az_config_dir"]
+    assert len(client.get("/api/v1/accounts").json()["items"]) >= 2
+
+    # 3. Verify Architecture Blueprint & Explicit Consent Gate
+    arch0 = client.get("/api/v1/architecture").json()
+    assert arch0["consent"]["l2_log_analytics_ingestion"] is False
+    assert len(arch0["components"]) >= 6
+    assert "az role assignment create" in arch0["least_privilege_cli_script"]
+
+    arch1 = client.put(
+        "/api/v1/architecture/consent",
+        json={
+            **arch0["consent"],
+            "l2_log_analytics_ingestion": True,
+            "estimated_daily_log_gb": 1.0,
+        },
+    ).json()
+    assert arch1["consent"]["l2_log_analytics_ingestion"] is True
+    assert arch1["estimated_monthly_meta_cost_usd"] >= 75.0
+
+    # 4. Verify 24h Time-Series, Model 4D Breakdown & Account/Sub Chargeback
+    assert len(pulse_merged["timeseries_24h"]) == 24
+    assert any(b["direct_calls"] == 11 for b in pulse_merged["timeseries_24h"])
+    assert any(m["model_name"] == "gpt-6-astra" for m in pulse_merged["by_model"])
+    assert len(pulse_merged["by_account_sub"]) >= 1
+
+    # Delete custom account cleanly (while host default remains protected)
+    assert client.delete("/api/v1/accounts/acct-host-default").status_code == 400
+    assert client.delete(f"/api/v1/accounts/{created_acct['id']}").status_code == 200
+
 
 
 

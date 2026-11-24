@@ -213,3 +213,43 @@ class CostSimulationRequest(BaseModel):
     cache_write_ratio: float = Field(default=0.05, ge=0.0, le=0.50)
     avg_output_tokens: int = Field(default=1200, ge=1, le=200000)
 
+
+CloudEnvironment = Literal["AzureCloud", "AzureChinaCloud"]
+AccountAuthType = Literal["host_az_cli", "isolated_az_profile", "service_principal", "bearer_token"]
+PathFilterType = Literal["all", "direct", "builtin", "external"]
+
+
+class CloudAccountCreateRequest(BaseModel):
+    alias: str = Field(min_length=1, max_length=80)
+    cloud_env: CloudEnvironment = "AzureCloud"
+    auth_type: AccountAuthType = "isolated_az_profile"
+    tenant_id: str = ""
+    client_id: str = ""
+    client_secret: str = ""
+    bearer_token: str = ""
+    selected_subscriptions: list[str] = Field(default_factory=list)
+    enabled: bool = True
+
+
+class CloudAccountPatchRequest(BaseModel):
+    alias: str | None = None
+    selected_subscriptions: list[str] | None = None
+    tenant_id: str | None = None
+    client_id: str | None = None
+    client_secret: str | None = None
+    bearer_token: str | None = None
+    enabled: bool | None = None
+
+
+class ConsentPolicyUpdateRequest(BaseModel):
+    l1_read_only_inventory: bool = True
+    l1_azure_monitor_metrics: bool = True
+    l2_log_analytics_ingestion: bool = False
+    l2_app_insights_prompt_trace: bool = False
+    l2_live_benchmark_probes: bool = False
+    l2_sms_paid_channel: bool = False
+    l3_allow_resource_mutations: bool = False
+    estimated_daily_log_gb: float = Field(default=0.5, ge=0.0, le=500.0)
+    confirmed_by: str = "admin@local.foundry"
+
+

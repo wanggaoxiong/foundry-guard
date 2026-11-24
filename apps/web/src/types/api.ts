@@ -1,5 +1,6 @@
 export type SecurityMode = "entra_rbac" | "key_vault" | "auto_rotation";
 export type WorkspaceMode = "azure_live" | "demo_sandbox";
+export type PathFilter = "all" | "direct" | "builtin" | "external";
 export type TabId =
   | "pulse"
   | "studio"
@@ -9,6 +10,7 @@ export type TabId =
   | "access"
   | "ledger"
   | "guardrails"
+  | "architecture"
   | "settings";
 
 export interface CacheMeta {
@@ -82,8 +84,67 @@ export interface DaemonStatus {
   service_commands: Record<string, string>;
 }
 
+export interface TimeSeriesBucket {
+  hour_key: string;
+  label: string;
+  direct_calls: number;
+  builtin_calls: number;
+  external_calls: number;
+  direct_tokens: number;
+  builtin_tokens: number;
+  external_tokens: number;
+  direct_cost_usd: number;
+  builtin_cost_usd: number;
+  external_cost_usd: number;
+  total_calls: number;
+  total_tokens: number;
+  total_cost_usd: number;
+}
+
+export interface ModelBreakdownRow {
+  model_name: string;
+  calls: number;
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+}
+
+export interface CloudAccount {
+  id: string;
+  alias: string;
+  cloud_env: "AzureCloud" | "AzureChinaCloud";
+  auth_type: "host_az_cli" | "isolated_az_profile" | "service_principal" | "bearer_token";
+  az_config_dir: string;
+  tenant_id: string;
+  client_id: string;
+  has_client_secret: boolean;
+  has_bearer_token: boolean;
+  selected_subscriptions: string[];
+  user_principal: string;
+  enabled: number;
+  created_at: string;
+  discovered_subscriptions: Array<{
+    subscription_id: string;
+    subscription_name: string;
+    account_id: string;
+    account_alias: string;
+    tenant_id: string;
+    cloud_env: string;
+  }>;
+  device_login?: {
+    status?: string;
+    user_code?: string;
+    verification_url?: string;
+    message?: string;
+  } | null;
+}
+
 export interface PulseSummary {
   workspace_mode?: WorkspaceMode;
+  path_filter?: PathFilter;
   cache_meta?: CacheMeta;
   daemon?: DaemonStatus;
   three_path_sources?: ThreePathSources;
@@ -113,6 +174,7 @@ export interface PulseSummary {
   top_callers: Array<{
     principal_email: string;
     team: string;
+    source_type?: string;
     calls: number;
     cost_usd: number;
     tokens: number;
@@ -120,9 +182,20 @@ export interface PulseSummary {
   by_region: Array<{
     region: string;
     calls: number;
+    tokens?: number;
     cost_usd: number;
     cache_read_tokens: number;
+    direct_calls?: number;
+    gateway_calls?: number;
   }>;
+  by_model?: ModelBreakdownRow[];
+  by_account_sub?: Array<{
+    label: string;
+    calls: number;
+    tokens: number;
+    cost_usd: number;
+  }>;
+  timeseries_24h?: TimeSeriesBucket[];
   watermarks: Watermark[];
 }
 
@@ -130,6 +203,9 @@ export interface FoundryResource {
   id: string;
   name: string;
   subscription_id: string;
+  subscription_name?: string;
+  account_id?: string;
+  account_alias?: string;
   resource_group: string;
   region: string;
   endpoint: string;

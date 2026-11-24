@@ -19,6 +19,7 @@ import httpx
 
 from .az_cli_manager import AzCliManager
 from .database import Database, utc_now_iso
+from .multi_account_and_consent import MultiAccountAndConsentEngine
 from .schemas import DeploymentCreateRequest, GatewayBootstrapRequest, SecurityModeUpdateRequest
 
 logger = logging.getLogger("foundry_guard.azure")
@@ -94,7 +95,12 @@ class AzureFoundryControlEngine:
     - Emits copy-pasteable `equivalent_az_cli` on every write action & supports live ARM / `az` execution.
     """
 
-    def __init__(self, db: Database, az_manager: AzCliManager | None = None) -> None:
+    def __init__(
+        self,
+        db: Database,
+        az_manager: AzCliManager | None = None,
+        multi_acct: MultiAccountAndConsentEngine | None = None,
+    ) -> None:
         self.db = db
         self.mode = os.environ.get("FG_AZURE_MODE", "auto")
         self.repo_root = Path(__file__).resolve().parents[3]
@@ -102,6 +108,7 @@ class AzureFoundryControlEngine:
         self.remote_script = self.repo_root / "packages" / "bootstrap" / "remote-deploy.sh"
         state_dir = Path(db.db_path).resolve().parent if db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
         self.az_manager = az_manager or AzCliManager(state_dir=state_dir)
+        self.multi_acct = multi_acct or MultiAccountAndConsentEngine(db=db, az_manager=self.az_manager, state_dir=state_dir)
         self._token_lock = threading.Lock()
         self._sync_lock = threading.Lock()
         self._token_cache: dict[str, tuple[str, float]] = {}
@@ -272,43 +279,76 @@ class AzureFoundryControlEngine:
         if not force and self._subs_cache and self._subs_cache[1] > now:
             return list(self._subs_cache[0])
         status = self.detect_az_cli_status(force=force)
-        arm_token = self.get_bearer_token("https://management.azure.com")
         default_sub_id = status.get("subscription_id", "")
-        if not arm_token:
+        if self.mode == "twin":
             return []
-        try:
-            with build_resilient_http_client(headers={"Authorization": f"Bearer {arm_token}"}) as http:
-                body = self._safe_get_json(http, "https://management.azure.com/subscriptions?api-version=2022-12-01")
-                if body is not None:
-                    items = body.get("value", [])
-                    parsed = [
-                        {
-                            "id": s["subscriptionId"],
-                            "name": s.get("displayName", s["subscriptionId"]),
-                            "state": s.get("state", "Enabled"),
-                            "is_default": s["subscriptionId"] == default_sub_id,
-                        }
-                        for s in items
-                        if s.get("state") == "Enabled"
-                    ]
-                    self._subs_cache = (parsed, now + 300.0)
-                    return parsed
-        except Exception:
-            pass
-        return []
+
+        with self.db.connect() as conn:
+            accounts = [dict(r) for r in conn.execute("SELECT * FROM cloud_accounts WHERE enabled = 1 ORDER BY created_at ASC").fetchall()]
+
+        all_parsed: list[dict[str, Any]] = []
+        seen_sub_ids: set[str] = set()
+        now_iso = utc_now_iso()
+        reg_rows: list[tuple[str, str, str, str, str, str, str]] = []
+
+        for acct in accounts:
+            tok = (
+                self.get_bearer_token("https://management.azure.com")
+                if acct["id"] == "acct-host-default"
+                else self.multi_acct.get_account_token(acct, scope_kind="arm")
+            )
+            if not tok:
+                continue
+            arm_base = self.multi_acct.get_cloud_endpoints(acct["cloud_env"])["arm_base"]
+            try:
+                with build_resilient_http_client(headers={"Authorization": f"Bearer {tok}"}) as http:
+                    body = self._safe_get_json(http, f"{arm_base}/subscriptions?api-version=2022-12-01")
+                    if body is not None:
+                        for s in body.get("value", []):
+                            if s.get("state") != "Enabled":
+                                continue
+                            sid = s["subscriptionId"]
+                            if sid in seen_sub_ids:
+                                continue
+                            seen_sub_ids.add(sid)
+                            sname = s.get("displayName", sid)
+                            tid = s.get("tenantId", acct.get("tenant_id", ""))
+                            all_parsed.append(
+                                {
+                                    "id": sid,
+                                    "name": sname,
+                                    "state": s.get("state", "Enabled"),
+                                    "is_default": sid == default_sub_id,
+                                    "account_id": acct["id"],
+                                    "account_alias": acct["alias"],
+                                    "cloud_env": acct["cloud_env"],
+                                    "tenant_id": tid,
+                                }
+                            )
+                            reg_rows.append((sid, sname, acct["id"], acct["alias"], tid, acct["cloud_env"], now_iso))
+            except Exception:
+                continue
+
+        if reg_rows:
+            with self.db.connect() as conn:
+                conn.executemany("INSERT OR REPLACE INTO subscription_registry VALUES (?,?,?,?,?,?,?)", reg_rows)
+
+        if all_parsed:
+            self._subs_cache = (all_parsed, now + 300.0)
+        return all_parsed
 
     def _pull_cloud_inventory_sync(self, status: dict[str, Any], cfg: dict[str, Any]) -> tuple[int, int, int]:
+        consent = self.db.get_setting("consent_policy")
+        if consent and not consent.get("l1_read_only_inventory", True):
+            return 0, 0, 0
+
         with self._sync_lock:
             self._bg_syncing = True
             try:
-                arm_token = self.get_bearer_token("https://management.azure.com")
-                selected_subs: list[str] = list(cfg.get("selected_subscriptions") or [])
-                if not selected_subs and status.get("subscription_id"):
-                    selected_subs = [str(status["subscription_id"])]
-                if not arm_token or not selected_subs:
-                    return 0, 0, 0
+                self.list_subscriptions(force=False)
+                with self.db.connect() as conn:
+                    accounts = [dict(r) for r in conn.execute("SELECT * FROM cloud_accounts WHERE enabled = 1 ORDER BY created_at ASC").fetchall()]
 
-                headers = {"Authorization": f"Bearer {arm_token}"}
                 now_iso = utc_now_iso()
                 exp_iso = (datetime.now(timezone.utc) + timedelta(minutes=50)).replace(microsecond=0).isoformat()
                 synced_res_rows: list[tuple[Any, ...]] = []
@@ -317,155 +357,183 @@ class AzureFoundryControlEngine:
                 synced_quota_rows: list[tuple[Any, ...]] = []
                 synced_catalog_rows: list[tuple[Any, ...]] = []
                 account_slots: dict[str, dict[str, int]] = {}
-                active_regions: set[str] = set()
-
                 self._last_network_warning = None
-                with build_resilient_http_client(headers=headers) as http:
-                    for sub_id in selected_subs[:8]:
-                        acct_body = self._safe_get_json(
-                            http,
-                            f"https://management.azure.com/subscriptions/{sub_id}/resources",
-                            params={"$filter": "resourceType eq 'Microsoft.CognitiveServices/accounts'", "api-version": "2021-04-01"},
-                        )
-                        accounts = acct_body.get("value", []) if acct_body else []
-                        ai_accounts = [a for a in accounts if a.get("kind") in ("AIServices", "OpenAI")]
 
-                        proj_body = self._safe_get_json(
-                            http,
-                            f"https://management.azure.com/subscriptions/{sub_id}/resources",
-                            params={"$filter": "resourceType eq 'Microsoft.CognitiveServices/accounts/projects'", "api-version": "2021-04-01"},
-                        )
-                        if proj_body:
-                            for prj in proj_body.get("value", []):
-                                full_name = prj.get("name", "")
-                                parent_acct, _, short_proj = full_name.partition("/")
-                                rg = _extract_rg_from_arm_id(prj.get("id", ""))
-                                reg = prj.get("location", "eastus").lower().replace(" ", "")
-                                synced_proj_rows.append(
-                                    (
-                                        f"proj-{parent_acct}-{short_proj or full_name}",
-                                        f"res-{parent_acct}",
-                                        parent_acct,
-                                        short_proj or full_name,
-                                        reg,
-                                        sub_id,
-                                        rg,
-                                        f"https://{parent_acct}.services.ai.azure.com/api/projects/{short_proj or full_name}",
-                                        now_iso,
-                                    )
-                                )
+                for acct in accounts:
+                    arm_token = (
+                        self.get_bearer_token("https://management.azure.com")
+                        if acct["id"] == "acct-host-default"
+                        else self.multi_acct.get_account_token(acct, scope_kind="arm")
+                    )
+                    if not arm_token:
+                        continue
+                    arm_base = self.multi_acct.get_cloud_endpoints(acct["cloud_env"])["arm_base"]
+                    acct_subs = json.loads(acct.get("selected_subscriptions_json") or "[]")
+                    if acct["id"] == "acct-host-default" and not acct_subs:
+                        acct_subs = list(cfg.get("selected_subscriptions") or [])
+                        if not acct_subs and status.get("subscription_id"):
+                            acct_subs = [str(status["subscription_id"])]
+                    elif not acct_subs:
+                        with self.db.connect() as conn:
+                            acct_subs = [
+                                r["subscription_id"]
+                                for r in conn.execute(
+                                    "SELECT subscription_id FROM subscription_registry WHERE account_id = ? LIMIT 4",
+                                    (acct["id"],),
+                                ).fetchall()
+                            ]
 
-                        def _fetch_acct_details(acct_obj: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
-                            aid = acct_obj["id"]
-                            full_acct = self._safe_get_json(http, f"https://management.azure.com{aid}?api-version=2023-05-01")
-                            merged_acct = full_acct if full_acct else acct_obj
-                            d_body = self._safe_get_json(http, f"https://management.azure.com{aid}/deployments?api-version=2023-05-01")
-                            deps = d_body.get("value", []) if d_body else []
-                            diag_body = self._safe_get_json(
+                    if not acct_subs:
+                        continue
+
+                    active_regions: set[str] = set()
+                    headers = {"Authorization": f"Bearer {arm_token}"}
+                    with build_resilient_http_client(headers=headers) as http:
+                        for sub_id in acct_subs[:8]:
+                            acct_body = self._safe_get_json(
                                 http,
-                                f"https://management.azure.com{aid}/providers/microsoft.insights/diagnosticSettings?api-version=2021-05-01-preview",
+                                f"{arm_base}/subscriptions/{sub_id}/resources",
+                                params={"$filter": "resourceType eq 'Microsoft.CognitiveServices/accounts'", "api-version": "2021-04-01"},
                             )
-                            has_diag = bool(diag_body.get("value")) if diag_body else False
-                            return merged_acct, deps, has_diag
+                            res_accounts = acct_body.get("value", []) if acct_body else []
+                            ai_accounts = [a for a in res_accounts if a.get("kind") in ("AIServices", "OpenAI")]
 
-                        with ThreadPoolExecutor(max_workers=4) as pool:
-                            results = list(pool.map(_fetch_acct_details, ai_accounts))
+                            proj_body = self._safe_get_json(
+                                http,
+                                f"{arm_base}/subscriptions/{sub_id}/resources",
+                                params={"$filter": "resourceType eq 'Microsoft.CognitiveServices/accounts/projects'", "api-version": "2021-04-01"},
+                            )
+                            if proj_body:
+                                for prj in proj_body.get("value", []):
+                                    full_name = prj.get("name", "")
+                                    parent_acct, _, short_proj = full_name.partition("/")
+                                    rg = _extract_rg_from_arm_id(prj.get("id", ""))
+                                    reg = prj.get("location", "eastus").lower().replace(" ", "")
+                                    synced_proj_rows.append(
+                                        (
+                                            f"proj-{parent_acct}-{short_proj or full_name}",
+                                            f"res-{parent_acct}",
+                                            parent_acct,
+                                            short_proj or full_name,
+                                            reg,
+                                            sub_id,
+                                            rg,
+                                            f"https://{parent_acct}.services.ai.azure.com/api/projects/{short_proj or full_name}",
+                                            now_iso,
+                                        )
+                                    )
 
-                        for acct, deps, has_diag in results:
-                            name = acct["name"]
-                            res_id = f"res-{name}"
-                            region = acct.get("location", "eastus").lower().replace(" ", "")
-                            active_regions.add(region)
-                            props = acct.get("properties") or {}
-                            endpoint = props.get("endpoint") or f"https://{name}.cognitiveservices.azure.com"
-                            disable_local = 1 if props.get("disableLocalAuth") else 0
-                            rg = _extract_rg_from_arm_id(acct.get("id", ""))
-                            synced_res_rows.append(
-                                (
-                                    res_id,
-                                    name,
-                                    sub_id,
-                                    rg,
-                                    region,
-                                    endpoint,
-                                    acct.get("kind", "AIServices"),
-                                    "entra_rbac" if disable_local else "key_vault",
-                                    disable_local,
-                                    1 if has_diag else 0,
-                                    f"kv-{name[:16]}",
-                                    "key1",
-                                    "live••••••••••••••••••••key1",
-                                    "live••••••••••••••••••••key2",
-                                    45,
-                                    exp_iso,
-                                    14,
-                                    now_iso,
-                                    now_iso,
+                            def _fetch_acct_details(acct_obj: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
+                                aid = acct_obj["id"]
+                                full_acct = self._safe_get_json(http, f"{arm_base}{aid}?api-version=2023-05-01")
+                                merged_acct = full_acct if full_acct else acct_obj
+                                d_body = self._safe_get_json(http, f"{arm_base}{aid}/deployments?api-version=2023-05-01")
+                                deps = d_body.get("value", []) if d_body else []
+                                diag_body = self._safe_get_json(
+                                    http,
+                                    f"{arm_base}{aid}/providers/microsoft.insights/diagnosticSettings?api-version=2021-05-01-preview",
                                 )
-                            )
+                                has_diag = bool(diag_body.get("value")) if diag_body else False
+                                return merged_acct, deps, has_diag
 
-                            for d in deps:
-                                dep_name = d["name"]
-                                d_props = d.get("properties") or {}
-                                m_info = d_props.get("model") or {}
-                                sku_info = d.get("sku") or {}
-                                cap_k = int(sku_info.get("capacity") or 100)
-                                m_name = m_info.get("name") or dep_name
-                                m_ver = str(m_info.get("version") or "latest")
-                                sku_name = sku_info.get("name") or "GlobalStandard"
-                                synced_dep_rows.append(
+                            with ThreadPoolExecutor(max_workers=4) as pool:
+                                results = list(pool.map(_fetch_acct_details, ai_accounts))
+
+                            for r_acct, deps, has_diag in results:
+                                name = r_acct["name"]
+                                res_id = f"res-{name}"
+                                region = r_acct.get("location", "eastus").lower().replace(" ", "")
+                                active_regions.add(region)
+                                props = r_acct.get("properties") or {}
+                                endpoint = props.get("endpoint") or f"https://{name}.cognitiveservices.azure.com"
+                                disable_local = 1 if props.get("disableLocalAuth") else 0
+                                rg = _extract_rg_from_arm_id(r_acct.get("id", ""))
+                                synced_res_rows.append(
                                     (
-                                        f"dep-{name}-{dep_name}",
                                         res_id,
                                         name,
+                                        sub_id,
+                                        rg,
                                         region,
-                                        dep_name,
-                                        m_name,
-                                        m_ver,
-                                        sku_name,
-                                        cap_k,
-                                        cap_k * 6,
-                                        0,
-                                        d_props.get("provisioningState", "Succeeded"),
+                                        endpoint,
+                                        r_acct.get("kind", "AIServices"),
+                                        "entra_rbac" if disable_local else "key_vault",
+                                        disable_local,
+                                        1 if has_diag else 0,
+                                        f"kv-{name[:16]}",
+                                        "key1",
+                                        "live••••••••••••••••••••key1",
+                                        "live••••••••••••••••••••key2",
+                                        45,
+                                        exp_iso,
+                                        14,
+                                        now_iso,
                                         now_iso,
                                     )
                                 )
-                                synced_catalog_rows.append(
-                                    (
-                                        region,
-                                        m_name,
-                                        m_ver,
-                                        m_info.get("format", "OpenAI"),
-                                        json.dumps([sku_name, "GlobalStandard", "DataZoneStandard"]),
-                                        max(1000, cap_k * 2),
-                                    )
-                                )
 
-                        for reg in sorted(active_regions | {"eastus", "eastus2"}):
-                            u_body = self._safe_get_json(
-                                http,
-                                f"https://management.azure.com/subscriptions/{sub_id}/providers/Microsoft.CognitiveServices/locations/{reg}/usages?api-version=2023-05-01",
-                            )
-                            if u_body:
-                                for u in u_body.get("value", []):
-                                    u_val = str((u.get("name") or {}).get("value") or "")
-                                    parts = u_val.split(".")
-                                    if len(parts) >= 3 and parts[0] in ("OpenAI", "AIServices"):
-                                        sku_n = parts[1]
-                                        mod_fam = ".".join(parts[2:])
-                                        limit_val = int(float(u.get("limit") or 0))
-                                        curr_val = int(float(u.get("currentValue") or 0))
-                                        if limit_val <= 0:
-                                            continue
-                                        if is_non_model_quota(mod_fam, sku_n):
-                                            if "accountcount" in mod_fam.lower():
-                                                account_slots[reg] = {
-                                                    "used": curr_val,
-                                                    "limit": limit_val,
-                                                    "available": max(0, limit_val - curr_val),
-                                                }
-                                            continue
-                                        synced_quota_rows.append((reg, mod_fam, sku_n, limit_val, curr_val))
+                                for d in deps:
+                                    dep_name = d["name"]
+                                    d_props = d.get("properties") or {}
+                                    m_info = d_props.get("model") or {}
+                                    sku_info = d.get("sku") or {}
+                                    cap_k = int(sku_info.get("capacity") or 100)
+                                    m_name = m_info.get("name") or dep_name
+                                    m_ver = str(m_info.get("version") or "latest")
+                                    sku_name = sku_info.get("name") or "GlobalStandard"
+                                    synced_dep_rows.append(
+                                        (
+                                            f"dep-{name}-{dep_name}",
+                                            res_id,
+                                            name,
+                                            region,
+                                            dep_name,
+                                            m_name,
+                                            m_ver,
+                                            sku_name,
+                                            cap_k,
+                                            cap_k * 6,
+                                            0,
+                                            d_props.get("provisioningState", "Succeeded"),
+                                            now_iso,
+                                        )
+                                    )
+                                    synced_catalog_rows.append(
+                                        (
+                                            region,
+                                            m_name,
+                                            m_ver,
+                                            m_info.get("format", "OpenAI"),
+                                            json.dumps([sku_name, "GlobalStandard", "DataZoneStandard"]),
+                                            max(1000, cap_k * 2),
+                                        )
+                                    )
+
+                            for reg in sorted(active_regions | {"eastus", "eastus2"}):
+                                u_body = self._safe_get_json(
+                                    http,
+                                    f"{arm_base}/subscriptions/{sub_id}/providers/Microsoft.CognitiveServices/locations/{reg}/usages?api-version=2023-05-01",
+                                )
+                                if u_body:
+                                    for u in u_body.get("value", []):
+                                        u_val = str((u.get("name") or {}).get("value") or "")
+                                        parts = u_val.split(".")
+                                        if len(parts) >= 3 and parts[0] in ("OpenAI", "AIServices"):
+                                            sku_n = parts[1]
+                                            mod_fam = ".".join(parts[2:])
+                                            limit_val = int(float(u.get("limit") or 0))
+                                            curr_val = int(float(u.get("currentValue") or 0))
+                                            if limit_val <= 0:
+                                                continue
+                                            if is_non_model_quota(mod_fam, sku_n):
+                                                if "accountcount" in mod_fam.lower():
+                                                    account_slots[reg] = {
+                                                        "used": curr_val,
+                                                        "limit": limit_val,
+                                                        "available": max(0, limit_val - curr_val),
+                                                    }
+                                                continue
+                                            synced_quota_rows.append((reg, mod_fam, sku_n, limit_val, curr_val))
 
                 updated_brain_cfg: dict[str, Any] | None = None
                 with self.db.connect() as conn:
@@ -523,12 +591,14 @@ class AzureFoundryControlEngine:
             finally:
                 self._bg_syncing = False
 
-    def sync_azure_inventory(self, force_refresh: bool = False) -> dict[str, Any]:
+    def sync_azure_inventory(
+        self,
+        force_refresh: bool = False,
+        account_id: str | None = None,
+        subscription_id: str | None = None,
+    ) -> dict[str, Any]:
         """
-        5-Minute (300s) SWR Cache Architecture:
-          - Cold boot (0 resources in DB) or explicit `force_refresh=True` -> synchronous pull
-          - Warm DB + cache fresh (<300s) -> <5ms instant SQLite return
-          - Warm DB + cache stale (>300s) -> <5ms instant SQLite return + non-blocking background thread refresh!
+        5-Minute (300s) SWR Cache Architecture + Multi-Account / Multi-Subscription Scope Filtering.
         """
         status = self.detect_az_cli_status(force=force_refresh)
         cfg = self.db.get_setting("connection_settings")
@@ -547,14 +617,35 @@ class AzureFoundryControlEngine:
             elif age_s > 300.0 and not self._bg_syncing:
                 threading.Thread(target=self._pull_cloud_inventory_sync, args=(status, cfg), daemon=True).start()
             elif self._last_sync_ts == 0.0 and has_cached_rows:
-                # Warm persisted DB across process restart: treat as warm for 5m and refresh quietly in background
                 self._last_sync_ts = time.monotonic()
                 self._last_synced_iso = utc_now_iso()
 
         with self.db.connect() as conn:
-            resources = [dict(r) for r in conn.execute("SELECT * FROM foundry_resources ORDER BY region, name").fetchall()]
-            projects = [dict(p) for p in conn.execute("SELECT * FROM foundry_projects ORDER BY region, project_name").fetchall()]
-            deployments = [dict(d) for d in conn.execute("SELECT * FROM foundry_deployments ORDER BY region, deployment_name").fetchall()]
+            sub_map = {
+                r["subscription_id"]: dict(r)
+                for r in conn.execute("SELECT * FROM subscription_registry").fetchall()
+            }
+            all_res = [dict(r) for r in conn.execute("SELECT * FROM foundry_resources ORDER BY region, name").fetchall()]
+            resources = []
+            allowed_res_names: set[str] = set()
+            for r in all_res:
+                s_meta = sub_map.get(r["subscription_id"], {})
+                r["subscription_name"] = s_meta.get("subscription_name") or status.get("subscription_name") or r["subscription_id"][:12]
+                r["account_id"] = s_meta.get("account_id", "acct-host-default")
+                r["account_alias"] = s_meta.get("account_alias", "本机默认 Azure CLI 账号 (~/.azure)")
+                if account_id and r["account_id"] != account_id:
+                    continue
+                if subscription_id and r["subscription_id"] != subscription_id:
+                    continue
+                resources.append(r)
+                allowed_res_names.add(r["name"])
+
+            all_projs = [dict(p) for p in conn.execute("SELECT * FROM foundry_projects ORDER BY region, project_name").fetchall()]
+            projects = [p for p in all_projs if (not account_id and not subscription_id) or p["resource_name"] in allowed_res_names]
+
+            all_deps = [dict(d) for d in conn.execute("SELECT * FROM foundry_deployments ORDER BY region, deployment_name").fetchall()]
+            deployments = [d for d in all_deps if (not account_id and not subscription_id) or d["resource_name"] in allowed_res_names]
+
             catalog = [
                 {**dict(c), "skus": json.loads(c["skus_json"])}
                 for c in conn.execute("SELECT * FROM foundry_catalog ORDER BY region, model_name").fetchall()

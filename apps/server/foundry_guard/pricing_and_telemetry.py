@@ -282,107 +282,383 @@ class TelemetryEngine:
                 )
             return out
 
-    def get_pulse_summary(self) -> dict[str, Any]:
-        cutoff_24h = (datetime.now(timezone.utc) - timedelta(hours=24)).replace(microsecond=0).isoformat()
+    def get_pulse_summary(
+        self,
+        path_filter: str = "all",
+        account_id: str | None = None,
+        subscription_id: str | None = None,
+    ) -> dict[str, Any]:
+        now_utc = datetime.now(timezone.utc).replace(microsecond=0)
+        cutoff_24h = (now_utc - timedelta(hours=24)).isoformat()
+
         with self.db.connect() as conn:
-            agg = conn.execute(
-                """
-                SELECT
-                    COUNT(*) AS total_requests,
-                    COALESCE(SUM(uncached_input_tokens), 0) AS uncached_input_tokens,
-                    COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-                    COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
-                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
-                    COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
-                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
-                    COALESCE(SUM(cost_usd), 0.0) AS total_cost_usd,
-                    COALESCE(SUM(baseline_cost_usd), 0.0) AS baseline_cost_usd,
-                    COALESCE(SUM(cache_savings_usd), 0.0) AS cache_savings_usd,
-                    COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) AS blocked_or_error_count
-                FROM request_ledger
-                WHERE timestamp >= ?
-                """,
-                (cutoff_24h,),
-            ).fetchone()
+            sub_map = {
+                r["subscription_id"]: dict(r)
+                for r in conn.execute("SELECT * FROM subscription_registry").fetchall()
+            }
+            all_resources = [dict(r) for r in conn.execute("SELECT * FROM foundry_resources").fetchall()]
+            resources: list[dict[str, Any]] = []
+            res_by_name: dict[str, dict[str, Any]] = {}
+            for r in all_resources:
+                sm = sub_map.get(r["subscription_id"], {})
+                r["subscription_name"] = sm.get("subscription_name") or r["subscription_id"][:12]
+                r["account_id"] = sm.get("account_id", "acct-host-default")
+                r["account_alias"] = sm.get("account_alias", "本机默认 Azure CLI 账号")
+                if account_id and r["account_id"] != account_id:
+                    continue
+                if subscription_id and r["subscription_id"] != subscription_id:
+                    continue
+                resources.append(r)
+                res_by_name[r["name"]] = r
 
-            by_caller = [
+            scoped = bool(account_id or subscription_id)
+            raw_ledger = [
                 dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT principal_email, team, COUNT(*) AS calls, ROUND(SUM(cost_usd), 4) AS cost_usd, SUM(total_tokens) AS tokens
-                    FROM request_ledger
-                    WHERE timestamp >= ?
-                    GROUP BY principal_email, team
-                    ORDER BY cost_usd DESC
-                    LIMIT 6
-                    """,
-                    (cutoff_24h,),
-                ).fetchall()
+                for r in conn.execute("SELECT * FROM request_ledger WHERE timestamp >= ?", (cutoff_24h,)).fetchall()
             ]
-
-            by_region = [
+            raw_direct = [
                 dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT region, COUNT(*) AS calls, ROUND(SUM(cost_usd), 4) AS cost_usd, SUM(cache_read_tokens) AS cache_read_tokens
-                    FROM request_ledger
-                    WHERE timestamp >= ?
-                    GROUP BY region
-                    ORDER BY cost_usd DESC
-                    """,
-                    (cutoff_24h,),
-                ).fetchall()
+                for r in conn.execute("SELECT * FROM cloud_direct_metrics WHERE bucket_timestamp >= ?", (cutoff_24h,)).fetchall()
             ]
-
-            resources = [dict(r) for r in conn.execute("SELECT * FROM foundry_resources").fetchall()]
             alerts_count = conn.execute("SELECT COUNT(*) AS cnt FROM alert_events WHERE created_at >= ?", (cutoff_24h,)).fetchone()["cnt"]
 
-            # 3-Path Source Breakdown: Built-in Gateway (:8787) vs External LiteLLM/NewAPI vs Direct Azure Monitor
-            ext_gw_agg = conn.execute(
-                """
-                SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens), 0) AS tokens, ROUND(COALESCE(SUM(cost_usd), 0.0), 4) AS cost_usd
-                FROM request_ledger
-                WHERE timestamp >= ? AND client_tool IN ('litellm-proxy', 'newapi-gateway')
-                """,
-                (cutoff_24h,),
-            ).fetchone()
+        # Filter by Account / Subscription scope if requested
+        ledger_rows = [r for r in raw_ledger if (not scoped or r["resource_name"] in res_by_name)]
+        direct_rows = [d for d in raw_direct if (not scoped or d["resource_name"] in res_by_name)]
 
-            direct_agg = conn.execute(
-                """
-                SELECT
-                    COALESCE(SUM(requests_count), 0) AS calls,
-                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
-                    COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
-                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
-                    ROUND(COALESCE(SUM(estimated_cost_usd), 0.0), 4) AS cost_usd
-                FROM cloud_direct_metrics
-                WHERE bucket_timestamp >= ?
-                """,
-                (cutoff_24h,),
-            ).fetchone()
+        # Smart Deduplication: subtract only live-upstream-forwarded gateway rows in matching (resource, deployment, hour) so we never double-count!
+        live_forwarded_by_key: dict[tuple[str, str, str], dict[str, int]] = {}
+        for r in ledger_rows:
+            if str(r.get("prompt_preview") or "").startswith("[Live ") and int(r["status_code"]) < 400:
+                hr_key = str(r["timestamp"])[:13]
+                k = (r["resource_name"], r["deployment_name"], hr_key)
+                slot = live_forwarded_by_key.setdefault(k, {"reqs": 0, "prompt": 0, "cache_read": 0, "output": 0})
+                slot["reqs"] += 1
+                slot["prompt"] += int(r["uncached_input_tokens"]) + int(r["cache_read_tokens"]) + int(r["cache_write_tokens"])
+                slot["cache_read"] += int(r["cache_read_tokens"])
+                slot["output"] += int(r["output_tokens"])
 
-            direct_by_deployment = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT resource_name, region, deployment_name, model_name,
-                           SUM(requests_count) AS calls,
-                           SUM(prompt_tokens) AS prompt_tokens,
-                           SUM(cache_read_tokens) AS cache_read_tokens,
-                           SUM(output_tokens) AS output_tokens,
-                           SUM(total_tokens) AS total_tokens,
-                           ROUND(SUM(estimated_cost_usd), 4) AS cost_usd,
-                           MAX(bucket_timestamp) AS latest_bucket
-                    FROM cloud_direct_metrics
-                    WHERE bucket_timestamp >= ?
-                    GROUP BY resource_name, region, deployment_name, model_name
-                    ORDER BY latest_bucket DESC, total_tokens DESC
-                    LIMIT 12
-                    """,
-                    (cutoff_24h,),
-                ).fetchall()
-            ]
+        net_direct_rows: list[dict[str, Any]] = []
+        for d in direct_rows:
+            hr_key = str(d["bucket_timestamp"])[:13]
+            ded = live_forwarded_by_key.get((d["resource_name"], d["deployment_name"], hr_key))
+            reqs = int(d["requests_count"])
+            p_tok = int(d["prompt_tokens"])
+            cr_tok = int(d["cache_read_tokens"])
+            out_tok = int(d["output_tokens"])
+            if ded:
+                sub_r = min(reqs, ded["reqs"])
+                sub_p = min(p_tok, ded["prompt"])
+                sub_cr = min(cr_tok, ded["cache_read"])
+                sub_o = min(out_tok, ded["output"])
+                reqs -= sub_r
+                p_tok -= sub_p
+                cr_tok -= sub_cr
+                out_tok -= sub_o
+                ded["reqs"] -= sub_r
+                ded["prompt"] -= sub_p
+                ded["cache_read"] -= sub_cr
+                ded["output"] -= sub_o
+            if reqs <= 0 and p_tok <= 0 and out_tok <= 0:
+                continue
+            uncached_in = max(0, p_tok - cr_tok)
+            cost_calc = self.calculate_cost(
+                d["model_name"],
+                {
+                    "uncached_input_tokens": uncached_in,
+                    "cache_read_tokens": cr_tok,
+                    "cache_write_tokens": 0,
+                    "output_tokens": out_tok,
+                },
+            )
+            net_direct_rows.append(
+                {
+                    **d,
+                    "requests_count": max(1, reqs),
+                    "uncached_input_tokens": uncached_in,
+                    "cache_read_tokens": cr_tok,
+                    "output_tokens": out_tok,
+                    "total_tokens": uncached_in + cr_tok + out_tok,
+                    "cost_usd": cost_calc["cost_usd"],
+                    "baseline_cost_usd": cost_calc["baseline_cost_usd"],
+                    "cache_savings_usd": cost_calc["cache_savings_usd"],
+                }
+            )
+
+        builtin_rows = [r for r in ledger_rows if r["client_tool"] not in ("litellm-proxy", "newapi-gateway")]
+        external_rows = [r for r in ledger_rows if r["client_tool"] in ("litellm-proxy", "newapi-gateway")]
+
+        # Always compute 3-Path Source Totals (so the 3 cards always show full visibility!)
+        direct_by_dep_map: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        for nd in net_direct_rows:
+            dk = (nd["resource_name"], nd["region"], nd["deployment_name"], nd["model_name"])
+            item = direct_by_dep_map.setdefault(
+                dk,
+                {
+                    "resource_name": nd["resource_name"],
+                    "region": nd["region"],
+                    "deployment_name": nd["deployment_name"],
+                    "model_name": nd["model_name"],
+                    "calls": 0,
+                    "prompt_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 0,
+                    "total_tokens": 0,
+                    "cost_usd": 0.0,
+                    "latest_bucket": nd["bucket_timestamp"],
+                },
+            )
+            item["calls"] += nd["requests_count"]
+            item["prompt_tokens"] += nd["uncached_input_tokens"] + nd["cache_read_tokens"]
+            item["cache_read_tokens"] += nd["cache_read_tokens"]
+            item["output_tokens"] += nd["output_tokens"]
+            item["total_tokens"] += nd["total_tokens"]
+            item["cost_usd"] = round(item["cost_usd"] + nd["cost_usd"], 4)
+            if nd["bucket_timestamp"] > item["latest_bucket"]:
+                item["latest_bucket"] = nd["bucket_timestamp"]
+
+        direct_by_deployment = sorted(direct_by_dep_map.values(), key=lambda x: x["total_tokens"], reverse=True)[:12]
+
+        three_path_sources = {
+            "builtin_gateway": {
+                "calls": len(builtin_rows),
+                "tokens": sum(int(r["total_tokens"]) for r in builtin_rows),
+                "cost_usd": round(sum(float(r["cost_usd"]) for r in builtin_rows), 4),
+            },
+            "external_gateways": {
+                "calls": len(external_rows),
+                "tokens": sum(int(r["total_tokens"]) for r in external_rows),
+                "cost_usd": round(sum(float(r["cost_usd"]) for r in external_rows), 4),
+            },
+            "azure_monitor_direct": {
+                "calls": sum(nd["requests_count"] for nd in net_direct_rows),
+                "prompt_tokens": sum(nd["uncached_input_tokens"] + nd["cache_read_tokens"] for nd in net_direct_rows),
+                "cache_read_tokens": sum(nd["cache_read_tokens"] for nd in net_direct_rows),
+                "output_tokens": sum(nd["output_tokens"] for nd in net_direct_rows),
+                "total_tokens": sum(nd["total_tokens"] for nd in net_direct_rows),
+                "cost_usd": round(sum(nd["cost_usd"] for nd in net_direct_rows), 4),
+                "by_deployment": direct_by_deployment,
+            },
+        }
+
+        # Apply active path_filter ("all" | "direct" | "builtin" | "external") to unified KPIs, Callers, Regions, Models!
+        inc_builtin = path_filter in ("all", "builtin")
+        inc_external = path_filter in ("all", "external")
+        inc_direct = path_filter in ("all", "direct")
+
+        active_ledger = (builtin_rows if inc_builtin else []) + (external_rows if inc_external else [])
+        active_direct = net_direct_rows if inc_direct else []
+
+        tot_reqs = len(active_ledger) + sum(d["requests_count"] for d in active_direct)
+        u_in = sum(int(r["uncached_input_tokens"]) for r in active_ledger) + sum(d["uncached_input_tokens"] for d in active_direct)
+        c_read = sum(int(r["cache_read_tokens"]) for r in active_ledger) + sum(d["cache_read_tokens"] for d in active_direct)
+        c_write = sum(int(r["cache_write_tokens"]) for r in active_ledger)
+        out_toks = sum(int(r["output_tokens"]) for r in active_ledger) + sum(d["output_tokens"] for d in active_direct)
+        reas_toks = sum(int(r["reasoning_tokens"]) for r in active_ledger)
+        tot_toks = u_in + c_read + c_write + out_toks
+        tot_cost = round(sum(float(r["cost_usd"]) for r in active_ledger) + sum(float(d["cost_usd"]) for d in active_direct), 4)
+        base_cost = round(sum(float(r["baseline_cost_usd"]) for r in active_ledger) + sum(float(d["baseline_cost_usd"]) for d in active_direct), 4)
+        saved_cost = round(max(0.0, base_cost - tot_cost), 4)
+        blocked_cnt = sum(1 for r in active_ledger if int(r["status_code"]) >= 400)
+
+        # Unified Top Callers & Attribution (Gateway Identities + Direct Cloud Bypass Identities!)
+        caller_map: dict[str, dict[str, Any]] = {}
+        for r in active_ledger:
+            key = r["principal_email"]
+            src_type = "external_gateway" if r["client_tool"] in ("litellm-proxy", "newapi-gateway") else "builtin_gateway"
+            c = caller_map.setdefault(
+                key,
+                {"principal_email": key, "team": r["team"], "source_type": src_type, "calls": 0, "cost_usd": 0.0, "tokens": 0},
+            )
+            c["calls"] += 1
+            c["cost_usd"] += float(r["cost_usd"])
+            c["tokens"] += int(r["total_tokens"])
+
+        for d in active_direct:
+            r_meta = res_by_name.get(d["resource_name"], {})
+            acct_label = r_meta.get("account_alias", "Azure Direct")
+            key = f"⚡ 云端直连旁路 · {d['resource_name']}"
+            c = caller_map.setdefault(
+                key,
+                {
+                    "principal_email": key,
+                    "team": f"未过网关直连 ({d['region']} · {acct_label[:16]})",
+                    "source_type": "azure_monitor_direct",
+                    "calls": 0,
+                    "cost_usd": 0.0,
+                    "tokens": 0,
+                },
+            )
+            c["calls"] += d["requests_count"]
+            c["cost_usd"] += float(d["cost_usd"])
+            c["tokens"] += int(d["total_tokens"])
+
+        by_caller = sorted(
+            [{**v, "cost_usd": round(v["cost_usd"], 4)} for v in caller_map.values()],
+            key=lambda x: (x["cost_usd"], x["tokens"]),
+            reverse=True,
+        )[:10]
+
+        # Unified Region Breakdown
+        region_map: dict[str, dict[str, Any]] = {}
+        for r in active_ledger:
+            reg = r["region"]
+            rm = region_map.setdefault(reg, {"region": reg, "calls": 0, "tokens": 0, "cost_usd": 0.0, "cache_read_tokens": 0, "direct_calls": 0, "gateway_calls": 0})
+            rm["calls"] += 1
+            rm["gateway_calls"] += 1
+            rm["tokens"] += int(r["total_tokens"])
+            rm["cost_usd"] += float(r["cost_usd"])
+            rm["cache_read_tokens"] += int(r["cache_read_tokens"])
+
+        for d in active_direct:
+            reg = d["region"]
+            rm = region_map.setdefault(reg, {"region": reg, "calls": 0, "tokens": 0, "cost_usd": 0.0, "cache_read_tokens": 0, "direct_calls": 0, "gateway_calls": 0})
+            rm["calls"] += d["requests_count"]
+            rm["direct_calls"] += d["requests_count"]
+            rm["tokens"] += int(d["total_tokens"])
+            rm["cost_usd"] += float(d["cost_usd"])
+            rm["cache_read_tokens"] += int(d["cache_read_tokens"])
+
+        by_region = sorted(
+            [{**v, "cost_usd": round(v["cost_usd"], 4)} for v in region_map.values()],
+            key=lambda x: (x["cost_usd"], x["tokens"]),
+            reverse=True,
+        )
+
+        # Unified Model 4D Breakdown (for Bar & Donut Charts)
+        model_map: dict[str, dict[str, Any]] = {}
+        for r in active_ledger:
+            mn = r["model_name"]
+            mm = model_map.setdefault(
+                mn,
+                {
+                    "model_name": mn,
+                    "calls": 0,
+                    "uncached_input_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0,
+                    "total_tokens": 0,
+                    "cost_usd": 0.0,
+                },
+            )
+            mm["calls"] += 1
+            mm["uncached_input_tokens"] += int(r["uncached_input_tokens"])
+            mm["cache_read_tokens"] += int(r["cache_read_tokens"])
+            mm["cache_write_tokens"] += int(r["cache_write_tokens"])
+            mm["output_tokens"] += int(r["output_tokens"])
+            mm["total_tokens"] += int(r["total_tokens"])
+            mm["cost_usd"] += float(r["cost_usd"])
+
+        for d in active_direct:
+            mn = d["model_name"]
+            mm = model_map.setdefault(
+                mn,
+                {
+                    "model_name": mn,
+                    "calls": 0,
+                    "uncached_input_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0,
+                    "total_tokens": 0,
+                    "cost_usd": 0.0,
+                },
+            )
+            mm["calls"] += d["requests_count"]
+            mm["uncached_input_tokens"] += int(d["uncached_input_tokens"])
+            mm["cache_read_tokens"] += int(d["cache_read_tokens"])
+            mm["output_tokens"] += int(d["output_tokens"])
+            mm["total_tokens"] += int(d["total_tokens"])
+            mm["cost_usd"] += float(d["cost_usd"])
+
+        by_model = sorted(
+            [{**v, "cost_usd": round(v["cost_usd"], 4)} for v in model_map.values()],
+            key=lambda x: (x["cost_usd"], x["total_tokens"]),
+            reverse=True,
+        )[:10]
+
+        # Multi-Account / Multi-Subscription Chargeback Breakdown
+        acct_sub_map: dict[str, dict[str, Any]] = {}
+        for r in active_ledger:
+            rmeta = res_by_name.get(r["resource_name"], {})
+            sub_name = rmeta.get("subscription_name", "Default Subscription")
+            acct_alias = rmeta.get("account_alias", "Default Account")
+            lbl = f"{acct_alias[:14]} · {sub_name[:22]}"
+            slot = acct_sub_map.setdefault(lbl, {"label": lbl, "calls": 0, "tokens": 0, "cost_usd": 0.0})
+            slot["calls"] += 1
+            slot["tokens"] += int(r["total_tokens"])
+            slot["cost_usd"] += float(r["cost_usd"])
+
+        for d in active_direct:
+            rmeta = res_by_name.get(d["resource_name"], {})
+            sub_name = rmeta.get("subscription_name", "Default Subscription")
+            acct_alias = rmeta.get("account_alias", "Default Account")
+            lbl = f"{acct_alias[:14]} · {sub_name[:22]}"
+            slot = acct_sub_map.setdefault(lbl, {"label": lbl, "calls": 0, "tokens": 0, "cost_usd": 0.0})
+            slot["calls"] += d["requests_count"]
+            slot["tokens"] += int(d["total_tokens"])
+            slot["cost_usd"] += float(d["cost_usd"])
+
+        by_account_sub = sorted(
+            [{**v, "cost_usd": round(v["cost_usd"], 4)} for v in acct_sub_map.values()],
+            key=lambda x: (x["cost_usd"], x["tokens"]),
+            reverse=True,
+        )
+
+        # 24-Hour Hourly 3-Path Time-Series Trend (for Area Line & Stacked Bar Charts)
+        current_hour = now_utc.replace(minute=0, second=0, microsecond=0)
+        hourly_buckets: dict[str, dict[str, Any]] = {}
+        for i in range(23, -1, -1):
+            dt_h = current_hour - timedelta(hours=i)
+            h_prefix = dt_h.strftime("%Y-%m-%dT%H")
+            hourly_buckets[h_prefix] = {
+                "hour_key": h_prefix,
+                "label": dt_h.strftime("%H:00"),
+                "direct_calls": 0,
+                "builtin_calls": 0,
+                "external_calls": 0,
+                "direct_tokens": 0,
+                "builtin_tokens": 0,
+                "external_tokens": 0,
+                "direct_cost_usd": 0.0,
+                "builtin_cost_usd": 0.0,
+                "external_cost_usd": 0.0,
+            }
+
+        if inc_builtin:
+            for r in builtin_rows:
+                hp = str(r["timestamp"])[:13]
+                if hp in hourly_buckets:
+                    hourly_buckets[hp]["builtin_calls"] += 1
+                    hourly_buckets[hp]["builtin_tokens"] += int(r["total_tokens"])
+                    hourly_buckets[hp]["builtin_cost_usd"] += float(r["cost_usd"])
+
+        if inc_external:
+            for r in external_rows:
+                hp = str(r["timestamp"])[:13]
+                if hp in hourly_buckets:
+                    hourly_buckets[hp]["external_calls"] += 1
+                    hourly_buckets[hp]["external_tokens"] += int(r["total_tokens"])
+                    hourly_buckets[hp]["external_cost_usd"] += float(r["cost_usd"])
+
+        if inc_direct:
+            for d in net_direct_rows:
+                hp = str(d["bucket_timestamp"])[:13]
+                if hp in hourly_buckets:
+                    hourly_buckets[hp]["direct_calls"] += d["requests_count"]
+                    hourly_buckets[hp]["direct_tokens"] += int(d["total_tokens"])
+                    hourly_buckets[hp]["direct_cost_usd"] += float(d["cost_usd"])
+
+        timeseries_24h = []
+        for b in hourly_buckets.values():
+            b["direct_cost_usd"] = round(b["direct_cost_usd"], 4)
+            b["builtin_cost_usd"] = round(b["builtin_cost_usd"], 4)
+            b["external_cost_usd"] = round(b["external_cost_usd"], 4)
+            b["total_calls"] = b["direct_calls"] + b["builtin_calls"] + b["external_calls"]
+            b["total_tokens"] = b["direct_tokens"] + b["builtin_tokens"] + b["external_tokens"]
+            b["total_cost_usd"] = round(b["direct_cost_usd"] + b["builtin_cost_usd"] + b["external_cost_usd"], 4)
+            timeseries_24h.append(b)
 
         # Calculate Security Posture Score (0-100) + actionable findings
         score = 100
@@ -411,49 +687,33 @@ class TelemetryEngine:
                     }
                 )
 
-        total_prompt = int(agg["uncached_input_tokens"]) + int(agg["cache_read_tokens"]) + int(agg["cache_write_tokens"])
-        cache_hit_rate = round((int(agg["cache_read_tokens"]) / max(1, total_prompt)) * 100.0, 1)
+        total_prompt = u_in + c_read + c_write
+        cache_hit_rate = round((c_read / max(1, total_prompt)) * 100.0, 1)
 
         return {
+            "path_filter": path_filter,
             "security_score": max(60, score),
             "security_findings": findings,
             "window_24h": {
-                "total_requests": int(agg["total_requests"]),
-                "uncached_input_tokens": int(agg["uncached_input_tokens"]),
-                "cache_read_tokens": int(agg["cache_read_tokens"]),
-                "cache_write_tokens": int(agg["cache_write_tokens"]),
-                "output_tokens": int(agg["output_tokens"]),
-                "reasoning_tokens": int(agg["reasoning_tokens"]),
-                "total_tokens": int(agg["total_tokens"]),
+                "total_requests": tot_reqs,
+                "uncached_input_tokens": u_in,
+                "cache_read_tokens": c_read,
+                "cache_write_tokens": c_write,
+                "output_tokens": out_toks,
+                "reasoning_tokens": reas_toks,
+                "total_tokens": tot_toks,
                 "cache_hit_rate_pct": cache_hit_rate,
-                "total_cost_usd": round(float(agg["total_cost_usd"]), 4),
-                "baseline_cost_usd": round(float(agg["baseline_cost_usd"]), 4),
-                "cache_savings_usd": round(float(agg["cache_savings_usd"]), 4),
-                "blocked_or_error_count": int(agg["blocked_or_error_count"]),
+                "total_cost_usd": tot_cost,
+                "baseline_cost_usd": base_cost,
+                "cache_savings_usd": saved_cost,
+                "blocked_or_error_count": blocked_cnt,
                 "alerts_triggered": int(alerts_count),
             },
-            "three_path_sources": {
-                "builtin_gateway": {
-                    "calls": max(0, int(agg["total_requests"]) - int(ext_gw_agg["calls"])),
-                    "tokens": max(0, int(agg["total_tokens"]) - int(ext_gw_agg["tokens"])),
-                    "cost_usd": round(max(0.0, float(agg["total_cost_usd"]) - float(ext_gw_agg["cost_usd"])), 4),
-                },
-                "external_gateways": {
-                    "calls": int(ext_gw_agg["calls"]),
-                    "tokens": int(ext_gw_agg["tokens"]),
-                    "cost_usd": float(ext_gw_agg["cost_usd"]),
-                },
-                "azure_monitor_direct": {
-                    "calls": int(direct_agg["calls"]),
-                    "prompt_tokens": int(direct_agg["prompt_tokens"]),
-                    "cache_read_tokens": int(direct_agg["cache_read_tokens"]),
-                    "output_tokens": int(direct_agg["output_tokens"]),
-                    "total_tokens": int(direct_agg["total_tokens"]),
-                    "cost_usd": float(direct_agg["cost_usd"]),
-                    "by_deployment": direct_by_deployment,
-                },
-            },
+            "three_path_sources": three_path_sources,
             "top_callers": by_caller,
             "by_region": by_region,
+            "by_model": by_model,
+            "by_account_sub": by_account_sub,
+            "timeseries_24h": timeseries_24h,
             "watermarks": self.get_deployment_watermarks(),
         }

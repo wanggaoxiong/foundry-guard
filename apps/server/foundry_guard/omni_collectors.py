@@ -56,11 +56,15 @@ class OmniTelemetryCollector:
         self.last_gateway_poll_iso: str | None = None
         self.last_collector_note: str = "ready"
 
-    # --- Path 1: Zero-Intrusive Azure Monitor Direct Metrics Sync ---
+    # --- Path 1: Zero-Intrusive Azure Monitor Direct Metrics Sync (Multi-Account Aware) ---
     def sync_azure_monitor_metrics(self, force: bool = False) -> dict[str, Any]:
         cfg = self.db.get_setting("connection_settings")
         if self.azure_ctl.mode == "twin" or cfg.get("workspace_mode") == "demo_sandbox":
             return {"status": "skipped_demo_mode", "buckets_upserted": 0}
+
+        consent = self.db.get_setting("consent_policy")
+        if consent and not consent.get("l1_azure_monitor_metrics", True):
+            return {"status": "consent_disabled", "buckets_upserted": 0}
 
         now_mono = time.monotonic()
         if not force and self._last_monitor_sync_mono > 0 and (now_mono - self._last_monitor_sync_mono < 120.0):
@@ -70,39 +74,61 @@ class OmniTelemetryCollector:
             return {"status": "already_running", "buckets_upserted": 0}
 
         try:
-            arm_token = self.azure_ctl.get_bearer_token("https://management.azure.com")
-            if not arm_token:
-                return {"status": "unauthenticated", "buckets_upserted": 0}
-
             with self.db.connect() as conn:
                 resources = [dict(r) for r in conn.execute("SELECT * FROM foundry_resources").fetchall()]
                 dep_models = {
                     (r["resource_name"], r["deployment_name"]): r["model_name"]
                     for r in conn.execute("SELECT resource_name, deployment_name, model_name FROM foundry_deployments").fetchall()
                 }
+                sub_acct_map = {
+                    r["subscription_id"]: r["account_id"]
+                    for r in conn.execute("SELECT subscription_id, account_id FROM subscription_registry").fetchall()
+                }
+                accts_by_id = {
+                    r["id"]: dict(r)
+                    for r in conn.execute("SELECT * FROM cloud_accounts WHERE enabled = 1").fetchall()
+                }
 
             if not resources:
                 return {"status": "no_resources", "buckets_upserted": 0}
 
-            now_utc = datetime.now(timezone.utc).replace(microsecond=0)
-            start_utc = now_utc - timedelta(hours=24)
-            timespan = f"{start_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}/{now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}"
-            synced_iso = now_utc.isoformat()
+            now_utc = datetime.now(timezone.utc)
+            next_q = ((now_utc.minute // 15) + 1) * 15
+            aligned_end = now_utc.replace(minute=0, second=0, microsecond=0) + timedelta(minutes=next_q)
+            start_utc = aligned_end - timedelta(hours=24)
+            start_iso_clean = start_utc.isoformat()
+            timespan = f"{start_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}/{aligned_end.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+            synced_iso = now_utc.replace(microsecond=0).isoformat()
             upserted_rows: list[tuple[Any, ...]] = []
+            queried_resources: list[str] = []
 
-            with build_resilient_http_client(headers={"Authorization": f"Bearer {arm_token}"}) as http:
+            with build_resilient_http_client() as http:
                 for res in resources:
                     sub_id = res["subscription_id"]
                     rg = res["resource_group"]
                     r_name = res["name"]
                     reg = res["region"]
+                    acct_id = sub_acct_map.get(sub_id, "acct-host-default")
+                    acct_obj = accts_by_id.get(acct_id)
+
+                    if acct_id == "acct-host-default" or not acct_obj:
+                        arm_token = self.azure_ctl.get_bearer_token("https://management.azure.com")
+                        arm_base = "https://management.azure.com"
+                    else:
+                        arm_token = self.azure_ctl.multi_acct.get_account_token(acct_obj, scope_kind="arm")
+                        arm_base = self.azure_ctl.multi_acct.get_cloud_endpoints(acct_obj["cloud_env"])["arm_base"]
+
+                    if not arm_token:
+                        continue
+
                     url = (
-                        f"https://management.azure.com/subscriptions/{sub_id}/resourceGroups/{rg}"
+                        f"{arm_base}/subscriptions/{sub_id}/resourceGroups/{rg}"
                         f"/providers/Microsoft.CognitiveServices/accounts/{r_name}/providers/microsoft.insights/metrics"
                     )
                     try:
                         resp = http.get(
                             url,
+                            headers={"Authorization": f"Bearer {arm_token}"},
                             params={
                                 "api-version": "2021-05-01",
                                 "timespan": timespan,
@@ -115,6 +141,7 @@ class OmniTelemetryCollector:
                         if resp.status_code != 200:
                             continue
                         payload = resp.json()
+                        queried_resources.append(r_name)
                     except httpx.HTTPError as exc:
                         self.last_collector_note = f"monitor_timeout:{r_name}:{exc.__class__.__name__}"
                         logger.warning("Azure Monitor metrics fetch skipped on %s (%s)", r_name, exc.__class__.__name__)
@@ -184,12 +211,18 @@ class OmniTelemetryCollector:
                             )
                         )
 
-            if upserted_rows:
+            if queried_resources or upserted_rows:
                 with self.db.connect() as conn:
-                    conn.executemany(
-                        "INSERT OR REPLACE INTO cloud_direct_metrics VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        upserted_rows,
-                    )
+                    for r_clean in queried_resources:
+                        conn.execute(
+                            "DELETE FROM cloud_direct_metrics WHERE resource_name = ? AND bucket_timestamp >= ?",
+                            (r_clean, start_iso_clean),
+                        )
+                    if upserted_rows:
+                        conn.executemany(
+                            "INSERT OR REPLACE INTO cloud_direct_metrics VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            upserted_rows,
+                        )
 
             self._last_monitor_sync_mono = time.monotonic()
             self.last_monitor_sync_iso = synced_iso

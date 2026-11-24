@@ -23,6 +23,7 @@ from .az_cli_manager import AzCliManager
 from .benchmark_and_arena import BenchmarkAndFinOpsEngine
 from .database import Database, hash_virtual_key, utc_now_iso
 from .local_radar_and_vault import LocalRadarAndConfigVault
+from .multi_account_and_consent import MultiAccountAndConsentEngine
 from .omni_collectors import OmniTelemetryCollector
 from .pricing_and_telemetry import TelemetryEngine
 from .proxy_and_ratelimit import GovernedInferenceProxy
@@ -32,8 +33,11 @@ from .schemas import (
     AzCliInstallRequest,
     BenchmarkRunRequest,
     BlueprintExecuteRequest,
+    CloudAccountCreateRequest,
+    CloudAccountPatchRequest,
     CodexFleetConfigUpdate,
     ConnectionSettingsUpdate,
+    ConsentPolicyUpdateRequest,
     CostSimulationRequest,
     DeploymentCreateRequest,
     DeploymentScaleRequest,
@@ -57,6 +61,7 @@ from .voice_copilot import FoundryVoiceCopilot
 class WorkspaceBundle:
     db: Database
     telemetry: TelemetryEngine
+    multi_acct: MultiAccountAndConsentEngine
     azure_ctl: AzureFoundryControlEngine
     alerts: AlertAndGuardrailEngine
     voice: FoundryVoiceCopilot
@@ -65,9 +70,10 @@ class WorkspaceBundle:
     collector: OmniTelemetryCollector
 
 
-def _build_bundle(db: Database, az_mgr: AzCliManager, local_vault: LocalRadarAndConfigVault) -> WorkspaceBundle:
+def _build_bundle(db: Database, az_mgr: AzCliManager, local_vault: LocalRadarAndConfigVault, state_dir: Path) -> WorkspaceBundle:
     telemetry = TelemetryEngine(db)
-    azure_ctl = AzureFoundryControlEngine(db, az_manager=az_mgr)
+    multi_acct = MultiAccountAndConsentEngine(db=db, az_manager=az_mgr, state_dir=state_dir)
+    azure_ctl = AzureFoundryControlEngine(db, az_manager=az_mgr, multi_acct=multi_acct)
     alerts = AlertAndGuardrailEngine(db, azure_ctl)
     voice = FoundryVoiceCopilot(db, azure_ctl, telemetry, alerts)
     proxy = GovernedInferenceProxy(db, telemetry, alerts, token_provider=azure_ctl.get_cognitive_bearer_token)
@@ -76,6 +82,7 @@ def _build_bundle(db: Database, az_mgr: AzCliManager, local_vault: LocalRadarAnd
     return WorkspaceBundle(
         db=db,
         telemetry=telemetry,
+        multi_acct=multi_acct,
         azure_ctl=azure_ctl,
         alerts=alerts,
         voice=voice,
@@ -96,14 +103,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     if is_twin or base_db_str == ":memory:":
         single_db = Database(db_path=base_db_str, seed_demo=True)
-        live_bundle = _build_bundle(single_db, az_mgr, local_vault)
+        live_bundle = _build_bundle(single_db, az_mgr, local_vault, state_dir)
         demo_bundle = live_bundle
         active_mode = {"mode": "demo_sandbox"}
     else:
         live_path = str(state_dir / "foundry_guard_live.db")
         demo_path = str(state_dir / "foundry_guard_demo.db")
-        live_bundle = _build_bundle(Database(db_path=live_path, seed_demo=False), az_mgr, local_vault)
-        demo_bundle = _build_bundle(Database(db_path=demo_path, seed_demo=True), az_mgr, local_vault)
+        live_bundle = _build_bundle(Database(db_path=live_path, seed_demo=False), az_mgr, local_vault, state_dir)
+        demo_bundle = _build_bundle(Database(db_path=demo_path, seed_demo=True), az_mgr, local_vault, state_dir)
         saved_cfg = live_bundle.db.get_setting("connection_settings")
         # Default to azure_live when az CLI or token is ready; otherwise keep user's saved mode
         initial_mode = saved_cfg.get("workspace_mode", "azure_live")
@@ -126,6 +133,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
         description="Production Security Governance, 3-Path Omni Telemetry, Local Config Vault, Voice Copilot & Gateway Bootstrapper for Azure Foundry",
         lifespan=lifespan,
     )
+    app.state.live_bundle = live_bundle
+    app.state.demo_bundle = demo_bundle
 
     origins = [o.strip() for o in os.environ.get("FG_CORS_ORIGINS", "*").split(",") if o.strip()]
     app.add_middleware(
@@ -256,20 +265,84 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def get_system_daemon_status() -> dict[str, Any]:
         return ctx().collector.get_daemon_status()
 
+    @app.get("/api/v1/system/logs")
+    def get_system_daemon_logs(lines: int = Query(default=80, ge=10, le=500)) -> dict[str, Any]:
+        log_file = state_dir / "logs" / "server.log"
+        if not log_file.exists():
+            return {"log_file": str(log_file), "exists": False, "lines": ["[foundry-guard] 当前无独立后台日志文件（若通过 ./service-ctl.sh 启动将自动记录于此）"]}
+        raw_lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        return {"log_file": str(log_file), "exists": True, "lines": raw_lines[-lines:]}
+
+    # --- Multi-Account / Multi-Tenant Connector Pool & Architecture Consent Endpoints ---
+    @app.get("/api/v1/accounts")
+    def list_cloud_accounts() -> dict[str, Any]:
+        return {"items": ctx().multi_acct.list_accounts()}
+
+    @app.post("/api/v1/accounts")
+    def create_cloud_account(req: CloudAccountCreateRequest) -> dict[str, Any]:
+        created = ctx().multi_acct.create_account(req)
+        ctx().azure_ctl.invalidate_caches()
+        return created
+
+    @app.patch("/api/v1/accounts/{account_id}")
+    def patch_cloud_account(account_id: str, req: CloudAccountPatchRequest) -> dict[str, Any]:
+        try:
+            updated = ctx().multi_acct.patch_account(account_id, req)
+            ctx().azure_ctl.invalidate_caches()
+            return updated
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete("/api/v1/accounts/{account_id}")
+    def delete_cloud_account(account_id: str) -> dict[str, Any]:
+        try:
+            res = ctx().multi_acct.delete_account(account_id)
+            ctx().azure_ctl.invalidate_caches()
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/accounts/{account_id}/device-login")
+    def start_account_isolated_login(account_id: str) -> dict[str, Any]:
+        try:
+            return ctx().multi_acct.start_isolated_device_login(account_id)
+        except (KeyError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/architecture")
+    def get_architecture_and_cost() -> dict[str, Any]:
+        return ctx().multi_acct.get_architecture_and_cost_blueprint()
+
+    @app.put("/api/v1/architecture/consent")
+    def update_architecture_consent(req: ConsentPolicyUpdateRequest) -> dict[str, Any]:
+        ctx().multi_acct.update_consent_policy(req)
+        return ctx().multi_acct.get_architecture_and_cost_blueprint()
+
     # --- 1. Dual-Domain Pulse Overview (Cloud Foundry + Local Edge), Benchmark Arena & 4D Telemetry ---
     @app.get("/api/v1/pulse")
-    def get_pulse() -> dict[str, Any]:
+    def get_pulse(
+        path_filter: str = Query(default="all", pattern="^(all|direct|builtin|external)$"),
+        account_id: str | None = None,
+        subscription_id: str | None = None,
+    ) -> dict[str, Any]:
         b = ctx()
         inv = None
         if active_mode["mode"] == "azure_live" and not is_twin:
-            inv = b.azure_ctl.sync_azure_inventory(force_refresh=False)
-            # Trigger non-blocking background Azure Monitor direct-traffic sync if not synced in last 120s
+            inv = b.azure_ctl.sync_azure_inventory(
+                force_refresh=False,
+                account_id=account_id,
+                subscription_id=subscription_id,
+            )
             threading.Thread(target=b.collector.sync_azure_monitor_metrics, kwargs={"force": False}, daemon=True).start()
         return {
             "workspace_mode": active_mode["mode"],
             "cache_meta": inv["cache_meta"] if inv else {"ttl_seconds": 300, "age_seconds": 0, "syncing_in_background": False},
             "daemon": b.collector.get_daemon_status(),
-            **b.telemetry.get_pulse_summary(),
+            **b.telemetry.get_pulse_summary(
+                path_filter=path_filter,
+                account_id=account_id,
+                subscription_id=subscription_id,
+            ),
         }
 
     @app.post("/api/v1/telemetry/sync-cloud-monitor")
@@ -459,9 +532,17 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     # --- 2. Azure Foundry Studio, Full-Tree Sync, Quotas & Security Modes ---
     @app.get("/api/v1/foundry/inventory")
-    def get_foundry_inventory(refresh: bool = False) -> dict[str, Any]:
+    def get_foundry_inventory(
+        refresh: bool = False,
+        account_id: str | None = None,
+        subscription_id: str | None = None,
+    ) -> dict[str, Any]:
         b = ctx()
-        inv = b.azure_ctl.sync_azure_inventory(force_refresh=refresh)
+        inv = b.azure_ctl.sync_azure_inventory(
+            force_refresh=refresh,
+            account_id=account_id,
+            subscription_id=subscription_id,
+        )
         with b.db.connect() as conn:
             rotations = [
                 {**dict(r), "steps": json.loads(r["steps_json"])}
@@ -469,6 +550,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             ]
         return {
             "workspace_mode": active_mode["mode"],
+            "accounts": b.multi_acct.list_accounts(),
             **inv,
             "quotas": b.azure_ctl.get_quota_matrix(),
             "recent_rotations": rotations,

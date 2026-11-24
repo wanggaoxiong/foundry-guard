@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Activity, BellRing, Cpu, Gauge, KeyRound, Laptop, ListOrdered, Loader2, RefreshCw, Server, Settings, Shield } from "lucide-react";
+import { Activity, BellRing, Cpu, Gauge, KeyRound, Laptop, Layers, ListOrdered, Loader2, RefreshCw, Server, Settings, Shield } from "lucide-react";
 import { apiFetch } from "./lib/api";
 import { OmniVoiceCapsule } from "./components/OmniVoiceCapsule";
 import { FoundryStudioView, PulseView } from "./components/PulseAndStudioView";
@@ -7,7 +7,20 @@ import { BenchmarkArenaView } from "./components/BenchmarkArenaView";
 import { AccessAndKeysView, GatewaysBootstrapView } from "./components/GatewaysAndAccessView";
 import { FleetAndGuardrailsView, LiveLedgerView } from "./components/LedgerAndGuardrailsView";
 import { LocalRadarAndVaultView, SettingsAndOnboardingView } from "./components/LocalAndSettingsView";
-import type { CacheMeta, FoundryProject, FoundryResource, LedgerEntry, Principal, PulseSummary, QuotaCell, TabId, WorkspaceMode } from "./types/api";
+import { ArchitectureAndConsentView } from "./components/ArchitectureAndConsentView";
+import type {
+  CacheMeta,
+  CloudAccount,
+  FoundryProject,
+  FoundryResource,
+  LedgerEntry,
+  PathFilter,
+  Principal,
+  PulseSummary,
+  QuotaCell,
+  TabId,
+  WorkspaceMode,
+} from "./types/api";
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; sub: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: "pulse", label: "双域态势大盘", sub: "Cloud & Local Pulse", icon: Activity },
@@ -18,11 +31,14 @@ const NAV_ITEMS: Array<{ id: TabId; label: string; sub: string; icon: React.Comp
   { id: "access", label: "权限与密钥", sub: "2-Layer RBAC & Keys", icon: KeyRound },
   { id: "ledger", label: "全链路账本", sub: "5W1H Live Ledger", icon: ListOrdered },
   { id: "guardrails", label: "终端与告警", sub: "Codex & Alerts", icon: BellRing },
-  { id: "settings", label: "连接与设置", sub: "Azure & AI Brain", icon: Settings },
+  { id: "architecture", label: "架构与授权", sub: "Tech, Cost & Consent", icon: Layers },
+  { id: "settings", label: "连接与设置", sub: "Multi-Account & CLI", icon: Settings },
 ];
 
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<TabId>("pulse");
+  const [pathFilter, setPathFilter] = useState<PathFilter>("all");
+  const [scopeKey, setScopeKey] = useState<string>("all"); // "all" | "acct:<id>" | "sub:<id>"
   const [loading, setLoading] = useState(true);
   const [bgActivity, setBgActivity] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -30,6 +46,7 @@ export const App: React.FC = () => {
   const [pulse, setPulse] = useState<PulseSummary | null>(null);
   const [inventory, setInventory] = useState<{
     workspace_mode?: WorkspaceMode;
+    accounts?: CloudAccount[];
     cache_meta?: CacheMeta;
     account_slots?: Record<string, { used: number; limit: number; available: number }>;
     environment: { active_mode: string; user?: string; subscription_name?: string };
@@ -62,25 +79,39 @@ export const App: React.FC = () => {
     channels_config: { email_to: "", smtp_host: "", sms_to: "", sms_webhook_url: "", teams_webhook_url: "" },
   });
 
+  const buildScopeQuery = useCallback(
+    (extraParams: Record<string, string> = {}) => {
+      const sp = new URLSearchParams(extraParams);
+      if (scopeKey.startsWith("acct:")) sp.set("account_id", scopeKey.slice(5));
+      if (scopeKey.startsWith("sub:")) sp.set("subscription_id", scopeKey.slice(4));
+      const qs = sp.toString();
+      return qs ? `?${qs}` : "";
+    },
+    [scopeKey]
+  );
+
   // Granular, ultra-fast (<15ms) domain refreshers so buttons never trigger 7-way full-page lag!
   const refreshPulseOnly = useCallback(async () => {
-    const p = await apiFetch<PulseSummary>("/api/v1/pulse");
+    const p = await apiFetch<PulseSummary>(`/api/v1/pulse${buildScopeQuery({ path_filter: pathFilter })}`);
     setPulse(p);
-  }, []);
+  }, [buildScopeQuery, pathFilter]);
 
-  const refreshInventoryOnly = useCallback(async (force = false) => {
-    if (force) setBgActivity("正在向 Azure ARM 强制拉取最新拓扑与配额...");
-    try {
-      const [inv, p] = await Promise.all([
-        apiFetch<typeof inventory>(`/api/v1/foundry/inventory${force ? "?refresh=true" : ""}`),
-        apiFetch<PulseSummary>("/api/v1/pulse"),
-      ]);
-      setInventory(inv);
-      setPulse(p);
-    } finally {
-      if (force) setBgActivity(null);
-    }
-  }, []);
+  const refreshInventoryOnly = useCallback(
+    async (force = false) => {
+      if (force) setBgActivity("正在向 Azure ARM 强制拉取最新拓扑与配额...");
+      try {
+        const [inv, p] = await Promise.all([
+          apiFetch<typeof inventory>(`/api/v1/foundry/inventory${buildScopeQuery(force ? { refresh: "true" } : {})}`),
+          apiFetch<PulseSummary>(`/api/v1/pulse${buildScopeQuery({ path_filter: pathFilter })}`),
+        ]);
+        setInventory(inv);
+        setPulse(p);
+      } finally {
+        if (force) setBgActivity(null);
+      }
+    },
+    [buildScopeQuery, pathFilter]
+  );
 
   const refreshPrincipalsOnly = useCallback(async () => {
     const pr = await apiFetch<{ items: Principal[] }>("/api/v1/principals");
@@ -92,13 +123,13 @@ export const App: React.FC = () => {
       apiFetch<typeof ledger>("/api/v1/ledger?limit=60"),
       apiFetch<{ items: Principal[] }>("/api/v1/principals"),
       apiFetch<typeof alertsData>("/api/v1/alerts"),
-      apiFetch<PulseSummary>("/api/v1/pulse"),
+      apiFetch<PulseSummary>(`/api/v1/pulse${buildScopeQuery({ path_filter: pathFilter })}`),
     ]);
     setLedger(lg);
     setPrincipals(pr.items);
     setAlertsData(al);
     setPulse(p);
-  }, []);
+  }, [buildScopeQuery, pathFilter]);
 
   const refreshGatewaysOnly = useCallback(async () => {
     const gw = await apiFetch<{ items: never[] }>("/api/v1/gateways");
@@ -118,8 +149,8 @@ export const App: React.FC = () => {
     try {
       setError(null);
       const [p, inv, pr, lg, gw, cf, al] = await Promise.all([
-        apiFetch<PulseSummary>("/api/v1/pulse"),
-        apiFetch<typeof inventory>("/api/v1/foundry/inventory"),
+        apiFetch<PulseSummary>(`/api/v1/pulse${buildScopeQuery({ path_filter: pathFilter })}`),
+        apiFetch<typeof inventory>(`/api/v1/foundry/inventory${buildScopeQuery()}`),
         apiFetch<{ items: Principal[] }>("/api/v1/principals"),
         apiFetch<typeof ledger>("/api/v1/ledger?limit=60"),
         apiFetch<{ items: never[] }>("/api/v1/gateways"),
@@ -138,7 +169,7 @@ export const App: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [buildScopeQuery, pathFilter]);
 
   useEffect(() => {
     void refreshAll();
@@ -174,12 +205,35 @@ export const App: React.FC = () => {
 
           <OmniVoiceCapsule onNavigateTab={setActiveTab} onRefreshAll={refreshAll} />
 
-          <div className="hidden items-center gap-2.5 md:flex shrink-0">
+          <div className="hidden items-center gap-2 lg:flex shrink-0">
             {bgActivity && (
               <span className="inline-flex items-center gap-1.5 rounded-full bg-[#0071E3]/10 px-3 py-1 text-[11px] font-medium text-[#0071E3]">
                 <Loader2 className="h-3 w-3 animate-spin" /> {bgActivity}
               </span>
             )}
+
+            {/* Global Multi-Account & Multi-Subscription Context Filter */}
+            {inventory?.accounts && inventory.accounts.length > 0 && (
+              <select
+                value={scopeKey}
+                onChange={(e) => setScopeKey(e.target.value)}
+                title="按 Azure 账号或订阅全局筛选成本与资产"
+                className="max-w-44 rounded-full border border-black/10 bg-[#F5F5F7] px-3 py-1 text-[11px] font-medium text-[#1D1D1F]"
+              >
+                <option value="all">全局汇总 (全部账号/订阅)</option>
+                {inventory.accounts.map((ac) => (
+                  <optgroup key={ac.id} label={`账号: ${ac.alias}`}>
+                    <option value={`acct:${ac.id}`}>仅账号: {ac.alias}</option>
+                    {ac.discovered_subscriptions.slice(0, 12).map((s) => (
+                      <option key={s.subscription_id} value={`sub:${s.subscription_id}`}>
+                        └ 订阅: {s.subscription_name}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+            )}
+
             <button
               type="button"
               onClick={() => setActiveTab("settings")}
@@ -258,6 +312,8 @@ export const App: React.FC = () => {
               {activeTab === "pulse" && (
                 <PulseView
                   pulse={pulse}
+                  pathFilter={pathFilter}
+                  onChangePathFilter={setPathFilter}
                   onRefreshPulse={refreshPulseOnly}
                   onForceCloudSync={() => refreshInventoryOnly(true)}
                   onNavigateTab={setActiveTab}
@@ -304,6 +360,7 @@ export const App: React.FC = () => {
                   onRefresh={refreshCodexAndAlertsOnly}
                 />
               )}
+              {activeTab === "architecture" && <ArchitectureAndConsentView />}
               {activeTab === "settings" && (
                 <SettingsAndOnboardingView
                   resources={inventory.resources}

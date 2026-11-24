@@ -113,28 +113,80 @@ class TelemetryEngine:
     def __init__(self, db: Database) -> None:
         self.db = db
 
-    def get_model_rates(self, model_name: str) -> tuple[float, float, float, float]:
+    def get_model_rates_info(self, model_name: str) -> dict[str, Any]:
+        custom_models = set((self.db.get_setting("custom_priced_models") or {}).get("models", []))
         with self.db.connect() as conn:
             row = conn.execute(
                 "SELECT input_per_1m, cache_read_per_1m, cache_write_per_1m, output_per_1m FROM model_pricing WHERE model_name = ?",
                 (model_name,),
             ).fetchone()
             if row:
-                return float(row[0]), float(row[1]), float(row[2]), float(row[3])
+                return {
+                    "input_per_1m": float(row[0]),
+                    "cache_read_per_1m": float(row[1]),
+                    "cache_write_per_1m": float(row[2]),
+                    "output_per_1m": float(row[3]),
+                    "rate_source": "custom" if model_name in custom_models else "catalog",
+                }
+            # Case-insensitive or prefix family fallback against configured pricing catalog
+            all_rows = conn.execute(
+                "SELECT model_name, input_per_1m, cache_read_per_1m, cache_write_per_1m, output_per_1m FROM model_pricing"
+            ).fetchall()
+        low = (model_name or "").lower()
+        for r in all_rows:
+            cand = str(r["model_name"]).lower()
+            if low == cand or (len(cand) >= 5 and (low.startswith(cand) or cand.startswith(low))):
+                return {
+                    "input_per_1m": float(r["input_per_1m"]),
+                    "cache_read_per_1m": float(r["cache_read_per_1m"]),
+                    "cache_write_per_1m": float(r["cache_write_per_1m"]),
+                    "output_per_1m": float(r["output_per_1m"]),
+                    "rate_source": "family_ref",
+                }
+        if "mini" in low or "nano" in low:
+            return {
+                "input_per_1m": 0.35,
+                "cache_read_per_1m": 0.035,
+                "cache_write_per_1m": 0.35,
+                "output_per_1m": 1.40,
+                "rate_source": "fallback_estimate",
+            }
         # Sensible enterprise fallback
-        return 2.00, 0.20, 2.50, 8.00
+        return {
+            "input_per_1m": 2.00,
+            "cache_read_per_1m": 0.20,
+            "cache_write_per_1m": 2.50,
+            "output_per_1m": 8.00,
+            "rate_source": "fallback_estimate",
+        }
 
-    def calculate_cost(self, model_name: str, tokens_4d: dict[str, int]) -> dict[str, float]:
-        in_r, cr_r, cw_r, out_r = self.get_model_rates(model_name)
+    def get_model_rates(self, model_name: str) -> tuple[float, float, float, float]:
+        info = self.get_model_rates_info(model_name)
+        return info["input_per_1m"], info["cache_read_per_1m"], info["cache_write_per_1m"], info["output_per_1m"]
+
+    def calculate_cost(self, model_name: str, tokens_4d: dict[str, int]) -> dict[str, Any]:
+        info = self.get_model_rates_info(model_name)
+        in_r = info["input_per_1m"]
+        cr_r = info["cache_read_per_1m"]
+        cw_r = info["cache_write_per_1m"]
+        out_r = info["output_per_1m"]
         u_in = tokens_4d["uncached_input_tokens"]
         c_read = tokens_4d["cache_read_tokens"]
         c_write = tokens_4d["cache_write_tokens"]
         out_t = tokens_4d["output_tokens"]
 
-        actual_cost = (u_in * in_r + c_read * cr_r + c_write * cw_r + out_t * out_r) / 1_000_000.0
+        in_cost = (u_in * in_r) / 1_000_000.0
+        cr_cost = (c_read * cr_r) / 1_000_000.0
+        cw_cost = (c_write * cw_r) / 1_000_000.0
+        out_cost = (out_t * out_r) / 1_000_000.0
+        actual_cost = in_cost + cr_cost + cw_cost + out_cost
         baseline_cost = ((u_in + c_read + c_write) * in_r + out_t * out_r) / 1_000_000.0
         savings = max(0.0, baseline_cost - actual_cost)
         return {
+            "input_cost_usd": round(in_cost, 6),
+            "cache_read_cost_usd": round(cr_cost, 6),
+            "cache_write_cost_usd": round(cw_cost, 6),
+            "output_cost_usd": round(out_cost, 6),
             "cost_usd": round(actual_cost, 6),
             "baseline_cost_usd": round(baseline_cost, 6),
             "cache_savings_usd": round(savings, 6),
@@ -142,6 +194,7 @@ class TelemetryEngine:
             "cache_read_rate_per_1m": cr_r,
             "cache_write_rate_per_1m": cw_r,
             "output_rate_per_1m": out_r,
+            "rate_source": info["rate_source"],
         }
 
     def record_invocation(
@@ -230,43 +283,78 @@ class TelemetryEngine:
             **cost_info,
         }
 
-    def get_deployment_watermarks(self) -> list[dict[str, Any]]:
-        """Computes live sliding-window RPM & TPM against Azure allocated capacity (combining Gateway + Azure Monitor direct)."""
+    def get_deployment_watermarks(
+        self,
+        path_filter: str = "all",
+        allowed_resources: set[str] | None = None,
+        window_activity: dict[tuple[str, str], dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Computes live sliding-window RPM & TPM strictly scoped to path_filter & account/subscription."""
         cutoff_15m = (datetime.now(timezone.utc) - timedelta(minutes=15)).replace(microsecond=0).isoformat()
         cutoff_30m = (datetime.now(timezone.utc) - timedelta(minutes=30)).replace(microsecond=0).isoformat()
+        inc_builtin = path_filter in ("all", "builtin")
+        inc_external = path_filter in ("all", "external")
+        inc_direct = path_filter in ("all", "direct")
+
         with self.db.connect() as conn:
             deployments = [dict(r) for r in conn.execute("SELECT * FROM foundry_deployments ORDER BY capacity_tpm_k DESC").fetchall()]
             out: list[dict[str, Any]] = []
             for dep in deployments:
-                stats = conn.execute(
-                    """
-                    SELECT
-                        COUNT(*) AS req_count,
-                        COALESCE(SUM(total_tokens), 0) AS token_sum,
-                        COALESCE(SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END), 0) AS throttled_429,
-                        COALESCE(AVG(ttft_ms), 0) AS avg_ttft_ms
-                    FROM request_ledger
-                    WHERE region = ? AND deployment_name = ? AND timestamp >= ?
-                    """,
-                    (dep["region"], dep["deployment_name"], cutoff_15m),
-                ).fetchone()
-                direct_stats = conn.execute(
-                    """
-                    SELECT
-                        COALESCE(SUM(requests_count), 0) AS d_reqs,
-                        COALESCE(SUM(total_tokens), 0) AS d_toks
-                    FROM cloud_direct_metrics
-                    WHERE resource_name = ? AND deployment_name = ? AND bucket_timestamp >= ?
-                    """,
-                    (dep["resource_name"], dep["deployment_name"], cutoff_30m),
-                ).fetchone()
+                if allowed_resources is not None and dep["resource_name"] not in allowed_resources:
+                    continue
 
-                effective_tpm = max(int(stats["token_sum"]), int(direct_stats["d_toks"]))
+                gw_reqs = 0
+                gw_toks = 0
+                throttled_429 = 0
+                avg_ttft = 0
+                if inc_builtin or inc_external:
+                    tool_clause = ""
+                    if inc_builtin and not inc_external:
+                        tool_clause = "AND client_tool NOT IN ('litellm-proxy', 'newapi-gateway')"
+                    elif inc_external and not inc_builtin:
+                        tool_clause = "AND client_tool IN ('litellm-proxy', 'newapi-gateway')"
+                    stats = conn.execute(
+                        f"""
+                        SELECT
+                            COUNT(*) AS req_count,
+                            COALESCE(SUM(total_tokens), 0) AS token_sum,
+                            COALESCE(SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END), 0) AS throttled_429,
+                            COALESCE(AVG(ttft_ms), 0) AS avg_ttft_ms
+                        FROM request_ledger
+                        WHERE region = ? AND deployment_name = ? AND timestamp >= ? {tool_clause}
+                        """,
+                        (dep["region"], dep["deployment_name"], cutoff_15m),
+                    ).fetchone()
+                    gw_reqs = int(stats["req_count"])
+                    gw_toks = int(stats["token_sum"])
+                    throttled_429 = int(stats["throttled_429"])
+                    avg_ttft = int(round(stats["avg_ttft_ms"]))
+
+                d_reqs = 0
+                d_toks = 0
+                if inc_direct:
+                    direct_stats = conn.execute(
+                        """
+                        SELECT
+                            COALESCE(SUM(requests_count), 0) AS d_reqs,
+                            COALESCE(SUM(total_tokens), 0) AS d_toks
+                        FROM cloud_direct_metrics
+                        WHERE resource_name = ? AND deployment_name = ? AND bucket_timestamp >= ?
+                        """,
+                        (dep["resource_name"], dep["deployment_name"], cutoff_30m),
+                    ).fetchone()
+                    d_reqs = int(direct_stats["d_reqs"])
+                    d_toks = int(direct_stats["d_toks"])
+
+                effective_tpm = max(gw_toks, d_toks)
                 allocated_tpm = int(dep["capacity_tpm_k"]) * 1000
-                effective_rpm = max(int(stats["req_count"]), int(direct_stats["d_reqs"]))
+                effective_rpm = max(gw_reqs, d_reqs)
                 allocated_rpm = int(dep["rpm_limit"])
                 tpm_pct = round(min(100.0, (effective_tpm / max(1, allocated_tpm)) * 100.0), 1)
                 rpm_pct = round(min(100.0, (effective_rpm / max(1, allocated_rpm)) * 100.0), 1)
+                act = (window_activity or {}).get((dep["resource_name"], dep["deployment_name"]), {})
+                w_calls = int(act.get("calls", 0))
+                w_toks = int(act.get("tokens", 0))
                 out.append(
                     {
                         **dep,
@@ -276,20 +364,54 @@ class TelemetryEngine:
                         "allocated_rpm": allocated_rpm,
                         "live_rpm": effective_rpm,
                         "rpm_utilization_pct": rpm_pct,
-                        "throttled_429_count": int(stats["throttled_429"]),
-                        "avg_ttft_ms": int(round(stats["avg_ttft_ms"])),
+                        "throttled_429_count": throttled_429,
+                        "avg_ttft_ms": avg_ttft,
+                        "window_calls": w_calls,
+                        "window_tokens": w_toks,
                     }
                 )
+            # Active deployments (live_tpm > 0 or window_calls > 0) surface immediately at the top!
+            out.sort(
+                key=lambda x: (
+                    1 if (x["live_tpm"] > 0 or x["window_calls"] > 0) else 0,
+                    x["tpm_utilization_pct"],
+                    x["window_tokens"],
+                    x["allocated_tpm"],
+                ),
+                reverse=True,
+            )
             return out
+
+    @staticmethod
+    def _parse_iso_utc(raw: str) -> datetime:
+        norm = str(raw or "").strip()
+        if norm.endswith("Z"):
+            norm = norm[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(norm)
+            return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return datetime.now(timezone.utc)
+
+    @staticmethod
+    def _classify_alert_path(alert_row: dict[str, Any]) -> str:
+        blob = f"{alert_row.get('title', '')} {alert_row.get('detail', '')} {alert_row.get('payload_preview_json', '')}".lower()
+        if "litellm" in blob or "newapi" in blob or "new-api" in blob:
+            return "external"
+        if "azure_monitor" in blob or "云端直连" in blob:
+            return "direct"
+        return "builtin"
 
     def get_pulse_summary(
         self,
         path_filter: str = "all",
         account_id: str | None = None,
         subscription_id: str | None = None,
+        window_hours: int = 24,
     ) -> dict[str, Any]:
+        win_h = max(1, min(720, int(window_hours)))
         now_utc = datetime.now(timezone.utc).replace(microsecond=0)
-        cutoff_24h = (now_utc - timedelta(hours=24)).isoformat()
+        cutoff_iso = (now_utc - timedelta(hours=win_h)).isoformat()
 
         with self.db.connect() as conn:
             sub_map = {
@@ -314,19 +436,52 @@ class TelemetryEngine:
             scoped = bool(account_id or subscription_id)
             raw_ledger = [
                 dict(r)
-                for r in conn.execute("SELECT * FROM request_ledger WHERE timestamp >= ?", (cutoff_24h,)).fetchall()
+                for r in conn.execute("SELECT * FROM request_ledger WHERE timestamp >= ?", (cutoff_iso,)).fetchall()
             ]
             raw_direct = [
                 dict(r)
-                for r in conn.execute("SELECT * FROM cloud_direct_metrics WHERE bucket_timestamp >= ?", (cutoff_24h,)).fetchall()
+                for r in conn.execute("SELECT * FROM cloud_direct_metrics WHERE bucket_timestamp >= ?", (cutoff_iso,)).fetchall()
             ]
-            alerts_count = conn.execute("SELECT COUNT(*) AS cnt FROM alert_events WHERE created_at >= ?", (cutoff_24h,)).fetchone()["cnt"]
+            raw_alerts = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM alert_events WHERE created_at >= ?", (cutoff_iso,)).fetchall()
+            ]
 
         # Filter by Account / Subscription scope if requested
-        ledger_rows = [r for r in raw_ledger if (not scoped or r["resource_name"] in res_by_name)]
+        ledger_rows: list[dict[str, Any]] = []
+        for r in raw_ledger:
+            if scoped and r["resource_name"] not in res_by_name:
+                continue
+            if int(r["status_code"]) < 400:
+                c_live = self.calculate_cost(
+                    r["model_name"],
+                    {
+                        "uncached_input_tokens": int(r["uncached_input_tokens"]),
+                        "cache_read_tokens": int(r["cache_read_tokens"]),
+                        "cache_write_tokens": int(r["cache_write_tokens"]),
+                        "output_tokens": int(r["output_tokens"]),
+                    },
+                )
+                r = {**r, **c_live}
+            else:
+                info = self.get_model_rates_info(r["model_name"])
+                r = {
+                    **r,
+                    "input_cost_usd": 0.0,
+                    "cache_read_cost_usd": 0.0,
+                    "cache_write_cost_usd": 0.0,
+                    "output_cost_usd": 0.0,
+                    "input_rate_per_1m": info["input_per_1m"],
+                    "cache_read_rate_per_1m": info["cache_read_per_1m"],
+                    "cache_write_rate_per_1m": info["cache_write_per_1m"],
+                    "output_rate_per_1m": info["output_per_1m"],
+                    "rate_source": info["rate_source"],
+                }
+            ledger_rows.append(r)
+
         direct_rows = [d for d in raw_direct if (not scoped or d["resource_name"] in res_by_name)]
 
-        # Smart Deduplication: subtract only live-upstream-forwarded gateway rows in matching (resource, deployment, hour) so we never double-count!
+        # Smart Deduplication: subtract only live-upstream-forwarded gateway rows in matching (resource, deployment, hour)
         live_forwarded_by_key: dict[tuple[str, str, str], dict[str, int]] = {}
         for r in ledger_rows:
             if str(r.get("prompt_preview") or "").startswith("[Live ") and int(r["status_code"]) < 400:
@@ -379,16 +534,14 @@ class TelemetryEngine:
                     "cache_read_tokens": cr_tok,
                     "output_tokens": out_tok,
                     "total_tokens": uncached_in + cr_tok + out_tok,
-                    "cost_usd": cost_calc["cost_usd"],
-                    "baseline_cost_usd": cost_calc["baseline_cost_usd"],
-                    "cache_savings_usd": cost_calc["cache_savings_usd"],
+                    **cost_calc,
                 }
             )
 
         builtin_rows = [r for r in ledger_rows if r["client_tool"] not in ("litellm-proxy", "newapi-gateway")]
         external_rows = [r for r in ledger_rows if r["client_tool"] in ("litellm-proxy", "newapi-gateway")]
 
-        # Always compute 3-Path Source Totals (so the 3 cards always show full visibility!)
+        # Always compute 3-Path Source Totals over the active window_hours (powers Layer-1 Interactive Path Selector Cards!)
         direct_by_dep_map: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         for nd in net_direct_rows:
             dk = (nd["resource_name"], nd["region"], nd["deployment_name"], nd["model_name"])
@@ -400,6 +553,7 @@ class TelemetryEngine:
                     "deployment_name": nd["deployment_name"],
                     "model_name": nd["model_name"],
                     "calls": 0,
+                    "uncached_input_tokens": 0,
                     "prompt_tokens": 0,
                     "cache_read_tokens": 0,
                     "output_tokens": 0,
@@ -409,6 +563,7 @@ class TelemetryEngine:
                 },
             )
             item["calls"] += nd["requests_count"]
+            item["uncached_input_tokens"] += nd["uncached_input_tokens"]
             item["prompt_tokens"] += nd["uncached_input_tokens"] + nd["cache_read_tokens"]
             item["cache_read_tokens"] += nd["cache_read_tokens"]
             item["output_tokens"] += nd["output_tokens"]
@@ -417,9 +572,27 @@ class TelemetryEngine:
             if nd["bucket_timestamp"] > item["latest_bucket"]:
                 item["latest_bucket"] = nd["bucket_timestamp"]
 
-        direct_by_deployment = sorted(direct_by_dep_map.values(), key=lambda x: x["total_tokens"], reverse=True)[:12]
+        direct_by_deployment = sorted(direct_by_dep_map.values(), key=lambda x: (x["cost_usd"], x["total_tokens"]), reverse=True)[:12]
+
+        all_paths_cost = round(
+            sum(float(r["cost_usd"]) for r in builtin_rows)
+            + sum(float(r["cost_usd"]) for r in external_rows)
+            + sum(float(nd["cost_usd"]) for nd in net_direct_rows),
+            4,
+        )
+        all_paths_tokens = (
+            sum(int(r["total_tokens"]) for r in builtin_rows)
+            + sum(int(r["total_tokens"]) for r in external_rows)
+            + sum(int(nd["total_tokens"]) for nd in net_direct_rows)
+        )
+        all_paths_calls = len(builtin_rows) + len(external_rows) + sum(nd["requests_count"] for nd in net_direct_rows)
 
         three_path_sources = {
+            "all_combined": {
+                "calls": all_paths_calls,
+                "tokens": all_paths_tokens,
+                "cost_usd": all_paths_cost,
+            },
             "builtin_gateway": {
                 "calls": len(builtin_rows),
                 "tokens": sum(int(r["total_tokens"]) for r in builtin_rows),
@@ -441,13 +614,18 @@ class TelemetryEngine:
             },
         }
 
-        # Apply active path_filter ("all" | "direct" | "builtin" | "external") to unified KPIs, Callers, Regions, Models!
+        # Apply active path_filter ("all" | "direct" | "builtin" | "external") strictly across ALL downstream metrics!
         inc_builtin = path_filter in ("all", "builtin")
         inc_external = path_filter in ("all", "external")
         inc_direct = path_filter in ("all", "direct")
 
         active_ledger = (builtin_rows if inc_builtin else []) + (external_rows if inc_external else [])
         active_direct = net_direct_rows if inc_direct else []
+        active_alerts = [
+            a
+            for a in raw_alerts
+            if (path_filter == "all") or (self._classify_alert_path(a) == path_filter)
+        ]
 
         tot_reqs = len(active_ledger) + sum(d["requests_count"] for d in active_direct)
         u_in = sum(int(r["uncached_input_tokens"]) for r in active_ledger) + sum(d["uncached_input_tokens"] for d in active_direct)
@@ -461,7 +639,20 @@ class TelemetryEngine:
         saved_cost = round(max(0.0, base_cost - tot_cost), 4)
         blocked_cnt = sum(1 for r in active_ledger if int(r["status_code"]) >= 400)
 
-        # Unified Top Callers & Attribution (Gateway Identities + Direct Cloud Bypass Identities!)
+        # Track per-deployment window activity so Watermarks sort active models first
+        window_dep_activity: dict[tuple[str, str], dict[str, int]] = {}
+        for r in active_ledger:
+            dk2 = (r["resource_name"], r["deployment_name"])
+            slot_act = window_dep_activity.setdefault(dk2, {"calls": 0, "tokens": 0})
+            slot_act["calls"] += 1
+            slot_act["tokens"] += int(r["total_tokens"])
+        for d in active_direct:
+            dk2 = (d["resource_name"], d["deployment_name"])
+            slot_act = window_dep_activity.setdefault(dk2, {"calls": 0, "tokens": 0})
+            slot_act["calls"] += d["requests_count"]
+            slot_act["tokens"] += int(d["total_tokens"])
+
+        # Unified Top Callers & Attribution
         caller_map: dict[str, dict[str, Any]] = {}
         for r in active_ledger:
             key = r["principal_email"]
@@ -525,58 +716,101 @@ class TelemetryEngine:
             reverse=True,
         )
 
-        # Unified Model 4D Breakdown (for Bar & Donut Charts)
+        # Transparent 4D Model Billing & Unit-Price Breakdown
         model_map: dict[str, dict[str, Any]] = {}
-        for r in active_ledger:
-            mn = r["model_name"]
-            mm = model_map.setdefault(
-                mn,
-                {
-                    "model_name": mn,
+
+        def _ensure_model_slot(m_name: str) -> dict[str, Any]:
+            if m_name not in model_map:
+                r_info = self.get_model_rates_info(m_name)
+                model_map[m_name] = {
+                    "model_name": m_name,
+                    "deployments_set": set(),
+                    "paths_set": set(),
                     "calls": 0,
+                    "zero_token_calls": 0,
                     "uncached_input_tokens": 0,
                     "cache_read_tokens": 0,
                     "cache_write_tokens": 0,
                     "output_tokens": 0,
+                    "reasoning_tokens": 0,
                     "total_tokens": 0,
+                    "input_cost_usd": 0.0,
+                    "cache_read_cost_usd": 0.0,
+                    "cache_write_cost_usd": 0.0,
+                    "output_cost_usd": 0.0,
                     "cost_usd": 0.0,
-                },
-            )
+                    "baseline_cost_usd": 0.0,
+                    "cache_savings_usd": 0.0,
+                    "rates": r_info,
+                }
+            return model_map[m_name]
+
+        for r in active_ledger:
+            mm = _ensure_model_slot(r["model_name"])
             mm["calls"] += 1
+            if int(r["total_tokens"]) == 0:
+                mm["zero_token_calls"] += 1
+            mm["deployments_set"].add(f"{r['resource_name']} ({r['region']})")
+            mm["paths_set"].add("external" if r["client_tool"] in ("litellm-proxy", "newapi-gateway") else "builtin")
             mm["uncached_input_tokens"] += int(r["uncached_input_tokens"])
             mm["cache_read_tokens"] += int(r["cache_read_tokens"])
             mm["cache_write_tokens"] += int(r["cache_write_tokens"])
             mm["output_tokens"] += int(r["output_tokens"])
+            mm["reasoning_tokens"] += int(r["reasoning_tokens"])
             mm["total_tokens"] += int(r["total_tokens"])
+            mm["input_cost_usd"] += float(r["input_cost_usd"])
+            mm["cache_read_cost_usd"] += float(r["cache_read_cost_usd"])
+            mm["cache_write_cost_usd"] += float(r["cache_write_cost_usd"])
+            mm["output_cost_usd"] += float(r["output_cost_usd"])
             mm["cost_usd"] += float(r["cost_usd"])
+            mm["baseline_cost_usd"] += float(r["baseline_cost_usd"])
+            mm["cache_savings_usd"] += float(r["cache_savings_usd"])
 
         for d in active_direct:
-            mn = d["model_name"]
-            mm = model_map.setdefault(
-                mn,
-                {
-                    "model_name": mn,
-                    "calls": 0,
-                    "uncached_input_tokens": 0,
-                    "cache_read_tokens": 0,
-                    "cache_write_tokens": 0,
-                    "output_tokens": 0,
-                    "total_tokens": 0,
-                    "cost_usd": 0.0,
-                },
-            )
+            mm = _ensure_model_slot(d["model_name"])
             mm["calls"] += d["requests_count"]
+            if int(d["total_tokens"]) == 0:
+                mm["zero_token_calls"] += d["requests_count"]
+            mm["deployments_set"].add(f"{d['resource_name']} ({d['region']})")
+            mm["paths_set"].add("direct")
             mm["uncached_input_tokens"] += int(d["uncached_input_tokens"])
             mm["cache_read_tokens"] += int(d["cache_read_tokens"])
             mm["output_tokens"] += int(d["output_tokens"])
             mm["total_tokens"] += int(d["total_tokens"])
+            mm["input_cost_usd"] += float(d["input_cost_usd"])
+            mm["cache_read_cost_usd"] += float(d["cache_read_cost_usd"])
+            mm["output_cost_usd"] += float(d["output_cost_usd"])
             mm["cost_usd"] += float(d["cost_usd"])
+            mm["baseline_cost_usd"] += float(d["baseline_cost_usd"])
+            mm["cache_savings_usd"] += float(d["cache_savings_usd"])
 
-        by_model = sorted(
-            [{**v, "cost_usd": round(v["cost_usd"], 4)} for v in model_map.values()],
-            key=lambda x: (x["cost_usd"], x["total_tokens"]),
-            reverse=True,
-        )[:10]
+        by_model = []
+        for v in model_map.values():
+            by_model.append(
+                {
+                    "model_name": v["model_name"],
+                    "deployments": sorted(v["deployments_set"]),
+                    "paths": sorted(v["paths_set"]),
+                    "calls": v["calls"],
+                    "zero_token_calls": v["zero_token_calls"],
+                    "uncached_input_tokens": v["uncached_input_tokens"],
+                    "cache_read_tokens": v["cache_read_tokens"],
+                    "cache_write_tokens": v["cache_write_tokens"],
+                    "output_tokens": v["output_tokens"],
+                    "reasoning_tokens": v["reasoning_tokens"],
+                    "total_tokens": v["total_tokens"],
+                    "input_cost_usd": round(v["input_cost_usd"], 4),
+                    "cache_read_cost_usd": round(v["cache_read_cost_usd"], 4),
+                    "cache_write_cost_usd": round(v["cache_write_cost_usd"], 4),
+                    "output_cost_usd": round(v["output_cost_usd"], 4),
+                    "cost_usd": round(v["cost_usd"], 4),
+                    "baseline_cost_usd": round(v["baseline_cost_usd"], 4),
+                    "cache_savings_usd": round(v["cache_savings_usd"], 4),
+                    "rates": v["rates"],
+                }
+            )
+        by_model.sort(key=lambda x: (x["cost_usd"], x["total_tokens"], x["calls"]), reverse=True)
+        by_model = by_model[:15]
 
         # Multi-Account / Multi-Subscription Chargeback Breakdown
         acct_sub_map: dict[str, dict[str, Any]] = {}
@@ -606,52 +840,82 @@ class TelemetryEngine:
             reverse=True,
         )
 
-        # 24-Hour Hourly 3-Path Time-Series Trend (for Area Line & Stacked Bar Charts)
-        current_hour = now_utc.replace(minute=0, second=0, microsecond=0)
-        hourly_buckets: dict[str, dict[str, Any]] = {}
-        for i in range(23, -1, -1):
-            dt_h = current_hour - timedelta(hours=i)
-            h_prefix = dt_h.strftime("%Y-%m-%dT%H")
-            hourly_buckets[h_prefix] = {
-                "hour_key": h_prefix,
-                "label": dt_h.strftime("%H:00"),
-                "direct_calls": 0,
-                "builtin_calls": 0,
-                "external_calls": 0,
-                "direct_tokens": 0,
-                "builtin_tokens": 0,
-                "external_tokens": 0,
-                "direct_cost_usd": 0.0,
-                "builtin_cost_usd": 0.0,
-                "external_cost_usd": 0.0,
-            }
+        # Adaptive Time-Series Buckets (1h -> 4x15m, 6h -> 24x15m, 24h -> 24x1h, 7d -> 28x6h)
+        if win_h <= 1:
+            step_mins, bucket_cnt = 15, 4
+        elif win_h <= 6:
+            step_mins, bucket_cnt = 15, 24
+        elif win_h <= 24:
+            step_mins, bucket_cnt = 60, 24
+        else:
+            step_mins, bucket_cnt = 360, max(12, min(40, (win_h * 60) // 360))
+
+        epoch_sec = int(now_utc.timestamp())
+        step_sec = step_mins * 60
+        aligned_now_sec = (epoch_sec // step_sec) * step_sec
+        start_bucket_sec = aligned_now_sec - (bucket_cnt - 1) * step_sec
+
+        ts_buckets: list[dict[str, Any]] = []
+        for idx in range(bucket_cnt):
+            b_sec = start_bucket_sec + idx * step_sec
+            dt_b = datetime.fromtimestamp(b_sec, tz=timezone.utc)
+            lbl_utc = dt_b.strftime("%m-%d %H:%M") if win_h > 24 else dt_b.strftime("%H:%M")
+            ts_buckets.append(
+                {
+                    "_start_sec": b_sec,
+                    "bucket_iso": dt_b.isoformat(),
+                    "hour_key": dt_b.strftime("%Y-%m-%dT%H:%M") if step_mins < 60 else dt_b.strftime("%Y-%m-%dT%H"),
+                    "label": lbl_utc,
+                    "direct_calls": 0,
+                    "builtin_calls": 0,
+                    "external_calls": 0,
+                    "direct_tokens": 0,
+                    "builtin_tokens": 0,
+                    "external_tokens": 0,
+                    "direct_cost_usd": 0.0,
+                    "builtin_cost_usd": 0.0,
+                    "external_cost_usd": 0.0,
+                }
+            )
+
+        def _assign_bucket(iso_str: str) -> dict[str, Any] | None:
+            dt_val = self._parse_iso_utc(iso_str)
+            idx = int((int(dt_val.timestamp()) - start_bucket_sec) // step_sec)
+            if 0 <= idx < bucket_cnt:
+                return ts_buckets[idx]
+            return None
 
         if inc_builtin:
             for r in builtin_rows:
-                hp = str(r["timestamp"])[:13]
-                if hp in hourly_buckets:
-                    hourly_buckets[hp]["builtin_calls"] += 1
-                    hourly_buckets[hp]["builtin_tokens"] += int(r["total_tokens"])
-                    hourly_buckets[hp]["builtin_cost_usd"] += float(r["cost_usd"])
+                b_slot = _assign_bucket(str(r["timestamp"]))
+                if b_slot is not None:
+                    b_slot["builtin_calls"] += 1
+                    b_slot["builtin_tokens"] += int(r["total_tokens"])
+                    b_slot["builtin_cost_usd"] += float(r["cost_usd"])
 
         if inc_external:
             for r in external_rows:
-                hp = str(r["timestamp"])[:13]
-                if hp in hourly_buckets:
-                    hourly_buckets[hp]["external_calls"] += 1
-                    hourly_buckets[hp]["external_tokens"] += int(r["total_tokens"])
-                    hourly_buckets[hp]["external_cost_usd"] += float(r["cost_usd"])
+                b_slot = _assign_bucket(str(r["timestamp"]))
+                if b_slot is not None:
+                    b_slot["external_calls"] += 1
+                    b_slot["external_tokens"] += int(r["total_tokens"])
+                    b_slot["external_cost_usd"] += float(r["cost_usd"])
 
         if inc_direct:
             for d in net_direct_rows:
-                hp = str(d["bucket_timestamp"])[:13]
-                if hp in hourly_buckets:
-                    hourly_buckets[hp]["direct_calls"] += d["requests_count"]
-                    hourly_buckets[hp]["direct_tokens"] += int(d["total_tokens"])
-                    hourly_buckets[hp]["direct_cost_usd"] += float(d["cost_usd"])
+                b_slot = _assign_bucket(str(d["bucket_timestamp"]))
+                if b_slot is not None:
+                    b_slot["direct_calls"] += d["requests_count"]
+                    b_slot["direct_tokens"] += int(d["total_tokens"])
+                    b_slot["direct_cost_usd"] += float(d["cost_usd"])
 
         timeseries_24h = []
-        for b in hourly_buckets.values():
+        peak_tok_b: dict[str, Any] | None = None
+        peak_cost_b: dict[str, Any] | None = None
+        peak_call_b: dict[str, Any] | None = None
+
+        for b in ts_buckets:
+            b.pop("_start_sec", None)
             b["direct_cost_usd"] = round(b["direct_cost_usd"], 4)
             b["builtin_cost_usd"] = round(b["builtin_cost_usd"], 4)
             b["external_cost_usd"] = round(b["external_cost_usd"], 4)
@@ -659,8 +923,29 @@ class TelemetryEngine:
             b["total_tokens"] = b["direct_tokens"] + b["builtin_tokens"] + b["external_tokens"]
             b["total_cost_usd"] = round(b["direct_cost_usd"] + b["builtin_cost_usd"] + b["external_cost_usd"], 4)
             timeseries_24h.append(b)
+            if peak_tok_b is None or b["total_tokens"] >= peak_tok_b["total_tokens"]:
+                peak_tok_b = b
+            if peak_cost_b is None or b["total_cost_usd"] >= peak_cost_b["total_cost_usd"]:
+                peak_cost_b = b
+            if peak_call_b is None or b["total_calls"] >= peak_call_b["total_calls"]:
+                peak_call_b = b
 
-        # Calculate Security Posture Score (0-100) + actionable findings
+        timeseries_meta = {
+            "window_hours": win_h,
+            "step_minutes": step_mins,
+            "bucket_count": bucket_cnt,
+            "peak_tokens": peak_tok_b["total_tokens"] if peak_tok_b else 0,
+            "peak_tokens_iso": peak_tok_b["bucket_iso"] if peak_tok_b and peak_tok_b["total_tokens"] > 0 else None,
+            "peak_cost_usd": peak_cost_b["total_cost_usd"] if peak_cost_b else 0.0,
+            "peak_cost_iso": peak_cost_b["bucket_iso"] if peak_cost_b and peak_cost_b["total_cost_usd"] > 0 else None,
+            "peak_calls": peak_call_b["total_calls"] if peak_call_b else 0,
+            "peak_calls_iso": peak_call_b["bucket_iso"] if peak_call_b and peak_call_b["total_calls"] > 0 else None,
+            "avg_tokens_per_bucket": round(tot_toks / max(1, bucket_cnt), 1),
+            "avg_cost_per_bucket": round(tot_cost / max(1, bucket_cnt), 4),
+            "avg_calls_per_bucket": round(tot_reqs / max(1, bucket_cnt), 2),
+        }
+
+        # Calculate Static Cloud Asset Security Posture Score (0-100) + actionable findings
         score = 100
         findings: list[dict[str, Any]] = []
         for r in resources:
@@ -692,6 +977,7 @@ class TelemetryEngine:
 
         return {
             "path_filter": path_filter,
+            "window_hours": win_h,
             "security_score": max(60, score),
             "security_findings": findings,
             "window_24h": {
@@ -707,7 +993,7 @@ class TelemetryEngine:
                 "baseline_cost_usd": base_cost,
                 "cache_savings_usd": saved_cost,
                 "blocked_or_error_count": blocked_cnt,
-                "alerts_triggered": int(alerts_count),
+                "alerts_triggered": len(active_alerts),
             },
             "three_path_sources": three_path_sources,
             "top_callers": by_caller,
@@ -715,5 +1001,10 @@ class TelemetryEngine:
             "by_model": by_model,
             "by_account_sub": by_account_sub,
             "timeseries_24h": timeseries_24h,
-            "watermarks": self.get_deployment_watermarks(),
+            "timeseries_meta": timeseries_meta,
+            "watermarks": self.get_deployment_watermarks(
+                path_filter=path_filter,
+                allowed_resources=(set(res_by_name.keys()) if scoped else None),
+                window_activity=window_dep_activity,
+            ),
         }

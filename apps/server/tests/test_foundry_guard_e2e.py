@@ -778,5 +778,76 @@ def test_unified_3path_attribution_timeseries_multi_account_and_consent(client: 
     assert client.delete(f"/api/v1/accounts/{created_acct['id']}").status_code == 200
 
 
+def test_v36_strict_path_scope_4d_unit_rates_calibration_and_direct_ledger(client: TestClient) -> None:
+    from foundry_guard.database import utc_now_iso
+
+    # 1. Trigger a gateway theft alert so builtin has alerts > 0, then insert a direct Azure Monitor bucket
+    client.post("/api/v1/ledger/simulate?scenario=theft")
+    now_iso = utc_now_iso()
+    db = client.app.state.demo_bundle.db
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO cloud_direct_metrics VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "bkt-v36-direct-astra",
+                now_iso,
+                "eastus2",
+                "foundry-eastus2-prod",
+                "gpt-6-astra",
+                "gpt-6-astra",
+                10,
+                500000,
+                100000,
+                10000,
+                510000,
+                1.125,
+                now_iso,
+            ),
+        )
+
+    # 2. Verify strict path isolation: gateway alerts must NOT leak into path_filter="direct"!
+    p_builtin = client.get("/api/v1/pulse?path_filter=builtin&window_hours=6").json()
+    p_direct = client.get("/api/v1/pulse?path_filter=direct&window_hours=6").json()
+    assert p_builtin["window_24h"]["alerts_triggered"] >= 1
+    assert p_direct["window_24h"]["alerts_triggered"] == 0
+    assert p_direct["window_24h"]["total_requests"] == 10
+    assert p_direct["timeseries_meta"]["step_minutes"] == 15
+    assert len(p_direct["timeseries_24h"]) == 24
+
+    # 3. Verify transparent 4D sub-costs + unit rates on by_model, then live-calibrate unit price!
+    astra_before = next(m for m in p_direct["by_model"] if m["model_name"] == "gpt-6-astra")
+    assert astra_before["uncached_input_tokens"] == 400000
+    assert astra_before["cache_read_tokens"] == 100000
+    assert astra_before["output_tokens"] == 10000
+    assert astra_before["rates"]["input_per_1m"] == 2.5
+    # (400k * 2.5 + 100k * 0.25 + 10k * 10.0) / 1M = 1.0 + 0.025 + 0.1 = 1.125
+    assert abs(astra_before["cost_usd"] - 1.125) < 0.001
+
+    # Calibrate gpt-6-astra rate to 50% enterprise discount ($1.25 / $0.125 / $1.25 / $5.00)
+    up = client.put(
+        "/api/v1/pricing",
+        json={
+            "model_name": "gpt-6-astra",
+            "input_per_1m": 1.25,
+            "cache_read_per_1m": 0.125,
+            "cache_write_per_1m": 1.25,
+            "output_per_1m": 5.0,
+        },
+    )
+    assert up.status_code == 200
+
+    p_direct_after = client.get("/api/v1/pulse?path_filter=direct&window_hours=6").json()
+    astra_after = next(m for m in p_direct_after["by_model"] if m["model_name"] == "gpt-6-astra")
+    assert astra_after["rates"]["rate_source"] == "custom"
+    assert abs(astra_after["cost_usd"] - 0.5625) < 0.001
+
+    # 4. Verify /api/v1/ledger returns direct_buckets with matching recalibrated cost!
+    ledger_data = client.get("/api/v1/ledger").json()
+    assert len(ledger_data["direct_buckets"]) >= 1
+    dbkt = next(b for b in ledger_data["direct_buckets"] if b["bucket_id"] == "bkt-v36-direct-astra")
+    assert abs(dbkt["cost_usd"] - 0.5625) < 0.001
+
+
+
 
 

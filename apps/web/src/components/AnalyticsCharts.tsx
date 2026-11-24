@@ -1,8 +1,8 @@
 import React, { useMemo, useState } from "react";
-import { BarChart3, List, PieChart, TrendingUp } from "lucide-react";
-import { formatNumber, formatUsd } from "../lib/api";
-import type { ModelBreakdownRow, PulseSummary, TimeSeriesBucket } from "../types/api";
-import { HelpTip } from "./ActionPrimitives";
+import { BarChart3, Calculator, Check, ChevronDown, ChevronUp, List, PieChart, SlidersHorizontal, TrendingUp } from "lucide-react";
+import { apiFetch, formatNumber, formatUsd } from "../lib/api";
+import type { ModelBreakdownRow, PathFilter, PulseSummary, TimeSeriesBucket, TimeSeriesMeta } from "../types/api";
+import { ActionButton, HelpTip } from "./ActionPrimitives";
 
 const SLICE_PALETTE = ["#0071E3", "#10B981", "#6366F1", "#F59E0B", "#1D1D1F", "#EC4899", "#14B8A6"];
 
@@ -16,15 +16,46 @@ interface ShareSlice {
   badge?: string;
 }
 
+const PATH_LABEL_MAP: Record<PathFilter, string> = {
+  all: "全景三路合流",
+  direct: "路径 1 · 云端直连旁路",
+  builtin: "路径 2 · 内置受控网关 (:8787)",
+  external: "路径 3 · 远端独立网关 (LiteLLM/NewAPI)",
+};
+
+export function formatBucketClock(bucketIso?: string | null, fallbackLabel?: string, useLocalTz = true, showDate = false): string {
+  if (!bucketIso) return fallbackLabel || "--:--";
+  const dt = new Date(bucketIso);
+  if (Number.isNaN(dt.getTime())) return fallbackLabel || "--:--";
+  if (!useLocalTz) {
+    const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
+    const dd = String(dt.getUTCDate()).padStart(2, "0");
+    const hh = String(dt.getUTCHours()).padStart(2, "0");
+    const mi = String(dt.getUTCMinutes()).padStart(2, "0");
+    return showDate ? `${mm}-${dd} ${hh}:${mi}` : `${hh}:${mi}`;
+  }
+  const mm = String(dt.getMonth() + 1).padStart(2, "0");
+  const dd = String(dt.getDate()).padStart(2, "0");
+  const hh = String(dt.getHours()).padStart(2, "0");
+  const mi = String(dt.getMinutes()).padStart(2, "0");
+  return showDate ? `${mm}-${dd} ${hh}:${mi}` : `${hh}:${mi}`;
+}
+
 /**
- * 1. 24-Hour 3-Path Interactive Trend Chart (Area Line <-> Stacked Bar, Tokens / Cost / Calls)
+ * Layer 2 Focal Point: Calibrated Time-Series Chart with Y-Axis Scale, Peak Callout, Reference Summary Strip & Local Timezone
  */
 export const TrendTimeSeriesCard: React.FC<{
   buckets: TimeSeriesBucket[];
-}> = ({ buckets }) => {
+  meta?: TimeSeriesMeta;
+  window24h: PulseSummary["window_24h"];
+  pathFilter: PathFilter;
+  useLocalTz: boolean;
+}> = ({ buckets, meta, window24h: w, pathFilter, useLocalTz }) => {
   const [chartType, setChartType] = useState<"area" | "bar">("area");
-  const [metric, setMetric] = useState<"tokens" | "cost" | "calls">("tokens");
+  const [metric, setMetric] = useState<"cost" | "tokens" | "calls">("tokens");
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+
+  const showDateInTick = (meta?.window_hours || 24) > 24;
 
   const getVals = (b: TimeSeriesBucket) => {
     if (metric === "cost") {
@@ -36,24 +67,66 @@ export const TrendTimeSeriesCard: React.FC<{
     return { direct: b.direct_tokens, builtin: b.builtin_tokens, external: b.external_tokens, total: b.total_tokens };
   };
 
-  const maxVal = useMemo(() => {
-    const m = Math.max(...buckets.map((b) => getVals(b).total), 0);
-    return m > 0 ? m * 1.12 : 1;
+  const { rawPeak, peakIdx, yCeiling } = useMemo(() => {
+    let maxV = 0;
+    let pIdx = -1;
+    buckets.forEach((b, i) => {
+      const v = getVals(b).total;
+      if (v > maxV) {
+        maxV = v;
+        pIdx = i;
+      }
+    });
+    // Nice clean Y-axis ceiling so gridlines land on readable values
+    let ceil = maxV > 0 ? maxV * 1.15 : metric === "cost" ? 1 : metric === "calls" ? 10 : 1000;
+    if (metric === "calls" && ceil < 4) ceil = 4;
+    return { rawPeak: maxV, peakIdx: pIdx, yCeiling: ceil };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [buckets, metric]);
 
-  const formatMetric = (v: number) => {
+  const formatMetricCompact = (v: number) => {
+    if (metric === "cost") {
+      if (v === 0) return "$0";
+      return v >= 1 ? `$${v.toFixed(2)}` : v >= 0.01 ? `$${v.toFixed(3)}` : `$${v.toFixed(4)}`;
+    }
+    if (metric === "calls") return `${Math.round(v)}`;
+    return formatNumber(Math.round(v));
+  };
+
+  const formatMetricFull = (v: number) => {
     if (metric === "cost") return formatUsd(v);
     if (metric === "calls") return `${Math.round(v)} calls`;
     return `${formatNumber(Math.round(v))} tok`;
   };
 
-  const W = 720;
-  const H = 190;
-  const PAD_L = 12;
-  const PAD_R = 12;
-  const PAD_T = 14;
-  const PAD_B = 26;
+  // Reference summary values
+  const periodSum = useMemo(() => {
+    if (metric === "cost") return formatUsd(w.total_cost_usd);
+    if (metric === "calls") return `${w.total_requests} calls`;
+    return `${formatNumber(w.total_tokens)} tok`;
+  }, [metric, w]);
+
+  const avgPerSlot = useMemo(() => {
+    const cnt = Math.max(1, buckets.length);
+    if (metric === "cost") return formatUsd(w.total_cost_usd / cnt);
+    if (metric === "calls") return `${(w.total_requests / cnt).toFixed(1)} calls`;
+    return `${formatNumber(Math.round(w.total_tokens / cnt))} tok`;
+  }, [buckets.length, metric, w]);
+
+  const peakBucket = peakIdx >= 0 ? buckets[peakIdx] : null;
+  const stepUnitLabel =
+    (meta?.step_minutes || 60) < 60
+      ? `每 ${meta?.step_minutes}m`
+      : (meta?.step_minutes || 60) === 60
+      ? "每小时"
+      : `每 ${(meta?.step_minutes || 360) / 60}h`;
+
+  const W = 760;
+  const H = 216;
+  const PAD_L = 56;
+  const PAD_R = 18;
+  const PAD_T = 22;
+  const PAD_B = 28;
   const plotW = W - PAD_L - PAD_R;
   const plotH = H - PAD_T - PAD_B;
   const stepX = buckets.length > 1 ? plotW / (buckets.length - 1) : plotW;
@@ -62,7 +135,7 @@ export const TrendTimeSeriesCard: React.FC<{
     if (buckets.length === 0) return "";
     const pts = buckets.map((b, i) => {
       const x = PAD_L + i * stepX;
-      const y = PAD_T + plotH - (extractor(b) / maxVal) * plotH;
+      const y = PAD_T + plotH - (extractor(b) / yCeiling) * plotH;
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     });
     if (!closeArea) return `M ${pts.join(" L ")}`;
@@ -75,18 +148,26 @@ export const TrendTimeSeriesCard: React.FC<{
   const hovered = hoverIdx !== null ? buckets[hoverIdx] : null;
   const hoveredVals = hovered ? getVals(hovered) : null;
 
+  const activeStrokeColor =
+    pathFilter === "direct" ? "#10B981" : pathFilter === "external" ? "#F59E0B" : "#0071E3";
+
   return (
     <div className="apple-card p-6 space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      {/* Header Row: Context Title + Metric & Chart Switchers */}
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
-            24h 全景三路时序趋势分析
-            <HelpTip
-              term="24h 分时趋势与异常尖峰定位"
-              what="按小时汇总云端直连旁路（翠绿）、内置网关（科技蓝）与远端独立网关（琥珀）的波动曲线，快速识别非工作时段的突发盗刷尖峰。"
-            />
-          </h3>
-          <p className="text-[12px] text-[#86868B]">支持面积趋势线与分时堆叠柱状图一键切换，鼠标悬停查看每小时三路精确构成</p>
+          <div className="flex items-center gap-2">
+            <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
+              时序趋势与参考标尺 · {PATH_LABEL_MAP[pathFilter]}
+              <HelpTip
+                term="带标尺与峰值锚点的时序分析"
+                what="左侧 Y 轴提供精确量级标尺，顶部自动提炼区间合计、峰值发生时段与时段均值，时间轴默认对齐本机时区。"
+              />
+            </h3>
+          </div>
+          <p className="text-[12px] text-[#86868B] mt-0.5">
+            当前粒度：{stepUnitLabel}聚合 · 坐标时区：{useLocalTz ? "本地时间" : "UTC 标准时间"}
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -94,7 +175,7 @@ export const TrendTimeSeriesCard: React.FC<{
             {(
               [
                 ["tokens", "Token 吞吐"],
-                ["cost", "美元成本 ($)"],
+                ["cost", "美元实付 ($)"],
                 ["calls", "请求频次"],
               ] as const
             ).map(([k, lbl]) => (
@@ -103,7 +184,7 @@ export const TrendTimeSeriesCard: React.FC<{
                 type="button"
                 onClick={() => setMetric(k)}
                 className={`rounded-lg px-2.5 py-1 font-medium transition ${
-                  metric === k ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"
+                  metric === k ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154] hover:text-[#1D1D1F]"
                 }`}
               >
                 {lbl}
@@ -119,7 +200,7 @@ export const TrendTimeSeriesCard: React.FC<{
                 chartType === "area" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"
               }`}
             >
-              <TrendingUp className="h-3 w-3" /> 趋势线
+              <TrendingUp className="h-3 w-3" /> 面积趋势
             </button>
             <button
               type="button"
@@ -134,91 +215,200 @@ export const TrendTimeSeriesCard: React.FC<{
         </div>
       </div>
 
-      {/* Legend & Live Hover Readout */}
+      {/* Explicit Numeric Reference Strip (Solves "缺乏直观参考数值" AND keeps KPIs 100% path-scoped!) */}
+      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 rounded-2xl bg-[#F5F5F7]/80 p-3">
+        <div className="rounded-xl bg-white px-3.5 py-2.5 border border-black/[0.04]">
+          <div className="text-[11px] text-[#86868B]">当前视角实付 / 缓存省</div>
+          <div className="mt-0.5 flex items-baseline gap-2 font-mono-tabular">
+            <span className="text-[18px] font-semibold text-[#1D1D1F]">{formatUsd(w.total_cost_usd)}</span>
+            {w.cache_savings_usd > 0 ? (
+              <span className="text-[11px] font-medium text-indigo-600">省 {formatUsd(w.cache_savings_usd)}</span>
+            ) : (
+              <span className="text-[11px] text-[#86868B]">命中 {w.cache_hit_rate_pct}%</span>
+            )}
+          </div>
+        </div>
+
+        <div className="rounded-xl bg-white px-3.5 py-2.5 border border-black/[0.04]">
+          <div className="text-[11px] text-[#86868B]">区间合计 ({metric === "cost" ? "金额" : metric === "calls" ? "请求" : "四维吞吐"})</div>
+          <div className="mt-0.5 flex items-baseline gap-2 font-mono-tabular">
+            <span className="text-[18px] font-semibold text-[#1D1D1F]">{periodSum}</span>
+            <span className="text-[11px] text-[#86868B]">{w.total_requests} reqs</span>
+          </div>
+        </div>
+
+        <div className="rounded-xl bg-white px-3.5 py-2.5 border border-black/[0.04]">
+          <div className="text-[11px] text-[#86868B]">最高峰值参考 · {stepUnitLabel}均值</div>
+          <div className="mt-0.5 flex items-baseline gap-1.5 font-mono-tabular">
+            <span className="text-[16px] font-semibold text-[#0071E3]">
+              {rawPeak > 0 ? formatMetricFull(rawPeak) : "—"}
+            </span>
+            <span className="text-[11px] text-[#86868B] truncate">
+              {peakBucket && rawPeak > 0
+                ? `@ ${formatBucketClock(peakBucket.bucket_iso, peakBucket.label, useLocalTz, showDateInTick)} · 均 ${avgPerSlot}`
+                : `均 ${avgPerSlot}`}
+            </span>
+          </div>
+        </div>
+
+        <div className="rounded-xl bg-white px-3.5 py-2.5 border border-black/[0.04]">
+          <div className="text-[11px] text-[#86868B]">该路径越权阻断 / 告警</div>
+          <div className="mt-0.5 flex items-baseline gap-2 font-mono-tabular">
+            <span className={`text-[18px] font-semibold ${w.blocked_or_error_count > 0 ? "text-amber-600" : "text-[#1D1D1F]"}`}>
+              {w.blocked_or_error_count}
+            </span>
+            <span className="text-[11px] text-[#86868B]">阻断 · {w.alerts_triggered} 告警</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Path-Scoped Legend & Hover Readout */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-tabular">
         <div className="flex flex-wrap items-center gap-4">
-          <span className="inline-flex items-center gap-1.5 text-[#1D1D1F]">
-            <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" /> 云端直连旁路
-          </span>
-          <span className="inline-flex items-center gap-1.5 text-[#1D1D1F]">
-            <span className="h-2.5 w-2.5 rounded-full bg-[#0071E3]" /> 内置受控网关 (:8787)
-          </span>
-          <span className="inline-flex items-center gap-1.5 text-[#1D1D1F]">
-            <span className="h-2.5 w-2.5 rounded-full bg-amber-500" /> 远端 LiteLLM/NewAPI
-          </span>
+          {(pathFilter === "all" || pathFilter === "direct") && (
+            <span className="inline-flex items-center gap-1.5 text-[#1D1D1F]">
+              <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" /> 云端直连旁路 (Azure Monitor)
+            </span>
+          )}
+          {(pathFilter === "all" || pathFilter === "builtin") && (
+            <span className="inline-flex items-center gap-1.5 text-[#1D1D1F]">
+              <span className="h-2.5 w-2.5 rounded-full bg-[#0071E3]" /> 内置受控网关 (:8787)
+            </span>
+          )}
+          {(pathFilter === "all" || pathFilter === "external") && (
+            <span className="inline-flex items-center gap-1.5 text-[#1D1D1F]">
+              <span className="h-2.5 w-2.5 rounded-full bg-amber-500" /> 远端 LiteLLM/NewAPI
+            </span>
+          )}
         </div>
 
         {hovered && hoveredVals ? (
           <div className="rounded-full bg-[#1D1D1F] px-3 py-1 text-white">
-            UTC {hovered.label} · 合计 {formatMetric(hoveredVals.total)} (直连 {formatMetric(hoveredVals.direct)} / 内置 {formatMetric(hoveredVals.builtin)} / 远端 {formatMetric(hoveredVals.external)})
+            {formatBucketClock(hovered.bucket_iso, hovered.label, useLocalTz, true)} ·{" "}
+            {pathFilter === "all"
+              ? `合计 ${formatMetricFull(hoveredVals.total)} (直连 ${formatMetricCompact(hoveredVals.direct)} / 内置 ${formatMetricCompact(hoveredVals.builtin)} / 远端 ${formatMetricCompact(hoveredVals.external)})`
+              : `${PATH_LABEL_MAP[pathFilter]}：${formatMetricFull(hoveredVals.total)}`}
           </div>
         ) : (
-          <span className="text-[#86868B]">悬停图表任意时段查看分路明细</span>
+          <span className="text-[#86868B]">移动光标查看各时段精确数值</span>
         )}
       </div>
 
-      {/* Crisp Responsive SVG Canvas */}
+      {/* Calibrated SVG Chart with Left Y-Axis Labels & Peak Callout */}
       <div className="relative w-full overflow-hidden">
-        <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-48 select-none" onMouseLeave={() => setHoverIdx(null)}>
+        <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-52 select-none" onMouseLeave={() => setHoverIdx(null)}>
           <defs>
-            <linearGradient id="gradTotal" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="#0071E3" stopOpacity="0.20" />
-              <stop offset="100%" stopColor="#0071E3" stopOpacity="0.0" />
+            <linearGradient id="gradSingleActive" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={activeStrokeColor} stopOpacity="0.22" />
+              <stop offset="100%" stopColor={activeStrokeColor} stopOpacity="0.0" />
             </linearGradient>
-            <linearGradient id="gradDirect" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="#10B981" stopOpacity="0.22" />
+            <linearGradient id="gradDirectFill" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#10B981" stopOpacity="0.18" />
               <stop offset="100%" stopColor="#10B981" stopOpacity="0.0" />
             </linearGradient>
           </defs>
 
-          {/* Subtle Horizontal Gridlines */}
-          {[0.25, 0.5, 0.75, 1].map((ratio) => {
-            const gy = PAD_T + plotH * ratio;
-            return <line key={ratio} x1={PAD_L} y1={gy} x2={W - PAD_R} y2={gy} stroke="rgba(0,0,0,0.05)" strokeDasharray="3 3" />;
+          {/* Calibrated Horizontal Gridlines + Left Y-Axis Numeric Ticks */}
+          {[0, 0.25, 0.5, 0.75, 1].map((ratio) => {
+            const gy = PAD_T + plotH * (1 - ratio);
+            const tickVal = yCeiling * ratio;
+            return (
+              <g key={ratio}>
+                <line
+                  x1={PAD_L}
+                  y1={gy}
+                  x2={W - PAD_R}
+                  y2={gy}
+                  stroke={ratio === 0 ? "rgba(0,0,0,0.12)" : "rgba(0,0,0,0.06)"}
+                  strokeDasharray={ratio === 0 ? undefined : "3 3"}
+                />
+                <text
+                  x={PAD_L - 8}
+                  y={gy + 3.5}
+                  textAnchor="end"
+                  className="fill-[#86868B] text-[10px] font-mono-tabular"
+                >
+                  {formatMetricCompact(tickVal)}
+                </text>
+              </g>
+            );
           })}
 
           {chartType === "area" ? (
-            <>
-              <path d={buildPath((b) => getVals(b).total, true)} fill="url(#gradTotal)" />
-              <path d={buildPath((b) => getVals(b).direct, true)} fill="url(#gradDirect)" />
-              <path d={buildPath((b) => getVals(b).builtin, false)} fill="none" stroke="#0071E3" strokeWidth="2.2" strokeLinecap="round" />
-              <path d={buildPath((b) => getVals(b).direct, false)} fill="none" stroke="#10B981" strokeWidth="2.2" strokeLinecap="round" />
-              <path d={buildPath((b) => getVals(b).external, false)} fill="none" stroke="#F59E0B" strokeWidth="2" strokeDasharray="4 2" />
-            </>
+            pathFilter === "all" ? (
+              <>
+                {/* Stacked total envelope + distinct path lines */}
+                <path d={buildPath((b) => getVals(b).total, true)} fill="url(#gradSingleActive)" />
+                <path d={buildPath((b) => getVals(b).direct, true)} fill="url(#gradDirectFill)" />
+                <path d={buildPath((b) => getVals(b).direct, false)} fill="none" stroke="#10B981" strokeWidth="2.2" strokeLinecap="round" />
+                <path d={buildPath((b) => getVals(b).builtin, false)} fill="none" stroke="#0071E3" strokeWidth="2.2" strokeLinecap="round" />
+                <path d={buildPath((b) => getVals(b).external, false)} fill="none" stroke="#F59E0B" strokeWidth="2" strokeDasharray="4 2" />
+              </>
+            ) : (
+              <>
+                <path d={buildPath((b) => getVals(b).total, true)} fill="url(#gradSingleActive)" />
+                <path d={buildPath((b) => getVals(b).total, false)} fill="none" stroke={activeStrokeColor} strokeWidth="2.4" strokeLinecap="round" />
+              </>
+            )
           ) : (
             buckets.map((b, i) => {
               const v = getVals(b);
-              const bw = Math.max(8, (plotW / Math.max(1, buckets.length)) * 0.62);
+              const bw = Math.max(8, (plotW / Math.max(1, buckets.length)) * 0.58);
               const cx = PAD_L + i * stepX - bw / 2;
-              const hDirect = (v.direct / maxVal) * plotH;
-              const hBuiltin = (v.builtin / maxVal) * plotH;
-              const hExt = (v.external / maxVal) * plotH;
+              const hDirect = (v.direct / yCeiling) * plotH;
+              const hBuiltin = (v.builtin / yCeiling) * plotH;
+              const hExt = (v.external / yCeiling) * plotH;
               const yDirect = PAD_T + plotH - hDirect;
               const yBuiltin = yDirect - hBuiltin;
               const yExt = yBuiltin - hExt;
               return (
                 <g key={b.hour_key}>
-                  {hDirect > 0 && <rect x={cx} y={yDirect} width={bw} height={Math.max(2, hDirect)} rx={2} fill="#10B981" />}
-                  {hBuiltin > 0 && <rect x={cx} y={yBuiltin} width={bw} height={Math.max(2, hBuiltin)} rx={2} fill="#0071E3" />}
-                  {hExt > 0 && <rect x={cx} y={yExt} width={bw} height={Math.max(2, hExt)} rx={2} fill="#F59E0B" />}
+                  {hDirect > 0 && <rect x={cx} y={yDirect} width={bw} height={Math.max(2, hDirect)} rx={2.5} fill="#10B981" />}
+                  {hBuiltin > 0 && <rect x={cx} y={yBuiltin} width={bw} height={Math.max(2, hBuiltin)} rx={2.5} fill="#0071E3" />}
+                  {hExt > 0 && <rect x={cx} y={yExt} width={bw} height={Math.max(2, hExt)} rx={2.5} fill="#F59E0B" />}
                 </g>
               );
             })
           )}
 
-          {/* Hover Crosshair & X-Axis Labels */}
+          {/* Automatic Peak Value Reference Badge right on the canvas */}
+          {peakIdx >= 0 && rawPeak > 0 && hoverIdx === null && (() => {
+            const px = PAD_L + peakIdx * stepX;
+            const py = PAD_T + plotH - (rawPeak / yCeiling) * plotH;
+            const labelTxt = `峰值 ${formatMetricCompact(rawPeak)}`;
+            const boxW = Math.max(58, labelTxt.length * 7.2);
+            const clampedX = Math.min(Math.max(px - boxW / 2, PAD_L + 2), W - PAD_R - boxW - 2);
+            const pillY = Math.max(2, py - 22);
+            return (
+              <g>
+                <circle cx={px} cy={py} r={4} fill={activeStrokeColor} stroke="#FFFFFF" strokeWidth="1.5" />
+                <rect x={clampedX} y={pillY} width={boxW} height={16} rx={8} fill="#1D1D1F" fillOpacity="0.88" />
+                <text
+                  x={clampedX + boxW / 2}
+                  y={pillY + 11}
+                  textAnchor="middle"
+                  className="fill-white text-[9.5px] font-mono-tabular font-medium"
+                >
+                  {labelTxt}
+                </text>
+              </g>
+            );
+          })()}
+
+          {/* Hover Crosshair & X-Axis Clock Ticks */}
           {buckets.map((b, i) => {
             const x = PAD_L + i * stepX;
-            const showTick = i % 4 === 0 || i === buckets.length - 1;
+            const stride = buckets.length <= 8 ? 1 : Math.max(2, Math.floor(buckets.length / 6));
+            const showTick = i % stride === 0 || i === buckets.length - 1;
             return (
               <g key={b.hour_key}>
                 {hoverIdx === i && (
                   <>
-                    <line x1={x} y1={PAD_T} x2={x} y2={PAD_T + plotH} stroke="#1D1D1F" strokeOpacity="0.25" strokeWidth="1" />
+                    <line x1={x} y1={PAD_T} x2={x} y2={PAD_T + plotH} stroke="#1D1D1F" strokeOpacity="0.28" strokeWidth="1" />
                     <circle
                       cx={x}
-                      cy={PAD_T + plotH - (getVals(b).total / maxVal) * plotH}
-                      r={4}
+                      cy={PAD_T + plotH - (getVals(b).total / yCeiling) * plotH}
+                      r={4.5}
                       fill="#1D1D1F"
                       stroke="#FFFFFF"
                       strokeWidth="1.5"
@@ -226,8 +416,8 @@ export const TrendTimeSeriesCard: React.FC<{
                   </>
                 )}
                 {showTick && (
-                  <text x={x} y={H - 6} textAnchor="middle" className="fill-[#86868B] text-[10px] font-mono-tabular">
-                    {b.label}
+                  <text x={x} y={H - 7} textAnchor="middle" className="fill-[#86868B] text-[10px] font-mono-tabular">
+                    {formatBucketClock(b.bucket_iso, b.label, useLocalTz, showDateInTick)}
                   </text>
                 )}
                 <rect
@@ -249,13 +439,331 @@ export const TrendTimeSeriesCard: React.FC<{
 };
 
 /**
- * 2. Multi-Dimension Cost & Identity Attribution Card (Donut Pie <-> Horizontal Bar <-> Table)
- * Solves the right-hand attribution gap by uniting all 3 paths across Callers, Regions, Models, Paths & Subscriptions!
+ * Layer 3: Transparent 4D Model Billing & Live Unit-Price Calibration Matrix
+ * Shows exact Input / Cache Read / Cache Write / Output quantities, sub-costs, unit rates ($/1M), rate provenance, and inline price calibration!
+ */
+export const Model4DBreakdownCard: React.FC<{
+  window24h: PulseSummary["window_24h"];
+  byModel: ModelBreakdownRow[];
+  pathFilter: PathFilter;
+  onRefreshPulse?: () => Promise<void>;
+}> = ({ window24h: w, byModel, pathFilter, onRefreshPulse }) => {
+  const [expandedModel, setExpandedModel] = useState<string | null>(null);
+  const [editingRates, setEditingRates] = useState<{
+    model_name: string;
+    input_per_1m: string;
+    cache_read_per_1m: string;
+    cache_write_per_1m: string;
+    output_per_1m: string;
+  } | null>(null);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+
+  const total4d = Math.max(1, w.uncached_input_tokens + w.cache_read_tokens + w.cache_write_tokens + w.output_tokens);
+
+  const openInspector = (m: ModelBreakdownRow) => {
+    if (expandedModel === m.model_name) {
+      setExpandedModel(null);
+      setEditingRates(null);
+      return;
+    }
+    setExpandedModel(m.model_name);
+    const r = m.rates || { input_per_1m: 2.0, cache_read_per_1m: 0.2, cache_write_per_1m: 2.5, output_per_1m: 8.0, rate_source: "catalog" };
+    setEditingRates({
+      model_name: m.model_name,
+      input_per_1m: String(r.input_per_1m),
+      cache_read_per_1m: String(r.cache_read_per_1m),
+      cache_write_per_1m: String(r.cache_write_per_1m),
+      output_per_1m: String(r.output_per_1m),
+    });
+  };
+
+  const saveModelRate = async () => {
+    if (!editingRates) return;
+    await apiFetch("/api/v1/pricing", {
+      method: "PUT",
+      body: JSON.stringify({
+        model_name: editingRates.model_name,
+        input_per_1m: Math.max(0, Number(editingRates.input_per_1m) || 0),
+        cache_read_per_1m: Math.max(0, Number(editingRates.cache_read_per_1m) || 0),
+        cache_write_per_1m: Math.max(0, Number(editingRates.cache_write_per_1m) || 0),
+        output_per_1m: Math.max(0, Number(editingRates.output_per_1m) || 0),
+      }),
+    });
+    setSavedNotice(`已更新 ${editingRates.model_name} 单价并重算账单`);
+    if (onRefreshPulse) await onRefreshPulse();
+    setTimeout(() => setSavedNotice(null), 2600);
+  };
+
+  const rateBadge = (src?: string) => {
+    if (src === "custom") return { text: "已手动校准", cls: "bg-indigo-500/12 text-indigo-700" };
+    if (src === "catalog") return { text: "内置参考单价", cls: "bg-emerald-500/12 text-emerald-800" };
+    if (src === "family_ref") return { text: "同系单价匹配", cls: "bg-sky-500/12 text-sky-800" };
+    return { text: "默认兜底估算", cls: "bg-amber-500/15 text-amber-800" };
+  };
+
+  return (
+    <div className="apple-card p-6 space-y-5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
+            模型四维 (4D) 透明计费明细与参考单价表 · {PATH_LABEL_MAP[pathFilter]}
+            <HelpTip
+              term="四维 Token 分项计费与单价溯源"
+              what="逐一列出每个模型的 Uncached Input、Cache Read、Cache Write、Output 具体用量、分项金额及 $/1M 计算单价。"
+              basis="账单总额 = (Uncached×输入价 + CacheRead×缓存读价 + CacheWrite×缓存写价 + Output×输出价) ÷ 1,000,000。点击任意行可展开完整算式或校准单价。"
+            />
+          </h3>
+          <p className="text-[12px] text-[#86868B] mt-0.5">
+            点击任意模型行可展开精确计费算式，并支持按你们的企业专属折扣直接校准 $/1M 单价
+          </p>
+        </div>
+
+        {savedNotice && (
+          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-3 py-1 text-[11px] font-medium text-emerald-800">
+            <Check className="h-3 w-3" /> {savedNotice}
+          </span>
+        )}
+      </div>
+
+      {/* Compact Global 4D Proportion Summary Bar */}
+      <div className="space-y-2.5">
+        <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-[#F5F5F7]">
+          <div style={{ width: `${(w.uncached_input_tokens / total4d) * 100}%` }} className="bg-[#1D1D1F] transition-all" />
+          <div style={{ width: `${(w.cache_read_tokens / total4d) * 100}%` }} className="bg-indigo-500 transition-all" />
+          <div style={{ width: `${(w.cache_write_tokens / total4d) * 100}%` }} className="bg-amber-500 transition-all" />
+          <div style={{ width: `${(w.output_tokens / total4d) * 100}%` }} className="bg-[#0071E3] transition-all" />
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 text-[12px]">
+          <div className="flex items-center justify-between rounded-xl bg-[#F5F5F7]/70 px-3 py-2">
+            <span className="inline-flex items-center gap-1.5 text-[#515154]">
+              <span className="h-2 w-2 rounded-full bg-[#1D1D1F]" /> Input (未命中)
+            </span>
+            <span className="font-mono-tabular font-semibold text-[#1D1D1F]">{formatNumber(w.uncached_input_tokens)}</span>
+          </div>
+          <div className="flex items-center justify-between rounded-xl bg-[#F5F5F7]/70 px-3 py-2">
+            <span className="inline-flex items-center gap-1.5 text-[#515154]">
+              <span className="h-2 w-2 rounded-full bg-indigo-500" /> Cache Read
+            </span>
+            <span className="font-mono-tabular font-semibold text-indigo-600">{formatNumber(w.cache_read_tokens)}</span>
+          </div>
+          <div className="flex items-center justify-between rounded-xl bg-[#F5F5F7]/70 px-3 py-2">
+            <span className="inline-flex items-center gap-1.5 text-[#515154]">
+              <span className="h-2 w-2 rounded-full bg-amber-500" /> Cache Write
+            </span>
+            <span className="font-mono-tabular font-semibold text-[#1D1D1F]">{formatNumber(w.cache_write_tokens)}</span>
+          </div>
+          <div className="flex items-center justify-between rounded-xl bg-[#F5F5F7]/70 px-3 py-2">
+            <span className="inline-flex items-center gap-1.5 text-[#515154]">
+              <span className="h-2 w-2 rounded-full bg-[#0071E3]" /> Output (含推理)
+            </span>
+            <span className="font-mono-tabular font-semibold text-[#0071E3]">{formatNumber(w.output_tokens)}</span>
+          </div>
+        </div>
+      </div>
+
+      {/* High-Clarity 4D Model Table */}
+      {byModel.length === 0 ? (
+        <div className="rounded-2xl bg-[#F5F5F7]/70 p-8 text-center text-[12px] text-[#86868B]">
+          当前筛选路径与时间窗口内暂无模型调用消耗。
+        </div>
+      ) : (
+        <div className="overflow-x-auto rounded-2xl border border-black/[0.06]">
+          <table className="w-full text-left text-[12px]">
+            <thead>
+              <tr className="border-b border-black/[0.06] bg-[#F5F5F7]/80 text-[11px] text-[#86868B]">
+                <th className="px-4 py-2.5 font-medium">模型 & Foundry 资源归属</th>
+                <th className="px-3 py-2.5 font-medium text-right">调用次数</th>
+                <th className="px-3 py-2.5 font-medium text-right">Input (未命中)</th>
+                <th className="px-3 py-2.5 font-medium text-right">Cache Read</th>
+                <th className="px-3 py-2.5 font-medium text-right">Cache Write</th>
+                <th className="px-3 py-2.5 font-medium text-right">Output 输出</th>
+                <th className="px-4 py-2.5 font-medium text-right">实付总额 · 单价依据</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-black/[0.05] bg-white">
+              {byModel.map((m) => {
+                const r = m.rates || {
+                  input_per_1m: 2.0,
+                  cache_read_per_1m: 0.2,
+                  cache_write_per_1m: 2.5,
+                  output_per_1m: 8.0,
+                  rate_source: "catalog",
+                };
+                const inCost = m.input_cost_usd ?? (m.uncached_input_tokens * r.input_per_1m) / 1_000_000;
+                const crCost = m.cache_read_cost_usd ?? (m.cache_read_tokens * r.cache_read_per_1m) / 1_000_000;
+                const cwCost = m.cache_write_cost_usd ?? (m.cache_write_tokens * r.cache_write_per_1m) / 1_000_000;
+                const outCost = m.output_cost_usd ?? (m.output_tokens * r.output_per_1m) / 1_000_000;
+                const badge = rateBadge(r.rate_source);
+                const isExp = expandedModel === m.model_name;
+
+                return (
+                  <React.Fragment key={m.model_name}>
+                    <tr
+                      onClick={() => openInspector(m)}
+                      className={`cursor-pointer transition hover:bg-[#F5F5F7]/70 ${isExp ? "bg-[#F5F5F7]/60" : ""}`}
+                    >
+                      <td className="px-4 py-3">
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-[#1D1D1F]">{m.model_name}</span>
+                          {(m.paths || []).map((p) => (
+                            <span
+                              key={p}
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                p === "direct"
+                                  ? "bg-emerald-500/12 text-emerald-800"
+                                  : p === "builtin"
+                                  ? "bg-[#0071E3]/10 text-[#0071E3]"
+                                  : "bg-amber-500/15 text-amber-800"
+                              }`}
+                            >
+                              {p === "direct" ? "直连" : p === "builtin" ? "内置网关" : "远端网关"}
+                            </span>
+                          ))}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-[#86868B] font-mono-tabular truncate max-w-64">
+                          {m.deployments && m.deployments.length > 0 ? m.deployments.join(" · ") : "跨区域聚合"}
+                        </div>
+                      </td>
+
+                      <td className="px-3 py-3 text-right font-mono-tabular">
+                        <div className="font-semibold text-[#1D1D1F]">{m.calls}</div>
+                        {(m.zero_token_calls || 0) > 0 && (
+                          <div className="text-[10px] text-[#86868B]" title="包含未产生计费 Token 的预检、连接探测或空请求">
+                            {m.total_tokens === 0 ? "0-tok 预检/探针" : `含 ${m.zero_token_calls} 空探针`}
+                          </div>
+                        )}
+                      </td>
+
+                      <td className="px-3 py-3 text-right font-mono-tabular">
+                        <div className="font-medium text-[#1D1D1F]">{formatNumber(m.uncached_input_tokens)}</div>
+                        <div className="text-[10px] text-[#86868B]">
+                          {formatUsd(inCost)} <span className="opacity-80">@ ${r.input_per_1m}/M</span>
+                        </div>
+                      </td>
+
+                      <td className="px-3 py-3 text-right font-mono-tabular">
+                        <div className={`font-medium ${m.cache_read_tokens > 0 ? "text-indigo-600" : "text-[#86868B]"}`}>
+                          {formatNumber(m.cache_read_tokens)}
+                        </div>
+                        <div className="text-[10px] text-[#86868B]">
+                          {formatUsd(crCost)} <span className="opacity-80">@ ${r.cache_read_per_1m}/M</span>
+                        </div>
+                      </td>
+
+                      <td className="px-3 py-3 text-right font-mono-tabular">
+                        <div className={`font-medium ${m.cache_write_tokens > 0 ? "text-amber-700" : "text-[#86868B]"}`}>
+                          {formatNumber(m.cache_write_tokens)}
+                        </div>
+                        <div className="text-[10px] text-[#86868B]">
+                          {formatUsd(cwCost)} <span className="opacity-80">@ ${r.cache_write_per_1m}/M</span>
+                        </div>
+                      </td>
+
+                      <td className="px-3 py-3 text-right font-mono-tabular">
+                        <div className="font-medium text-[#0071E3]">{formatNumber(m.output_tokens)}</div>
+                        <div className="text-[10px] text-[#86868B]">
+                          {formatUsd(outCost)} <span className="opacity-80">@ ${r.output_per_1m}/M</span>
+                        </div>
+                      </td>
+
+                      <td className="px-4 py-3 text-right font-mono-tabular">
+                        <div className="flex items-center justify-end gap-1.5">
+                          <span className="text-[13px] font-semibold text-[#1D1D1F]">{formatUsd(m.cost_usd)}</span>
+                          {isExp ? (
+                            <ChevronUp className="h-3.5 w-3.5 text-[#86868B]" />
+                          ) : (
+                            <ChevronDown className="h-3.5 w-3.5 text-[#86868B]" />
+                          )}
+                        </div>
+                        <div className="mt-0.5 flex items-center justify-end gap-1">
+                          <span className={`rounded px-1.5 py-0.5 font-sans text-[10px] font-medium ${badge.cls}`}>
+                            {badge.text}
+                          </span>
+                        </div>
+                      </td>
+                    </tr>
+
+                    {/* Expandable Exact Formula & Live Unit-Price Calibration Drawer */}
+                    {isExp && editingRates && (
+                      <tr className="bg-[#F5F5F7]/75">
+                        <td colSpan={7} className="px-5 py-4">
+                          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                            <div className="space-y-1">
+                              <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#1D1D1F]">
+                                <Calculator className="h-3.5 w-3.5 text-[#0071E3]" /> {m.model_name} 精确四维计费算式核验
+                              </div>
+                              <div className="font-mono-tabular text-[11px] text-[#515154]">
+                                ({m.uncached_input_tokens.toLocaleString()} × ${r.input_per_1m} +{" "}
+                                {m.cache_read_tokens.toLocaleString()} × ${r.cache_read_per_1m} +{" "}
+                                {m.cache_write_tokens.toLocaleString()} × ${r.cache_write_per_1m} +{" "}
+                                {m.output_tokens.toLocaleString()} × ${r.output_per_1m}) ÷ 1,000,000 ={" "}
+                                <span className="font-semibold text-[#1D1D1F]">{formatUsd(m.cost_usd)}</span>
+                                {(m.cache_savings_usd || 0) > 0 && (
+                                  <span className="ml-2 text-indigo-600">（较无缓存原价已省 {formatUsd(m.cache_savings_usd || 0)}）</span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className="flex flex-wrap items-end gap-2 rounded-2xl border border-black/[0.06] bg-white p-3"
+                            >
+                              <div className="flex items-center gap-1 text-[11px] font-medium text-[#515154] mr-1 self-center">
+                                <SlidersHorizontal className="h-3.5 w-3.5 text-[#0071E3]" /> 校准单价 ($/1M)：
+                              </div>
+                              {(
+                                [
+                                  ["input_per_1m", "Input"],
+                                  ["cache_read_per_1m", "Cache Read"],
+                                  ["cache_write_per_1m", "Cache Write"],
+                                  ["output_per_1m", "Output"],
+                                ] as const
+                              ).map(([field, lbl]) => (
+                                <label key={field} className="block">
+                                  <span className="block text-[10px] text-[#86868B]">{lbl}</span>
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    min="0"
+                                    value={editingRates[field]}
+                                    onChange={(e) => setEditingRates({ ...editingRates, [field]: e.target.value })}
+                                    className="w-20 rounded-lg border border-black/12 bg-[#F5F5F7] px-2 py-1 text-[11px] font-mono-tabular"
+                                  />
+                                </label>
+                              ))}
+                              <ActionButton
+                                size="sm"
+                                variant="primary"
+                                label="保存单价并重算"
+                                busyLabel="重算中..."
+                                doneLabel="已校准"
+                                onClick={saveModelRate}
+                              />
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </React.Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+};
+
+/**
+ * Layer 4 Left: Multi-Dimension Cost & Identity Attribution Card (Strictly Scoped to Active Path!)
  */
 export const MultiDimensionBreakdownCard: React.FC<{
   pulse: PulseSummary;
-}> = ({ pulse }) => {
-  const [dimension, setDimension] = useState<"caller" | "region" | "model" | "path" | "account">("caller");
+  pathFilter: PathFilter;
+}> = ({ pulse, pathFilter }) => {
+  const [dimension, setDimension] = useState<"caller" | "region" | "model" | "account" | "path">("caller");
   const [visual, setVisual] = useState<"donut" | "bar" | "list">("donut");
   const [hoverSlice, setHoverSlice] = useState<string | null>(null);
 
@@ -264,7 +772,12 @@ export const MultiDimensionBreakdownCard: React.FC<{
       return pulse.by_region.map((r) => ({
         id: r.region,
         label: r.region,
-        sublabel: `直连 ${r.direct_calls ?? 0} · 网关 ${r.gateway_calls ?? r.calls}`,
+        sublabel:
+          pathFilter === "direct"
+            ? `云端直连 ${r.direct_calls ?? r.calls} calls`
+            : pathFilter === "all"
+            ? `直连 ${r.direct_calls ?? 0} · 网关 ${r.gateway_calls ?? 0}`
+            : `受控网关 ${r.gateway_calls ?? r.calls} calls`,
         cost_usd: r.cost_usd,
         tokens: r.tokens ?? 0,
         calls: r.calls,
@@ -274,7 +787,7 @@ export const MultiDimensionBreakdownCard: React.FC<{
       return (pulse.by_model || []).map((m) => ({
         id: m.model_name,
         label: m.model_name,
-        sublabel: `Cache Read ${formatNumber(m.cache_read_tokens)}`,
+        sublabel: `In ${formatNumber(m.uncached_input_tokens)} · Out ${formatNumber(m.output_tokens)}`,
         cost_usd: m.cost_usd,
         tokens: m.total_tokens,
         calls: m.calls,
@@ -282,7 +795,7 @@ export const MultiDimensionBreakdownCard: React.FC<{
     }
     if (dimension === "path" && pulse.three_path_sources) {
       const s = pulse.three_path_sources;
-      return [
+      const allCandidates = [
         {
           id: "direct",
           label: "路径 1 · 云端直连旁路",
@@ -307,13 +820,16 @@ export const MultiDimensionBreakdownCard: React.FC<{
           tokens: s.external_gateways.tokens,
           calls: s.external_gateways.calls,
         },
-      ].filter((x) => x.calls > 0 || x.tokens > 0);
+      ];
+      return allCandidates.filter(
+        (x) => (pathFilter === "all" || x.id === pathFilter) && (x.calls > 0 || x.tokens > 0)
+      );
     }
     if (dimension === "account") {
       return (pulse.by_account_sub || []).map((a) => ({
         id: a.label,
         label: a.label,
-        sublabel: "多账号 / 订阅分摊对账",
+        sublabel: "账号 / 订阅分摊对账",
         cost_usd: a.cost_usd,
         tokens: a.tokens,
         calls: a.calls,
@@ -326,9 +842,9 @@ export const MultiDimensionBreakdownCard: React.FC<{
       cost_usd: c.cost_usd,
       tokens: c.tokens,
       calls: c.calls,
-      badge: c.source_type === "azure_monitor_direct" ? "未过网关" : undefined,
+      badge: c.source_type === "azure_monitor_direct" ? "直连云端" : undefined,
     }));
-  }, [dimension, pulse]);
+  }, [dimension, pathFilter, pulse]);
 
   const totalMetric = useMemo(() => {
     const sumCost = slices.reduce((acc, s) => acc + s.cost_usd, 0);
@@ -337,7 +853,7 @@ export const MultiDimensionBreakdownCard: React.FC<{
   }, [slices]);
 
   const activeHovered = slices.find((s) => s.id === hoverSlice) || null;
-  const R = 58;
+  const R = 56;
   const CIRC = 2 * Math.PI * R;
 
   return (
@@ -346,13 +862,13 @@ export const MultiDimensionBreakdownCard: React.FC<{
         <div className="flex items-center justify-between gap-2">
           <div>
             <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
-              全景归因与成本分布（含云端直连合流）
+              身份、区域与订阅归因占比
               <HelpTip
-                term="三路合流归因说明"
-                what="已将「云端直连旁路（如未过网关的 Codex -sts）」、「内置网关」与「远端网关」统一去重合算。直连旁路流量按所属 Foundry 资源自动归集。"
+                term="当前筛选视角归因构成"
+                what="严格遵循上方选中的流量路径与时间窗口，支持按调用方、Region、模型或订阅切换饼图/柱状图。"
               />
             </h3>
-            <p className="text-[12px] text-[#86868B]">自由切换统计维度与环形饼图 / 柱状图 / 明细表</p>
+            <p className="text-[12px] text-[#86868B]">{PATH_LABEL_MAP[pathFilter]}</p>
           </div>
 
           <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[11px] shrink-0">
@@ -383,15 +899,14 @@ export const MultiDimensionBreakdownCard: React.FC<{
           </div>
         </div>
 
-        {/* 5-Dimension Selector Pills */}
         <div className="flex flex-wrap gap-1">
           {(
             [
               ["caller", "身份/来源"],
               ["region", "Region 区域"],
-              ["model", "模型家族"],
-              ["path", "三路通道"],
+              ["model", "模型占比"],
               ["account", "账号/订阅"],
+              ["path", "三路通道"],
             ] as const
           ).map(([dKey, lbl]) => (
             <button
@@ -412,12 +927,11 @@ export const MultiDimensionBreakdownCard: React.FC<{
 
         {slices.length === 0 ? (
           <div className="rounded-xl bg-[#F5F5F7]/70 p-6 text-center text-[12px] text-[#86868B]">
-            当前筛选范围内暂无调用分布数据。
+            当前筛选范围内暂无归因分布数据。
           </div>
         ) : visual === "donut" ? (
           <div className="space-y-4 pt-1">
-            {/* Interactive Apple-Style SVG Donut */}
-            <div className="relative mx-auto flex h-44 w-44 items-center justify-center">
+            <div className="relative mx-auto flex h-40 w-40 items-center justify-center">
               <svg viewBox="0 0 150 150" className="h-full w-full -rotate-90">
                 <circle cx="75" cy="75" r={R} fill="none" stroke="#F5F5F7" strokeWidth="18" />
                 {(() => {
@@ -442,7 +956,7 @@ export const MultiDimensionBreakdownCard: React.FC<{
                         fill="none"
                         stroke={SLICE_PALETTE[idx % SLICE_PALETTE.length]}
                         strokeWidth={isHovered ? 22 : 18}
-                        strokeDasharray={`${Math.max(1, segLen - 1.5)} ${CIRC}`}
+                        strokeDasharray={`${Math.max(1, segLen - 1.2)} ${CIRC}`}
                         strokeDashoffset={dashOffset}
                         className="cursor-pointer transition-all duration-200"
                         onMouseEnter={() => setHoverSlice(s.id)}
@@ -452,11 +966,11 @@ export const MultiDimensionBreakdownCard: React.FC<{
                   });
                 })()}
               </svg>
-              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center px-4">
+              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center px-3">
                 <div className="text-[10px] text-[#86868B] truncate max-w-28">
-                  {activeHovered ? activeHovered.label.replace("⚡ 云端直连旁路 · ", "") : "24h 合计"}
+                  {activeHovered ? activeHovered.label.replace("⚡ 云端直连旁路 · ", "") : "视角合计"}
                 </div>
-                <div className="text-[16px] font-semibold font-mono-tabular text-[#1D1D1F]">
+                <div className="text-[15px] font-semibold font-mono-tabular text-[#1D1D1F]">
                   {formatUsd(activeHovered ? activeHovered.cost_usd : totalMetric.sumCost)}
                 </div>
                 <div className="text-[10px] font-mono-tabular text-[#515154]">
@@ -471,8 +985,7 @@ export const MultiDimensionBreakdownCard: React.FC<{
               </div>
             </div>
 
-            {/* Compact Interactive Legend */}
-            <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+            <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
               {slices.map((s, idx) => {
                 const denom = Math.max(0.000001, totalMetric.useTokensAsWeight ? totalMetric.sumTok : totalMetric.sumCost);
                 const pct = (((totalMetric.useTokensAsWeight ? s.tokens : s.cost_usd) / denom) * 100).toFixed(1);
@@ -509,8 +1022,7 @@ export const MultiDimensionBreakdownCard: React.FC<{
             </div>
           </div>
         ) : visual === "bar" ? (
-          /* Horizontal Bar Ranking View */
-          <div className="space-y-3 pt-1 max-h-80 overflow-y-auto pr-1">
+          <div className="space-y-3 pt-1 max-h-72 overflow-y-auto pr-1">
             {(() => {
               const maxBar = Math.max(
                 ...slices.map((s) => (totalMetric.useTokensAsWeight ? s.tokens : s.cost_usd)),
@@ -527,7 +1039,7 @@ export const MultiDimensionBreakdownCard: React.FC<{
                         {formatUsd(s.cost_usd)} · {formatNumber(s.tokens)} tok ({s.calls})
                       </span>
                     </div>
-                    <div className="h-2.5 w-full rounded-full bg-[#F5F5F7] overflow-hidden">
+                    <div className="h-2 w-full rounded-full bg-[#F5F5F7] overflow-hidden">
                       <div
                         className="h-full rounded-full transition-all duration-300"
                         style={{
@@ -542,10 +1054,9 @@ export const MultiDimensionBreakdownCard: React.FC<{
             })()}
           </div>
         ) : (
-          /* Clean Tabular List View */
-          <div className="divide-y divide-black/[0.05] max-h-80 overflow-y-auto pr-1">
+          <div className="divide-y divide-black/[0.05] max-h-72 overflow-y-auto pr-1">
             {slices.map((s) => (
-              <div key={s.id} className="flex items-center justify-between py-2.5">
+              <div key={s.id} className="flex items-center justify-between py-2">
                 <div className="min-w-0 pr-2">
                   <div className="text-[12px] font-medium text-[#1D1D1F] truncate">{s.label}</div>
                   <div className="text-[11px] text-[#86868B] truncate">
@@ -561,136 +1072,6 @@ export const MultiDimensionBreakdownCard: React.FC<{
           </div>
         )}
       </div>
-
-      {/* Always-Visible Compact Region Summary Footer */}
-      <div className="border-t border-black/[0.06] pt-3">
-        <div className="text-[11px] font-medium text-[#86868B] mb-1.5">Foundry Region 全景成本汇总（网关 + 云端直连）</div>
-        <div className="space-y-1">
-          {pulse.by_region.map((r) => (
-            <div key={r.region} className="flex items-center justify-between text-[11px] font-mono-tabular">
-              <span className="text-[#515154]">
-                {r.region} <span className="text-[#86868B]">(直连 {r.direct_calls ?? 0} / 网关 {r.gateway_calls ?? r.calls})</span>
-              </span>
-              <span className="font-semibold text-[#1D1D1F]">
-                {r.calls} calls · {formatNumber(r.tokens ?? 0)} tok · {formatUsd(r.cost_usd)}
-              </span>
-            </div>
-          ))}
-        </div>
-      </div>
-    </div>
-  );
-};
-
-/**
- * 3. 4D Token Breakdown Card with Summary Bar <-> Per-Model Stacked Column/Bar Switcher
- */
-export const Model4DBreakdownCard: React.FC<{
-  window24h: PulseSummary["window_24h"];
-  byModel: ModelBreakdownRow[];
-}> = ({ window24h: w, byModel }) => {
-  const [mode, setMode] = useState<"summary" | "models">("summary");
-  const total4d = Math.max(1, w.uncached_input_tokens + w.cache_read_tokens + w.cache_write_tokens + w.output_tokens);
-
-  return (
-    <div className="apple-card p-6 space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
-            4D Token 缓存与模型计费结构拆解
-            <HelpTip
-              term="四维 (4D) Token 全量统计"
-              what="合并统计所选通道的 Uncached Input（原价）、Cache Read（享约 90% 折扣）、Cache Write（构建写）与 Output（含推理）。"
-            />
-          </h3>
-          <p className="text-[12px] text-[#86868B]">可切换查看全局四维比例或各模型的四维堆叠柱状对比</p>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <span className="text-[12px] font-mono-tabular text-[#515154]">Total {formatNumber(w.total_tokens)} tokens</span>
-          <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[11px]">
-            <button
-              type="button"
-              onClick={() => setMode("summary")}
-              className={`rounded-lg px-2.5 py-1 font-medium ${mode === "summary" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"}`}
-            >
-              全局比例
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode("models")}
-              className={`rounded-lg px-2.5 py-1 font-medium ${mode === "models" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"}`}
-            >
-              按模型柱状图
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {mode === "summary" ? (
-        <>
-          <div className="flex h-3.5 w-full overflow-hidden rounded-full bg-[#F5F5F7]">
-            <div style={{ width: `${(w.uncached_input_tokens / total4d) * 100}%` }} className="bg-[#1D1D1F] transition-all" title="Uncached Input" />
-            <div style={{ width: `${(w.cache_read_tokens / total4d) * 100}%` }} className="bg-indigo-500 transition-all" title="Cache Read" />
-            <div style={{ width: `${(w.cache_write_tokens / total4d) * 100}%` }} className="bg-amber-500 transition-all" title="Cache Write" />
-            <div style={{ width: `${(w.output_tokens / total4d) * 100}%` }} className="bg-[#0071E3] transition-all" title="Output" />
-          </div>
-
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-            <div className="rounded-xl bg-[#F5F5F7]/70 p-3">
-              <div className="flex items-center gap-1.5 text-[11px] text-[#86868B]">
-                <span className="h-2 w-2 rounded-full bg-[#1D1D1F]" /> Uncached Input (原价)
-              </div>
-              <div className="mt-1 text-[16px] font-semibold font-mono-tabular">{formatNumber(w.uncached_input_tokens)}</div>
-            </div>
-            <div className="rounded-xl bg-[#F5F5F7]/70 p-3">
-              <div className="flex items-center gap-1.5 text-[11px] text-[#86868B]">
-                <span className="h-2 w-2 rounded-full bg-indigo-500" /> Cache Read (省 ~90%)
-              </div>
-              <div className="mt-1 text-[16px] font-semibold font-mono-tabular text-indigo-600">{formatNumber(w.cache_read_tokens)}</div>
-            </div>
-            <div className="rounded-xl bg-[#F5F5F7]/70 p-3">
-              <div className="flex items-center gap-1.5 text-[11px] text-[#86868B]">
-                <span className="h-2 w-2 rounded-full bg-amber-500" /> Cache Write (构建写)
-              </div>
-              <div className="mt-1 text-[16px] font-semibold font-mono-tabular">{formatNumber(w.cache_write_tokens)}</div>
-            </div>
-            <div className="rounded-xl bg-[#F5F5F7]/70 p-3">
-              <div className="flex items-center gap-1.5 text-[11px] text-[#86868B]">
-                <span className="h-2 w-2 rounded-full bg-[#0071E3]" /> Output + Reasoning
-              </div>
-              <div className="mt-1 text-[16px] font-semibold font-mono-tabular">{formatNumber(w.output_tokens)}</div>
-            </div>
-          </div>
-        </>
-      ) : (
-        <div className="space-y-3 pt-1">
-          {byModel.length === 0 ? (
-            <div className="text-[12px] text-[#86868B]">暂无模型级分拆记录。</div>
-          ) : (
-            (() => {
-              const maxModTok = Math.max(...byModel.map((m) => m.total_tokens), 1);
-              return byModel.map((m) => (
-                <div key={m.model_name} className="space-y-1">
-                  <div className="flex flex-wrap items-center justify-between text-[12px]">
-                    <span className="font-semibold text-[#1D1D1F]">{m.model_name}</span>
-                    <span className="font-mono-tabular text-[11px] text-[#515154]">
-                      In {formatNumber(m.uncached_input_tokens)} · CacheRead {formatNumber(m.cache_read_tokens)} · Out {formatNumber(m.output_tokens)} ·{" "}
-                      <strong>{formatUsd(m.cost_usd)}</strong>
-                    </span>
-                  </div>
-                  <div className="flex h-3 w-full overflow-hidden rounded-full bg-[#F5F5F7]">
-                    <div style={{ width: `${(m.uncached_input_tokens / maxModTok) * 100}%` }} className="bg-[#1D1D1F]" title="Uncached Input" />
-                    <div style={{ width: `${(m.cache_read_tokens / maxModTok) * 100}%` }} className="bg-indigo-500" title="Cache Read" />
-                    <div style={{ width: `${(m.cache_write_tokens / maxModTok) * 100}%` }} className="bg-amber-500" title="Cache Write" />
-                    <div style={{ width: `${(m.output_tokens / maxModTok) * 100}%` }} className="bg-[#0071E3]" title="Output" />
-                  </div>
-                </div>
-              ));
-            })()
-          )}
-        </div>
-      )}
     </div>
   );
 };

@@ -1,6 +1,7 @@
 export type SecurityMode = "entra_rbac" | "key_vault" | "auto_rotation";
 export type WorkspaceMode = "azure_live" | "demo_sandbox";
 export type PathFilter = "all" | "direct" | "builtin" | "external";
+export type TimeWindowHours = 1 | 6 | 24 | 168;
 export type TabId =
   | "pulse"
   | "studio"
@@ -40,9 +41,12 @@ export interface Watermark {
   rpm_utilization_pct: number;
   throttled_429_count: number;
   avg_ttft_ms: number;
+  window_calls?: number;
+  window_tokens?: number;
 }
 
 export interface ThreePathSources {
+  all_combined?: { calls: number; tokens: number; cost_usd: number };
   builtin_gateway: { calls: number; tokens: number; cost_usd: number };
   external_gateways: { calls: number; tokens: number; cost_usd: number };
   azure_monitor_direct: {
@@ -58,6 +62,7 @@ export interface ThreePathSources {
       deployment_name: string;
       model_name: string;
       calls: number;
+      uncached_input_tokens?: number;
       prompt_tokens: number;
       cache_read_tokens: number;
       output_tokens: number;
@@ -85,6 +90,7 @@ export interface DaemonStatus {
 }
 
 export interface TimeSeriesBucket {
+  bucket_iso?: string;
   hour_key: string;
   label: string;
   direct_calls: number;
@@ -101,15 +107,74 @@ export interface TimeSeriesBucket {
   total_cost_usd: number;
 }
 
+export interface TimeSeriesMeta {
+  window_hours: number;
+  step_minutes: number;
+  bucket_count: number;
+  peak_tokens: number;
+  peak_tokens_iso?: string | null;
+  peak_cost_usd: number;
+  peak_cost_iso?: string | null;
+  peak_calls: number;
+  peak_calls_iso?: string | null;
+  avg_tokens_per_bucket: number;
+  avg_cost_per_bucket: number;
+  avg_calls_per_bucket: number;
+}
+
+export interface ModelRateMeta {
+  input_per_1m: number;
+  cache_read_per_1m: number;
+  cache_write_per_1m: number;
+  output_per_1m: number;
+  rate_source: "catalog" | "custom" | "family_ref" | "fallback_estimate";
+}
+
 export interface ModelBreakdownRow {
   model_name: string;
+  deployments?: string[];
+  paths?: Array<"direct" | "builtin" | "external">;
   calls: number;
+  zero_token_calls?: number;
   uncached_input_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
   output_tokens: number;
+  reasoning_tokens?: number;
   total_tokens: number;
+  input_cost_usd?: number;
+  cache_read_cost_usd?: number;
+  cache_write_cost_usd?: number;
+  output_cost_usd?: number;
   cost_usd: number;
+  baseline_cost_usd?: number;
+  cache_savings_usd?: number;
+  rates?: ModelRateMeta;
+}
+
+export interface DirectLedgerBucket {
+  bucket_id: string;
+  bucket_timestamp: string;
+  region: string;
+  resource_name: string;
+  deployment_name: string;
+  model_name: string;
+  requests_count: number;
+  uncached_input_tokens: number;
+  prompt_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  input_cost_usd: number;
+  cache_read_cost_usd: number;
+  output_cost_usd: number;
+  cost_usd: number;
+  baseline_cost_usd: number;
+  cache_savings_usd: number;
+  input_rate_per_1m: number;
+  cache_read_rate_per_1m: number;
+  output_rate_per_1m: number;
+  rate_source: string;
 }
 
 export interface CloudAccount {
@@ -145,6 +210,7 @@ export interface CloudAccount {
 export interface PulseSummary {
   workspace_mode?: WorkspaceMode;
   path_filter?: PathFilter;
+  window_hours?: number;
   cache_meta?: CacheMeta;
   daemon?: DaemonStatus;
   three_path_sources?: ThreePathSources;
@@ -196,6 +262,7 @@ export interface PulseSummary {
     cost_usd: number;
   }>;
   timeseries_24h?: TimeSeriesBucket[];
+  timeseries_meta?: TimeSeriesMeta;
   watermarks: Watermark[];
 }
 

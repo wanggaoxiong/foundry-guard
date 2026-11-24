@@ -1,19 +1,25 @@
 import React, { useState } from "react";
 import { AlertTriangle, Bell, Copy, Check, Play, ShieldBan, Sliders, X } from "lucide-react";
 import { apiFetch, formatNumber, formatUsd } from "../lib/api";
-import type { LedgerEntry, Principal } from "../types/api";
+import type { DirectLedgerBucket, LedgerEntry, Principal } from "../types/api";
 import { ActionButton, HelpTip, ModuleGuideBanner } from "./ActionPrimitives";
+import { formatBucketClock } from "./AnalyticsCharts";
 
 export const LiveLedgerView: React.FC<{
   entries: LedgerEntry[];
+  directBuckets?: DirectLedgerBucket[];
   pricing: Record<string, { input_per_1m: number; cache_read_per_1m: number; cache_write_per_1m: number; output_per_1m: number }>;
   principals: Principal[];
   onRefreshLedger: () => Promise<void>;
-}> = ({ entries, pricing, principals, onRefreshLedger }) => {
+}> = ({ entries, directBuckets = [], pricing, principals, onRefreshLedger }) => {
   const [selected, setSelected] = useState<LedgerEntry | null>(null);
+  const [ledgerSource, setLedgerSource] = useState<"gateway" | "direct">(() =>
+    directBuckets.length > 0 && entries.length === 0 ? "direct" : "gateway"
+  );
   const [filterRegion, setFilterRegion] = useState("");
 
   const filtered = entries.filter((e) => !filterRegion || e.region === filterRegion);
+  const filteredDirect = directBuckets.filter((b) => !filterRegion || b.region === filterRegion);
 
   const simulateNormalCall = async () => {
     await apiFetch("/api/v1/ledger/simulate?scenario=normal", { method: "POST" });
@@ -50,8 +56,28 @@ export const LiveLedgerView: React.FC<{
 
       {/* Top Filter & Live Verification Bar */}
       <div className="apple-card p-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <span className="text-[13px] font-semibold text-[#1D1D1F]">5W1H 全链路调用账本</span>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="inline-flex rounded-xl bg-[#F5F5F7] p-1 text-[12px]">
+            <button
+              type="button"
+              onClick={() => setLedgerSource("gateway")}
+              className={`rounded-lg px-3 py-1 font-medium transition ${
+                ledgerSource === "gateway" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"
+              }`}
+            >
+              受控网关逐笔 5W1H ({entries.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setLedgerSource("direct")}
+              className={`rounded-lg px-3 py-1 font-medium transition ${
+                ledgerSource === "direct" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"
+              }`}
+            >
+              云端直连 15m 聚合桶 ({directBuckets.length})
+            </button>
+          </div>
+
           <select
             value={filterRegion}
             onChange={(e) => setFilterRegion(e.target.value)}
@@ -87,7 +113,71 @@ export const LiveLedgerView: React.FC<{
         </div>
       </div>
 
-      {/* Minimalist High-Density Ledger Table */}
+      {/* Minimalist High-Density Ledger Table (Gateway 5W1H vs Direct Cloud 15m Buckets) */}
+      {ledgerSource === "direct" ? (
+        <div className="apple-card overflow-hidden">
+          <div className="border-b border-black/[0.05] bg-emerald-50/50 px-4 py-2.5 text-[11px] text-emerald-900">
+            以下为通过 <strong>Azure Monitor</strong> 零侵入捕获的真实云端直连 15 分钟聚合流水（如未走网关的原生 Codex / SDK）。因未经过网关代理，仅记录资源与模型级四维用量；接入内置网关（`:8787/v1`）即可解锁具体调用人与客户端 IP 级 5W1H 审计。
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-[12px]">
+              <thead>
+                <tr className="border-b border-black/[0.06] bg-[#F5F5F7]/70 text-[11px] uppercase tracking-wider text-[#86868B]">
+                  <th className="px-4 py-3">时段 (本地时间)</th>
+                  <th className="px-4 py-3">Foundry 资源 & Region</th>
+                  <th className="px-4 py-3">部署 / 模型</th>
+                  <th className="px-4 py-3 text-right">调用次数</th>
+                  <th className="px-4 py-3 text-right">Input (未命中)</th>
+                  <th className="px-4 py-3 text-right">Cache Read</th>
+                  <th className="px-4 py-3 text-right">Output 输出</th>
+                  <th className="px-4 py-3 text-right">实付总额 & 参考单价</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-black/[0.05]">
+                {filteredDirect.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="px-4 py-8 text-center text-[#86868B]">
+                      当前暂无 Azure Monitor 云端直连聚合流水记录。
+                    </td>
+                  </tr>
+                ) : (
+                  filteredDirect.map((b) => (
+                    <tr key={b.bucket_id} className="hover:bg-[#F5F5F7]/60">
+                      <td className="px-4 py-3 font-mono-tabular text-[#515154]">
+                        {formatBucketClock(b.bucket_timestamp, b.bucket_timestamp.slice(11, 16), true, true)}
+                      </td>
+                      <td className="px-4 py-3 font-mono-tabular">
+                        <span className="font-medium text-[#1D1D1F]">{b.resource_name}</span>
+                        <span className="ml-1.5 rounded bg-[#F5F5F7] px-1.5 py-0.5 text-[10px] text-[#515154]">{b.region}</span>
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="font-semibold text-[#1D1D1F]">{b.deployment_name}</div>
+                        <div className="text-[10px] text-[#86868B] font-mono-tabular">{b.model_name}</div>
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono-tabular font-semibold">{b.requests_count}</td>
+                      <td className="px-4 py-3 text-right font-mono-tabular">
+                        <div>{formatNumber(b.uncached_input_tokens)}</div>
+                        <div className="text-[10px] text-[#86868B]">{formatUsd(b.input_cost_usd)} @ ${b.input_rate_per_1m}/M</div>
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono-tabular">
+                        <div className="text-indigo-600">{formatNumber(b.cache_read_tokens)}</div>
+                        <div className="text-[10px] text-[#86868B]">{formatUsd(b.cache_read_cost_usd)} @ ${b.cache_read_rate_per_1m}/M</div>
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono-tabular">
+                        <div className="text-[#0071E3]">{formatNumber(b.output_tokens)}</div>
+                        <div className="text-[10px] text-[#86868B]">{formatUsd(b.output_cost_usd)} @ ${b.output_rate_per_1m}/M</div>
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono-tabular font-semibold text-[#1D1D1F]">
+                        {formatUsd(b.cost_usd)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : (
       <div className="apple-card overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left text-[12px]">
@@ -160,6 +250,7 @@ export const LiveLedgerView: React.FC<{
           </table>
         </div>
       </div>
+      )}
 
       {/* Apple Slide-Over Request Inspector Drawer */}
       {selected && (

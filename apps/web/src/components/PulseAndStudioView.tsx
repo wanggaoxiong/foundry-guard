@@ -2,15 +2,15 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   ArrowUpRight,
   CheckCircle2,
+  Clock,
   Cloud,
   Cpu,
+  Globe,
   HardDrive,
   Laptop,
-  Layers,
   LayoutGrid,
   Plus,
   Search,
-  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Table as TableIcon,
@@ -25,6 +25,7 @@ import type {
   QuotaCell,
   SecurityMode,
   TabId,
+  TimeWindowHours,
   Watermark,
 } from "../types/api";
 import { ActionButton, FreshnessBadge, HelpTip, ModuleGuideBanner } from "./ActionPrimitives";
@@ -33,12 +34,25 @@ import { Model4DBreakdownCard, MultiDimensionBreakdownCard, TrendTimeSeriesCard 
 export const PulseView: React.FC<{
   pulse: PulseSummary;
   pathFilter: PathFilter;
+  windowHours: TimeWindowHours;
   onChangePathFilter: (pf: PathFilter) => void;
+  onChangeWindowHours: (wh: TimeWindowHours) => void;
   onRefreshPulse: () => Promise<void>;
   onForceCloudSync: () => Promise<void>;
   onNavigateTab: (tab: TabId) => void;
-}> = ({ pulse, pathFilter, onChangePathFilter, onRefreshPulse, onForceCloudSync, onNavigateTab }) => {
+}> = ({
+  pulse,
+  pathFilter,
+  windowHours,
+  onChangePathFilter,
+  onChangeWindowHours,
+  onRefreshPulse,
+  onForceCloudSync,
+  onNavigateTab,
+}) => {
   const [domain, setDomain] = useState<"cloud" | "local">("cloud");
+  const [useLocalTz, setUseLocalTz] = useState<boolean>(true);
+  const [showIdleWatermarks, setShowIdleWatermarks] = useState<boolean>(false);
   const [localEdge, setLocalEdge] = useState<LocalEdgeMetrics | null>(null);
 
   useEffect(() => {
@@ -53,6 +67,7 @@ export const PulseView: React.FC<{
   };
 
   const w = pulse.window_24h;
+  const s = pulse.three_path_sources;
 
   const handleQuickFix = async (resourceId: string, action: string) => {
     if (action === "enable_diagnostics") {
@@ -71,69 +86,195 @@ export const PulseView: React.FC<{
     await onRefreshPulse();
   };
 
+  const syncAllCloudAndMonitor = async () => {
+    await apiFetch(`/api/v1/telemetry/sync-cloud-monitor?window_hours=${windowHours}`, { method: "POST" });
+    await onForceCloudSync();
+  };
+
+  const activeWatermarks = useMemo(
+    () => pulse.watermarks.filter((wm) => wm.live_tpm > 0 || (wm.window_calls || 0) > 0),
+    [pulse.watermarks]
+  );
+  const idleWatermarks = useMemo(
+    () => pulse.watermarks.filter((wm) => wm.live_tpm <= 0 && (wm.window_calls || 0) <= 0),
+    [pulse.watermarks]
+  );
+  const visibleWatermarks = showIdleWatermarks || activeWatermarks.length === 0
+    ? (activeWatermarks.length === 0 && !showIdleWatermarks ? pulse.watermarks.slice(0, 6) : pulse.watermarks)
+    : activeWatermarks;
+
+  const allCombined = s?.all_combined || {
+    calls:
+      (s?.azure_monitor_direct.calls || 0) +
+      (s?.builtin_gateway.calls || 0) +
+      (s?.external_gateways.calls || 0),
+    tokens:
+      (s?.azure_monitor_direct.total_tokens || 0) +
+      (s?.builtin_gateway.tokens || 0) +
+      (s?.external_gateways.tokens || 0),
+    cost_usd:
+      (s?.azure_monitor_direct.cost_usd || 0) +
+      (s?.builtin_gateway.cost_usd || 0) +
+      (s?.external_gateways.cost_usd || 0),
+  };
+
+  const pathCards: Array<{
+    id: PathFilter;
+    badge: string;
+    title: string;
+    subtitle: string;
+    calls: number;
+    tokens: number;
+    cost: number;
+    accentRing: string;
+    dotCls: string;
+  }> = [
+    {
+      id: "all",
+      badge: "全局去重合算",
+      title: "全景合流 (3 路总览)",
+      subtitle: "直连旁路 + 内置网关 + 远端网关",
+      calls: allCombined.calls,
+      tokens: allCombined.tokens,
+      cost: allCombined.cost_usd,
+      accentRing: "ring-2 ring-[#1D1D1F] bg-white shadow-sm",
+      dotCls: "bg-[#1D1D1F]",
+    },
+    {
+      id: "direct",
+      badge: "零侵入旁路",
+      title: "路径 1 · 云端直连",
+      subtitle: "Azure Monitor 捕获原生 Codex/SDK",
+      calls: s?.azure_monitor_direct.calls || 0,
+      tokens: s?.azure_monitor_direct.total_tokens || 0,
+      cost: s?.azure_monitor_direct.cost_usd || 0,
+      accentRing: "ring-2 ring-emerald-600 bg-white shadow-sm",
+      dotCls: "bg-emerald-500",
+    },
+    {
+      id: "builtin",
+      badge: "毫秒级 5W1H",
+      title: "路径 2 · 内置网关 (:8787)",
+      subtitle: "逐笔身份归因 · 四维缓存与秒级熔断",
+      calls: s?.builtin_gateway.calls || 0,
+      tokens: s?.builtin_gateway.tokens || 0,
+      cost: s?.builtin_gateway.cost_usd || 0,
+      accentRing: "ring-2 ring-[#0071E3] bg-white shadow-sm",
+      dotCls: "bg-[#0071E3]",
+    },
+    {
+      id: "external",
+      badge: "Pull + Webhook",
+      title: "路径 3 · 远端独立网关",
+      subtitle: "LiteLLM / NewAPI 跨机集群归集",
+      calls: s?.external_gateways.calls || 0,
+      tokens: s?.external_gateways.tokens || 0,
+      cost: s?.external_gateways.cost_usd || 0,
+      accentRing: "ring-2 ring-amber-500 bg-white shadow-sm",
+      dotCls: "bg-amber-500",
+    },
+  ];
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <ModuleGuideBanner
-        storageKey="pulse_overview"
-        title="双域态势监控大盘 (Cloud Foundry & Local Edge)"
-        summary="云端看账单、4D 缓存省费与防盗刷水位；本机看 Apple Silicon 算力负载、零成本折算与隐私合规"
+        storageKey="pulse_overview_v36"
+        title="双域态势监控大盘"
+        summary="点击下方任一路径卡片即可全局联动下方趋势标尺、模型 4D 单价明细、归因饼图与配额水位"
         steps={[
-          { label: "① 实时账单 vs 5m 拓扑缓存", detail: "调用流水、RPM/TPM 与拦截数据毫秒级实时更新；云端资源拓扑默认 5 分钟缓存免卡顿。" },
-          { label: "② 四维 Token 精准算费", detail: "自动拆分未命中输入、缓存读取（通常享 90% 折扣）、缓存写入与推理输出，防糊涂账。" },
-          { label: "③ 云端与本机独立视角", detail: "点击下方分段开关可随时在「微软云 Foundry 大盘」与「本机 Local Edge 大盘」间切换。" },
+          { label: "① 点击路径卡全局联动", detail: "选中「仅云端直连 / 仅内置网关 / 仅远端网关」后，下方所有数字、告警与图表 100% 严格按该路径过滤。" },
+          { label: "② 透明 4D 单价与算式", detail: "模型明细表直接列出 Input / Cache Read / Write / Output 用量与 $/1M 单价，点击任意行可核验公式并改价。" },
+          { label: "③ 资产基线与流量解耦", detail: "静态 Foundry 资源安全评分独立展示在顶栏，不再与动态流量指标混排。" },
         ]}
       />
 
-      {/* Dual-Domain Dashboard Switcher + SWR Freshness Bar */}
-      <div className="apple-card px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1.5 rounded-xl bg-[#F5F5F7] p-1 text-[12px]">
-          <button
-            type="button"
-            onClick={() => setDomain("cloud")}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-medium transition ${
-              domain === "cloud" ? "bg-white text-[#1D1D1F] shadow-xs" : "text-[#515154] hover:text-[#1D1D1F]"
-            }`}
-          >
-            <Cloud className="h-3.5 w-3.5 text-[#0071E3]" /> 云端 Azure Foundry 大盘
-          </button>
-          <button
-            type="button"
-            onClick={() => setDomain("local")}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-medium transition ${
-              domain === "local" ? "bg-white text-[#1D1D1F] shadow-xs" : "text-[#515154] hover:text-[#1D1D1F]"
-            }`}
-          >
-            <Laptop className="h-3.5 w-3.5 text-emerald-600" /> 本机 Local Edge 算力大盘
-          </button>
+      {/* Top Control Bar: Domain Switch + Static Asset Posture Pill + Time Window + Local TZ + Single Sync Button */}
+      <div className="apple-card px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex items-center gap-1 rounded-xl bg-[#F5F5F7] p-1 text-[12px]">
+            <button
+              type="button"
+              onClick={() => setDomain("cloud")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+                domain === "cloud" ? "bg-white text-[#1D1D1F] shadow-xs" : "text-[#515154] hover:text-[#1D1D1F]"
+              }`}
+            >
+              <Cloud className="h-3.5 w-3.5 text-[#0071E3]" /> 云端 Foundry
+            </button>
+            <button
+              type="button"
+              onClick={() => setDomain("local")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+                domain === "local" ? "bg-white text-[#1D1D1F] shadow-xs" : "text-[#515154] hover:text-[#1D1D1F]"
+              }`}
+            >
+              <Laptop className="h-3.5 w-3.5 text-emerald-600" /> 本机 Local Edge
+            </button>
+          </div>
+
+          {/* Static Asset Security Posture Badge (Cleanly decoupled from dynamic path filters!) */}
+          {domain === "cloud" && (
+            <div
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium ${
+                pulse.security_findings.length === 0
+                  ? "bg-emerald-500/10 text-emerald-800"
+                  : "bg-amber-500/15 text-amber-800"
+              }`}
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              <span>资产安全基线 {pulse.security_score}/100</span>
+              <span className="opacity-75">
+                · {pulse.security_findings.length === 0 ? "已加固" : `${pulse.security_findings.length} 项待收敛`}
+              </span>
+              <HelpTip
+                term="静态资产安全基线（独立于流量路径）"
+                what="评估纳管 Foundry 资源是否已开启 Diagnostic 审计日志、是否禁用静态明文 Key (disableLocalAuth=true)。此项为资源配置属性，不随流量路径切换变化。"
+              />
+            </div>
+          )}
         </div>
 
         {domain === "cloud" ? (
           <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[11px]">
+            {/* Global Time Window Switcher */}
+            <div className="inline-flex items-center rounded-xl bg-[#F5F5F7] p-0.5 text-[11px]">
+              <Clock className="h-3 w-3 text-[#86868B] ml-2 mr-1" />
               {(
                 [
-                  ["all", "全景合流 (3路)"],
-                  ["direct", "仅云端直连"],
-                  ["builtin", "仅内置网关"],
-                  ["external", "仅远端网关"],
+                  [1, "1h"],
+                  [6, "6h"],
+                  [24, "24h"],
+                  [168, "7d"],
                 ] as const
-              ).map(([pf, lbl]) => (
+              ).map(([wh, lbl]) => (
                 <button
-                  key={pf}
+                  key={wh}
                   type="button"
-                  onClick={() => onChangePathFilter(pf)}
-                  className={`rounded-lg px-2.5 py-1 font-medium transition ${
-                    pathFilter === pf ? "bg-[#1D1D1F] text-white shadow-2xs" : "text-[#515154] hover:text-[#1D1D1F]"
+                  onClick={() => onChangeWindowHours(wh)}
+                  className={`rounded-lg px-2 py-1 font-mono-tabular font-medium transition ${
+                    windowHours === wh ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154] hover:text-[#1D1D1F]"
                   }`}
                 >
                   {lbl}
                 </button>
               ))}
             </div>
+
+            {/* Local Timezone <-> UTC Toggle */}
+            <button
+              type="button"
+              onClick={() => setUseLocalTz((v) => !v)}
+              title="切换时间轴显示为本地时区或 UTC 标准时间"
+              className="inline-flex items-center gap-1 rounded-xl bg-[#F5F5F7] px-2.5 py-1.5 text-[11px] font-medium text-[#515154] hover:text-[#1D1D1F]"
+            >
+              <Globe className="h-3 w-3 text-[#0071E3]" />
+              {useLocalTz ? "本地时区" : "UTC"}
+            </button>
+
             <FreshnessBadge
               cacheMeta={pulse.cache_meta}
-              provenanceLabel="拓扑 5m 缓存 · 账本实时"
-              onForceSync={onForceCloudSync}
+              provenanceLabel="遥测与拓扑同步"
+              onForceSync={syncAllCloudAndMonitor}
             />
           </div>
         ) : (
@@ -150,96 +291,11 @@ export const PulseView: React.FC<{
 
       {domain === "cloud" ? (
         <>
-          {/* Cloud Top 4 Minimalist Metric Cards */}
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <div className="apple-card p-5">
-              <div className="flex items-center justify-between text-[12px] font-medium text-[#86868B]">
-                <span>
-                  Security Posture · 安全评分
-                  <HelpTip
-                    term="云端安全态势评分"
-                    what="评估所有纳管 Azure Foundry 资源是否已开启 Diagnostic 审计日志、是否禁用静态明文 Key (disableLocalAuth=true)。"
-                    basis="满分 100 分；未开日志扣 8 分/资源，保留明文静态 Key 扣 4 分/资源。"
-                  />
-                </span>
-                <ShieldCheck className="h-4 w-4 text-emerald-600" />
-              </div>
-              <div className="mt-2 flex items-baseline gap-2">
-                <span className="text-3xl font-semibold tracking-tight font-mono-tabular text-[#1D1D1F]">
-                  {pulse.security_score}
-                </span>
-                <span className="text-[12px] text-[#86868B]">/ 100</span>
-              </div>
-              <p className="mt-2 text-[12px] text-[#515154]">
-                {pulse.security_findings.length === 0 ? "全部 Foundry 资源均已加固" : `${pulse.security_findings.length} 项安全基线可一键收敛`}
-              </p>
-            </div>
-
-            <div className="apple-card p-5">
-              <div className="flex items-center justify-between text-[12px] font-medium text-[#86868B]">
-                <span>
-                  24h Real Spend · 实付费用
-                  <HelpTip
-                    term="24h 实付账单与缓存节省"
-                    what="扣除 Prompt Caching 命中折扣后的真实预估账单，划线数字为未命中缓存时的原价基准。"
-                    basis="依据模型单价表 × 过去 24 小时网关记录的四维 Token 用量实时汇总。"
-                  />
-                </span>
-                <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-600 font-mono-tabular">
-                  省 {formatUsd(w.cache_savings_usd)}
-                </span>
-              </div>
-              <div className="mt-2 flex items-baseline gap-2">
-                <span className="text-3xl font-semibold tracking-tight font-mono-tabular text-[#1D1D1F]">
-                  {formatUsd(w.total_cost_usd)}
-                </span>
-                <span className="text-[12px] line-through text-[#86868B] font-mono-tabular">
-                  {formatUsd(w.baseline_cost_usd)}
-                </span>
-              </div>
-              <p className="mt-2 text-[12px] text-[#515154]">
-                Prompt 缓存读取命中率 <span className="font-mono-tabular font-semibold text-[#1D1D1F]">{w.cache_hit_rate_pct}%</span>
-              </p>
-            </div>
-
-            <div className="apple-card p-5">
-              <div className="flex items-center justify-between text-[12px] font-medium text-[#86868B]">
-                <span>Total Volume · 四维总吞吐</span>
-                <Layers className="h-4 w-4 text-[#0071E3]" />
-              </div>
-              <div className="mt-2 flex items-baseline gap-2">
-                <span className="text-3xl font-semibold tracking-tight font-mono-tabular text-[#1D1D1F]">
-                  {formatNumber(w.total_tokens)}
-                </span>
-                <span className="text-[12px] text-[#86868B] font-mono-tabular">{w.total_requests} reqs</span>
-              </div>
-              <p className="mt-2 text-[12px] text-[#515154]">
-                含推理思考 <span className="font-mono-tabular font-medium">{formatNumber(w.reasoning_tokens)}</span> tokens
-              </p>
-            </div>
-
-            <div className="apple-card p-5">
-              <div className="flex items-center justify-between text-[12px] font-medium text-[#86868B]">
-                <span>Active Defense · 拦截与告警</span>
-                <ShieldAlert className={`h-4 w-4 ${w.blocked_or_error_count > 0 ? "text-amber-500" : "text-emerald-600"}`} />
-              </div>
-              <div className="mt-2 flex items-baseline gap-2">
-                <span className="text-3xl font-semibold tracking-tight font-mono-tabular text-[#1D1D1F]">
-                  {w.blocked_or_error_count}
-                </span>
-                <span className="text-[12px] text-[#86868B]">次越权/异常阻断</span>
-              </div>
-              <p className="mt-2 text-[12px] text-[#515154]">
-                24h 触发多通道安全告警 <span className="font-mono-tabular font-semibold">{w.alerts_triggered}</span> 次
-              </p>
-            </div>
-          </div>
-
-          {/* Actionable Posture Banner */}
+          {/* Actionable Posture Banner (Only appears if unhardened resources exist) */}
           {pulse.security_findings.length > 0 && (
-            <div className="apple-card p-4 border-l-4 border-l-amber-500 flex flex-col gap-2.5">
+            <div className="apple-card p-4 border-l-4 border-l-amber-500 flex flex-col gap-2">
               <div className="text-[12px] font-semibold uppercase tracking-wider text-amber-700">
-                待加固基线建议 · One-Click Remediation
+                待加固资产基线建议 · One-Click Remediation
               </div>
               <div className="divide-y divide-black/[0.05]">
                 {pulse.security_findings.map((f) => (
@@ -250,11 +306,6 @@ export const PulseView: React.FC<{
                       label="一键收敛加固"
                       busyLabel="正在加固..."
                       doneLabel="已加固"
-                      actionHint={
-                        f.action === "enable_diagnostics"
-                          ? "开启该 Foundry 资源的 Diagnostic Settings 调用审计基线"
-                          : "将该资源切换至 Entra ID RBAC 免密模式并设置 disableLocalAuth=true"
-                      }
                       onClick={() => handleQuickFix(f.resource_id, f.action)}
                     />
                   </div>
@@ -263,165 +314,152 @@ export const PulseView: React.FC<{
             </div>
           )}
 
-          {/* 3-Path Omni-Telemetry Strip (Direct Cloud + Built-in :8787 + Remote LiteLLM/NewAPI) */}
-          {pulse.three_path_sources && (
-            <div className="apple-card p-6 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
-                    三路全景流量采集中心（直连云端 + 内置网关 + 远端 LiteLLM/NewAPI）
-                    <HelpTip
-                      term="为什么分三路采集？"
-                      what="1) 直连云端旁路：无需修改客户端配置（如你现有的 Codex -sts），自动从 Azure Monitor 拉取真实云端指标；2) 内置网关 (:8787/v1)：进程内毫秒级 5W1H 明细与秒级熔断；3) 远端网关：主动穿透内网轮询或 Webhook 接收远端 LiteLLM / NewAPI 日志。"
-                    />
-                  </h3>
-                  <p className="text-[12px] text-[#86868B]">无论客户端是直连微软云还是走本地/远端网关，消耗均无盲区呈现</p>
-                </div>
+          {/* LAYER 1: Interactive 3-Path Command Selector Cards (Single Source of Truth for Path Switching!) */}
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
+            {pathCards.map((pc) => {
+              const selected = pathFilter === pc.id;
+              return (
+                <button
+                  key={pc.id}
+                  type="button"
+                  onClick={() => onChangePathFilter(pc.id)}
+                  className={`text-left rounded-2xl p-4 transition-all border ${
+                    selected
+                      ? `${pc.accentRing} border-transparent`
+                      : "border-black/[0.06] bg-white/75 opacity-80 hover:opacity-100 hover:bg-white"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[#1D1D1F]">
+                      <span className={`h-2 w-2 rounded-full ${pc.dotCls}`} />
+                      {pc.title}
+                    </span>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                        selected ? "bg-[#1D1D1F] text-white" : "bg-[#F5F5F7] text-[#86868B]"
+                      }`}
+                    >
+                      {selected ? "当前聚焦" : pc.badge}
+                    </span>
+                  </div>
 
-                <ActionButton
-                  size="sm"
-                  variant="secondary"
-                  label="立即拉取 Azure Monitor 直连流量"
-                  busyLabel="拉取云端指标..."
-                  doneLabel="直连指标已同步"
-                  actionHint="向 Azure Monitor 查询所有纳管资源过去 24h 的真实直连调用次数与 Token 消耗（免改 ~/.codex 配置）"
-                  onClick={async () => {
-                    await apiFetch("/api/v1/telemetry/sync-cloud-monitor", { method: "POST" });
-                    await onRefreshPulse();
-                  }}
-                />
-              </div>
+                  <div className="mt-2.5 flex items-baseline justify-between gap-2 font-mono-tabular">
+                    <span className="text-2xl font-semibold tracking-tight text-[#1D1D1F]">
+                      {formatUsd(pc.cost)}
+                    </span>
+                    <span className="text-[12px] font-medium text-[#515154]">
+                      {pc.calls} calls · {formatNumber(pc.tokens)} tok
+                    </span>
+                  </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 text-[12px]">
-                <div className="rounded-2xl border border-emerald-500/20 bg-emerald-50/40 p-4 space-y-1">
-                  <div className="flex items-center justify-between text-[11px] font-medium text-emerald-800">
-                    <span>路径 1 · 直连微软云旁路 (Azure Monitor)</span>
-                    <span className="font-mono-tabular">零侵入</span>
-                  </div>
-                  <div className="text-xl font-semibold font-mono-tabular text-[#1D1D1F]">
-                    {pulse.three_path_sources.azure_monitor_direct.calls} calls · {formatNumber(pulse.three_path_sources.azure_monitor_direct.total_tokens)} tok
-                  </div>
-                  <div className="text-[11px] font-mono-tabular text-emerald-700">
-                    预估云端直连成本 {formatUsd(pulse.three_path_sources.azure_monitor_direct.cost_usd)}
-                  </div>
-                </div>
+                  <div className="mt-1.5 text-[11px] text-[#86868B] truncate">{pc.subtitle}</div>
+                </button>
+              );
+            })}
+          </div>
 
-                <div className="rounded-2xl border border-black/[0.06] bg-[#F5F5F7]/70 p-4 space-y-1">
-                  <div className="flex items-center justify-between text-[11px] font-medium text-[#515154]">
-                    <span>路径 2 · 内置受控网关 (:8787/v1)</span>
-                    <span className="font-mono-tabular">毫秒级 5W1H</span>
-                  </div>
-                  <div className="text-xl font-semibold font-mono-tabular text-[#1D1D1F]">
-                    {pulse.three_path_sources.builtin_gateway.calls} calls · {formatNumber(pulse.three_path_sources.builtin_gateway.tokens)} tok
-                  </div>
-                  <div className="text-[11px] font-mono-tabular text-[#515154]">
-                    网关实付 {formatUsd(pulse.three_path_sources.builtin_gateway.cost_usd)}
-                  </div>
-                </div>
-
-                <div className="rounded-2xl border border-black/[0.06] bg-[#F5F5F7]/70 p-4 space-y-1">
-                  <div className="flex items-center justify-between text-[11px] font-medium text-[#515154]">
-                    <span>路径 3 · 远端独立网关 (LiteLLM / NewAPI)</span>
-                    <span className="font-mono-tabular">Pull + Webhook</span>
-                  </div>
-                  <div className="text-xl font-semibold font-mono-tabular text-[#1D1D1F]">
-                    {pulse.three_path_sources.external_gateways.calls} calls · {formatNumber(pulse.three_path_sources.external_gateways.tokens)} tok
-                  </div>
-                  <div className="text-[11px] font-mono-tabular text-[#515154]">
-                    远端网关归集 {formatUsd(pulse.three_path_sources.external_gateways.cost_usd)}
-                  </div>
-                </div>
-              </div>
-
-              {pulse.three_path_sources.azure_monitor_direct.by_deployment.length > 0 && (
-                <div className="rounded-xl bg-[#F5F5F7]/60 p-3.5 space-y-2">
-                  <div className="text-[11px] font-semibold text-[#515154]">
-                    Azure Monitor 捕获到的真实云端模型调用明细（含未经过本机网关的 Codex / SDK 直连流量）
-                  </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 text-[12px] font-mono-tabular">
-                    {pulse.three_path_sources.azure_monitor_direct.by_deployment.map((d) => (
-                      <div
-                        key={`${d.resource_name}-${d.deployment_name}`}
-                        className="rounded-lg bg-white border border-black/[0.05] px-3 py-2 flex items-center justify-between"
-                      >
-                        <div className="truncate pr-2">
-                          <div className="font-sans font-semibold text-[#1D1D1F]">{d.deployment_name}</div>
-                          <div className="text-[10px] text-[#86868B]">{d.resource_name} ({d.region})</div>
-                        </div>
-                        <div className="text-right shrink-0">
-                          <div className="font-semibold text-[#0071E3]">{d.calls} calls · {formatNumber(d.total_tokens)}</div>
-                          <div className="text-[10px] text-emerald-700">{formatUsd(d.cost_usd)}</div>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* 24h Interactive 3-Path Trend Chart (Area Line <-> Stacked Bar) */}
+          {/* LAYER 2: Calibrated Time-Series Chart + Reference Summary Strip */}
           {pulse.timeseries_24h && pulse.timeseries_24h.length > 0 && (
-            <TrendTimeSeriesCard buckets={pulse.timeseries_24h} />
+            <TrendTimeSeriesCard
+              buckets={pulse.timeseries_24h}
+              meta={pulse.timeseries_meta}
+              window24h={w}
+              pathFilter={pathFilter}
+              useLocalTz={useLocalTz}
+            />
           )}
 
-          {/* 4D Cache Token Distribution & Per-Model Bar Chart */}
-          <Model4DBreakdownCard window24h={w} byModel={pulse.by_model || []} />
+          {/* LAYER 3: Transparent 4D Model Billing & Unit-Price Calibration Matrix */}
+          <Model4DBreakdownCard
+            window24h={w}
+            byModel={pulse.by_model || []}
+            pathFilter={pathFilter}
+            onRefreshPulse={onRefreshPulse}
+          />
 
-          {/* Live Region x Deployment TPM / RPM Watermarks + Multi-Dimension Donut/Bar/List Attribution */}
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-            <div className="apple-card p-6 lg:col-span-2">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
-                    已部署模型 TPM / RPM 实时限额水位
-                    <HelpTip
-                      term="TPM / RPM 滑动水位"
-                      what="对比每个模型部署在 Azure 上分配的容量上限与实时滑动窗口吞吐（自动合并网关与云端直连峰值），提前预警 429 限流。"
-                      basis="分母源自 Azure Deployment SKU Capacity；分子源自过去 15~30m 实测吞吐。"
-                    />
-                  </h3>
-                  <p className="text-[12px] text-[#86868B]">共纳管 {pulse.watermarks.length} 个云端模型部署</p>
-                </div>
-              </div>
-
-              <div className="mt-4 space-y-3.5 max-h-96 overflow-y-auto pr-1">
-                {pulse.watermarks.map((wm) => (
-                  <div key={wm.id} className="space-y-1.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
-                      <div className="flex items-center gap-2">
-                        <span className="rounded-md bg-[#F5F5F7] px-2 py-0.5 text-[11px] font-mono-tabular text-[#515154]">
-                          {wm.region} · {wm.resource_name}
-                        </span>
-                        <span className="font-medium text-[#1D1D1F]">{wm.deployment_name}</span>
-                        {wm.is_voice_brain === 1 && (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[10px] font-medium text-[#0071E3]">
-                            <Sparkles className="h-2.5 w-2.5" /> 自举大脑
-                          </span>
-                        )}
-                      </div>
-                      <div className="font-mono-tabular text-[11px] text-[#515154]">
-                        TPM {formatNumber(wm.live_tpm)} / {formatNumber(wm.allocated_tpm)} ({wm.tpm_utilization_pct}%) · RPM {wm.live_rpm}/{wm.allocated_rpm}
-                      </div>
-                    </div>
-                    <div className="h-2 w-full overflow-hidden rounded-full bg-[#F5F5F7]">
-                      <div
-                        style={{ width: `${Math.max(3, wm.tpm_utilization_pct)}%` }}
-                        className={`h-full rounded-full transition-all ${
-                          wm.tpm_utilization_pct >= 85
-                            ? "bg-red-500"
-                            : wm.tpm_utilization_pct >= 65
-                            ? "bg-amber-500"
-                            : "bg-emerald-500"
-                        }`}
-                      />
-                    </div>
-                  </div>
-                ))}
-              </div>
+          {/* LAYER 4: Dual-Column Attribution Donut/Bar + Active-First TPM/RPM Quota Watermarks */}
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+            <div className="lg:col-span-5">
+              <MultiDimensionBreakdownCard pulse={pulse} pathFilter={pathFilter} />
             </div>
 
-            <MultiDimensionBreakdownCard pulse={pulse} />
+            <div className="apple-card p-6 lg:col-span-7 flex flex-col justify-between">
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
+                      已部署模型 TPM / RPM 实时限额水位
+                      <HelpTip
+                        term="活跃优先的配额滑动水位"
+                        what="自动将有实际调用流量的模型置顶展示，空闲零流量部署默认折叠收纳，避免瀑布流干扰视线。"
+                        basis="分母源自 Azure Deployment SKU Capacity；分子严格按当前所选流量路径计算滑动窗口吞吐。"
+                      />
+                    </h3>
+                    <p className="text-[12px] text-[#86868B] mt-0.5">
+                      当前窗口活跃部署 <span className="font-mono-tabular font-semibold text-[#1D1D1F]">{activeWatermarks.length}</span> 个 · 共纳管 {pulse.watermarks.length} 个
+                    </p>
+                  </div>
+
+                  {idleWatermarks.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowIdleWatermarks((v) => !v)}
+                      className="rounded-full bg-[#F5F5F7] px-3 py-1 text-[11px] font-medium text-[#515154] hover:text-[#1D1D1F]"
+                    >
+                      {showIdleWatermarks ? "收起零流量空闲部署" : `展开其余 ${idleWatermarks.length} 个空闲部署`}
+                    </button>
+                  )}
+                </div>
+
+                <div className="mt-4 space-y-3.5 max-h-80 overflow-y-auto pr-1">
+                  {visibleWatermarks.map((wm) => {
+                    const isActive = wm.live_tpm > 0 || (wm.window_calls || 0) > 0;
+                    return (
+                      <div
+                        key={wm.id}
+                        className={`rounded-xl p-2.5 transition ${
+                          isActive ? "bg-[#F5F5F7]/70 border border-black/[0.05]" : "opacity-75"
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="rounded-md bg-white px-2 py-0.5 text-[11px] font-mono-tabular text-[#515154] border border-black/[0.05]">
+                              {wm.region} · {wm.resource_name}
+                            </span>
+                            <span className="font-semibold text-[#1D1D1F] truncate">{wm.deployment_name}</span>
+                            {(wm.window_calls || 0) > 0 && (
+                              <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-mono-tabular font-medium text-emerald-800">
+                                区间 {wm.window_calls} calls · {formatNumber(wm.window_tokens || 0)}
+                              </span>
+                            )}
+                            {wm.is_voice_brain === 1 && (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[10px] font-medium text-[#0071E3]">
+                                <Sparkles className="h-2.5 w-2.5" /> 自举大脑
+                              </span>
+                            )}
+                          </div>
+                          <div className="font-mono-tabular text-[11px] text-[#515154]">
+                            TPM {formatNumber(wm.live_tpm)} / {formatNumber(wm.allocated_tpm)} ({wm.tpm_utilization_pct}%) · RPM {wm.live_rpm}/{wm.allocated_rpm}
+                          </div>
+                        </div>
+                        <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-black/[0.06]">
+                          <div
+                            style={{ width: `${wm.live_tpm > 0 ? Math.max(3, wm.tpm_utilization_pct) : 0}%` }}
+                            className={`h-full rounded-full transition-all ${
+                              wm.tpm_utilization_pct >= 85
+                                ? "bg-red-500"
+                                : wm.tpm_utilization_pct >= 65
+                                ? "bg-amber-500"
+                                : "bg-emerald-500"
+                            }`}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
           </div>
         </>
       ) : (

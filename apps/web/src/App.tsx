@@ -11,6 +11,7 @@ import { ArchitectureAndConsentView } from "./components/ArchitectureAndConsentV
 import type {
   CacheMeta,
   CloudAccount,
+  DirectLedgerBucket,
   FoundryProject,
   FoundryResource,
   LedgerEntry,
@@ -19,25 +20,45 @@ import type {
   PulseSummary,
   QuotaCell,
   TabId,
+  TimeWindowHours,
   WorkspaceMode,
 } from "./types/api";
 
-const NAV_ITEMS: Array<{ id: TabId; label: string; sub: string; icon: React.ComponentType<{ className?: string }> }> = [
-  { id: "pulse", label: "双域态势大盘", sub: "Cloud & Local Pulse", icon: Activity },
-  { id: "studio", label: "模型与配额", sub: "Foundry Studio", icon: Cpu },
-  { id: "benchmark", label: "测速与比价", sub: "TTFT & Cost Arena", icon: Gauge },
-  { id: "local", label: "本机体检与回滚", sub: "Local Radar & Vault", icon: Laptop },
-  { id: "gateways", label: "网关部署舱", sub: "LiteLLM / NewAPI", icon: Server },
-  { id: "access", label: "权限与密钥", sub: "2-Layer RBAC & Keys", icon: KeyRound },
-  { id: "ledger", label: "全链路账本", sub: "5W1H Live Ledger", icon: ListOrdered },
-  { id: "guardrails", label: "终端与告警", sub: "Codex & Alerts", icon: BellRing },
-  { id: "architecture", label: "架构与授权", sub: "Tech, Cost & Consent", icon: Layers },
-  { id: "settings", label: "连接与设置", sub: "Multi-Account & CLI", icon: Settings },
+const NAV_SECTIONS: Array<{
+  group: string;
+  items: Array<{ id: TabId; label: string; sub: string; icon: React.ComponentType<{ className?: string }> }>;
+}> = [
+  {
+    group: "态势与对账 · Analytics",
+    items: [
+      { id: "pulse", label: "双域态势大盘", sub: "Cloud & Local Pulse", icon: Activity },
+      { id: "ledger", label: "全链路账本", sub: "5W1H & Direct Ledger", icon: ListOrdered },
+      { id: "benchmark", label: "测速与比价", sub: "TTFT & Cost Arena", icon: Gauge },
+    ],
+  },
+  {
+    group: "资产与网关 · Infrastructure",
+    items: [
+      { id: "studio", label: "模型与配额", sub: "Foundry Studio", icon: Cpu },
+      { id: "gateways", label: "网关部署舱", sub: "LiteLLM / NewAPI", icon: Server },
+      { id: "local", label: "本机体检与回滚", sub: "Local Radar & Vault", icon: Laptop },
+    ],
+  },
+  {
+    group: "安全与治理 · Governance",
+    items: [
+      { id: "access", label: "权限与密钥", sub: "2-Layer RBAC & Keys", icon: KeyRound },
+      { id: "guardrails", label: "终端与告警", sub: "Codex & Alerts", icon: BellRing },
+      { id: "architecture", label: "架构与授权", sub: "Tech, Cost & Consent", icon: Layers },
+      { id: "settings", label: "连接与设置", sub: "Multi-Account & CLI", icon: Settings },
+    ],
+  },
 ];
 
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<TabId>("pulse");
   const [pathFilter, setPathFilter] = useState<PathFilter>("all");
+  const [windowHours, setWindowHours] = useState<TimeWindowHours>(24);
   const [scopeKey, setScopeKey] = useState<string>("all"); // "all" | "acct:<id>" | "sub:<id>"
   const [loading, setLoading] = useState(true);
   const [bgActivity, setBgActivity] = useState<string | null>(null);
@@ -65,8 +86,9 @@ export const App: React.FC = () => {
   const [principals, setPrincipals] = useState<Principal[]>([]);
   const [ledger, setLedger] = useState<{
     items: LedgerEntry[];
+    direct_buckets?: DirectLedgerBucket[];
     pricing: Record<string, { input_per_1m: number; cache_read_per_1m: number; cache_write_per_1m: number; output_per_1m: number }>;
-  }>({ items: [], pricing: {} });
+  }>({ items: [], direct_buckets: [], pricing: {} });
   const [gateways, setGateways] = useState<never[]>([]);
   const [codexFleet, setCodexFleet] = useState<Record<string, unknown>>({});
   const [alertsData, setAlertsData] = useState<{
@@ -92,9 +114,11 @@ export const App: React.FC = () => {
 
   // Granular, ultra-fast (<15ms) domain refreshers so buttons never trigger 7-way full-page lag!
   const refreshPulseOnly = useCallback(async () => {
-    const p = await apiFetch<PulseSummary>(`/api/v1/pulse${buildScopeQuery({ path_filter: pathFilter })}`);
+    const p = await apiFetch<PulseSummary>(
+      `/api/v1/pulse${buildScopeQuery({ path_filter: pathFilter, window_hours: String(windowHours) })}`
+    );
     setPulse(p);
-  }, [buildScopeQuery, pathFilter]);
+  }, [buildScopeQuery, pathFilter, windowHours]);
 
   const refreshInventoryOnly = useCallback(
     async (force = false) => {
@@ -102,7 +126,9 @@ export const App: React.FC = () => {
       try {
         const [inv, p] = await Promise.all([
           apiFetch<typeof inventory>(`/api/v1/foundry/inventory${buildScopeQuery(force ? { refresh: "true" } : {})}`),
-          apiFetch<PulseSummary>(`/api/v1/pulse${buildScopeQuery({ path_filter: pathFilter })}`),
+          apiFetch<PulseSummary>(
+            `/api/v1/pulse${buildScopeQuery({ path_filter: pathFilter, window_hours: String(windowHours) })}`
+          ),
         ]);
         setInventory(inv);
         setPulse(p);
@@ -110,7 +136,7 @@ export const App: React.FC = () => {
         if (force) setBgActivity(null);
       }
     },
-    [buildScopeQuery, pathFilter]
+    [buildScopeQuery, pathFilter, windowHours]
   );
 
   const refreshPrincipalsOnly = useCallback(async () => {
@@ -123,13 +149,15 @@ export const App: React.FC = () => {
       apiFetch<typeof ledger>("/api/v1/ledger?limit=60"),
       apiFetch<{ items: Principal[] }>("/api/v1/principals"),
       apiFetch<typeof alertsData>("/api/v1/alerts"),
-      apiFetch<PulseSummary>(`/api/v1/pulse${buildScopeQuery({ path_filter: pathFilter })}`),
+      apiFetch<PulseSummary>(
+        `/api/v1/pulse${buildScopeQuery({ path_filter: pathFilter, window_hours: String(windowHours) })}`
+      ),
     ]);
     setLedger(lg);
     setPrincipals(pr.items);
     setAlertsData(al);
     setPulse(p);
-  }, [buildScopeQuery, pathFilter]);
+  }, [buildScopeQuery, pathFilter, windowHours]);
 
   const refreshGatewaysOnly = useCallback(async () => {
     const gw = await apiFetch<{ items: never[] }>("/api/v1/gateways");
@@ -149,7 +177,9 @@ export const App: React.FC = () => {
     try {
       setError(null);
       const [p, inv, pr, lg, gw, cf, al] = await Promise.all([
-        apiFetch<PulseSummary>(`/api/v1/pulse${buildScopeQuery({ path_filter: pathFilter })}`),
+        apiFetch<PulseSummary>(
+          `/api/v1/pulse${buildScopeQuery({ path_filter: pathFilter, window_hours: String(windowHours) })}`
+        ),
         apiFetch<typeof inventory>(`/api/v1/foundry/inventory${buildScopeQuery()}`),
         apiFetch<{ items: Principal[] }>("/api/v1/principals"),
         apiFetch<typeof ledger>("/api/v1/ledger?limit=60"),
@@ -169,7 +199,7 @@ export const App: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [buildScopeQuery, pathFilter]);
+  }, [buildScopeQuery, pathFilter, windowHours]);
 
   useEffect(() => {
     void refreshAll();
@@ -270,29 +300,36 @@ export const App: React.FC = () => {
       {/* Main Layout: Minimalist Left Sidebar + Fluid Content Canvas */}
       <div className="mx-auto flex w-full max-w-[1440px] flex-1 flex-col gap-6 px-5 py-6 lg:flex-row">
         <aside className="w-full shrink-0 lg:w-56">
-          <nav className="flex gap-1.5 overflow-x-auto lg:flex-col">
-            {NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const selected = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setActiveTab(item.id)}
-                  className={`flex items-center gap-3 rounded-2xl px-3.5 py-2.5 text-left transition shrink-0 ${
-                    selected
-                      ? "bg-white text-[#1D1D1F] shadow-xs border border-black/[0.06]"
-                      : "text-[#515154] hover:bg-white/60"
-                  }`}
-                >
-                  <Icon className={`h-4 w-4 shrink-0 ${selected ? "text-[#0071E3]" : "text-[#86868B]"}`} />
-                  <div>
-                    <div className="text-[13px] font-medium leading-tight">{item.label}</div>
-                    <div className="text-[10px] text-[#86868B]">{item.sub}</div>
-                  </div>
-                </button>
-              );
-            })}
+          <nav className="flex gap-2 overflow-x-auto lg:flex-col lg:space-y-4">
+            {NAV_SECTIONS.map((sec) => (
+              <div key={sec.group} className="flex gap-1.5 lg:flex-col">
+                <div className="hidden px-3 text-[10px] font-semibold uppercase tracking-wider text-[#86868B] lg:block mb-0.5">
+                  {sec.group}
+                </div>
+                {sec.items.map((item) => {
+                  const Icon = item.icon;
+                  const selected = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setActiveTab(item.id)}
+                      className={`flex items-center gap-3 rounded-2xl px-3.5 py-2 text-left transition shrink-0 ${
+                        selected
+                          ? "bg-white text-[#1D1D1F] shadow-xs border border-black/[0.06]"
+                          : "text-[#515154] hover:bg-white/60"
+                      }`}
+                    >
+                      <Icon className={`h-4 w-4 shrink-0 ${selected ? "text-[#0071E3]" : "text-[#86868B]"}`} />
+                      <div>
+                        <div className="text-[13px] font-medium leading-tight">{item.label}</div>
+                        <div className="text-[10px] text-[#86868B]">{item.sub}</div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
           </nav>
         </aside>
 
@@ -313,7 +350,9 @@ export const App: React.FC = () => {
                 <PulseView
                   pulse={pulse}
                   pathFilter={pathFilter}
+                  windowHours={windowHours}
                   onChangePathFilter={setPathFilter}
+                  onChangeWindowHours={setWindowHours}
                   onRefreshPulse={refreshPulseOnly}
                   onForceCloudSync={() => refreshInventoryOnly(true)}
                   onNavigateTab={setActiveTab}
@@ -347,6 +386,7 @@ export const App: React.FC = () => {
               {activeTab === "ledger" && (
                 <LiveLedgerView
                   entries={ledger.items}
+                  directBuckets={ledger.direct_buckets || []}
                   pricing={ledger.pricing}
                   principals={principals}
                   onRefreshLedger={refreshLedgerAndAlerts}

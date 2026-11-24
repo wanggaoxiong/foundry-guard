@@ -182,8 +182,8 @@ export const ModuleGuideBanner: React.FC<{
   summary: string;
   steps: Array<{ label: string; detail: string }>;
 }> = ({ storageKey, title, summary, steps }) => {
-  const fullKey = `fg_guide_dismissed_${storageKey}`;
-  const [dismissed, setDismissed] = useState<boolean>(() => {
+  const fullKey = `fg_guide_expanded_${storageKey}`;
+  const [expanded, setExpanded] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(fullKey) === "1";
     } catch {
@@ -191,32 +191,37 @@ export const ModuleGuideBanner: React.FC<{
     }
   });
 
-  const toggle = (hide: boolean) => {
-    setDismissed(hide);
+  const toggle = (nextOpen: boolean) => {
+    setExpanded(nextOpen);
     try {
-      if (hide) window.localStorage.setItem(fullKey, "1");
+      if (nextOpen) window.localStorage.setItem(fullKey, "1");
       else window.localStorage.removeItem(fullKey);
     } catch {
       // ignore storage errors
     }
   };
 
-  if (dismissed) {
+  if (!expanded) {
     return (
-      <div className="flex justify-end -mb-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-black/[0.05] bg-white/75 px-4 py-2 text-[12px]">
+        <div className="flex items-center gap-2 min-w-0">
+          <HelpCircle className="h-3.5 w-3.5 text-[#0071E3] shrink-0" />
+          <span className="font-semibold text-[#1D1D1F] shrink-0">{title}</span>
+          <span className="text-[#86868B] truncate hidden sm:inline">· {summary}</span>
+        </div>
         <button
           type="button"
-          onClick={() => toggle(false)}
-          className="inline-flex items-center gap-1 rounded-full bg-white/80 border border-black/[0.06] px-2.5 py-1 text-[11px] text-[#515154] hover:text-[#1D1D1F] shadow-2xs"
+          onClick={() => toggle(true)}
+          className="inline-flex items-center gap-1 rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[11px] font-medium text-[#515154] hover:text-[#1D1D1F] transition shrink-0"
         >
-          <HelpCircle className="h-3 w-3 text-[#0071E3]" /> {title} · 使用说明
+          展开原理解析
         </button>
       </div>
     );
   }
 
   return (
-    <div className="rounded-2xl border border-[#0071E3]/15 bg-white/90 px-5 py-4 shadow-2xs space-y-3">
+    <div className="rounded-2xl border border-[#0071E3]/15 bg-white/95 px-5 py-4 shadow-2xs space-y-3">
       <div className="flex items-start justify-between gap-3">
         <div className="flex items-center gap-2">
           <HelpCircle className="h-4 w-4 text-[#0071E3] shrink-0" />
@@ -227,8 +232,8 @@ export const ModuleGuideBanner: React.FC<{
         </div>
         <button
           type="button"
-          onClick={() => toggle(true)}
-          title="收起新手引导（可随时从右上角“使用说明”重新打开）"
+          onClick={() => toggle(false)}
+          title="收起原理解析"
           className="rounded-full p-1 text-[#86868B] hover:bg-[#F5F5F7] hover:text-[#1D1D1F]"
         >
           <X className="h-3.5 w-3.5" />

@@ -322,6 +322,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.get("/api/v1/pulse")
     def get_pulse(
         path_filter: str = Query(default="all", pattern="^(all|direct|builtin|external)$"),
+        window_hours: int = Query(default=24, ge=1, le=720),
         account_id: str | None = None,
         subscription_id: str | None = None,
     ) -> dict[str, Any]:
@@ -333,7 +334,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 account_id=account_id,
                 subscription_id=subscription_id,
             )
-            threading.Thread(target=b.collector.sync_azure_monitor_metrics, kwargs={"force": False}, daemon=True).start()
+            threading.Thread(
+                target=b.collector.sync_azure_monitor_metrics,
+                kwargs={"force": False, "lookback_hours": max(24, min(168, window_hours))},
+                daemon=True,
+            ).start()
         return {
             "workspace_mode": active_mode["mode"],
             "cache_meta": inv["cache_meta"] if inv else {"ttl_seconds": 300, "age_seconds": 0, "syncing_in_background": False},
@@ -342,16 +347,20 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 path_filter=path_filter,
                 account_id=account_id,
                 subscription_id=subscription_id,
+                window_hours=window_hours,
             ),
         }
 
     @app.post("/api/v1/telemetry/sync-cloud-monitor")
-    def trigger_cloud_monitor_sync() -> dict[str, Any]:
+    def trigger_cloud_monitor_sync(window_hours: int = Query(default=24, ge=1, le=720)) -> dict[str, Any]:
         b = ctx()
         if active_mode["mode"] == "azure_live" and not is_twin:
             b.azure_ctl.sync_azure_inventory(force_refresh=False)
-        res = b.collector.sync_azure_monitor_metrics(force=True)
-        return {**res, "three_path_sources": b.telemetry.get_pulse_summary()["three_path_sources"]}
+        res = b.collector.sync_azure_monitor_metrics(force=True, lookback_hours=max(24, min(168, window_hours)))
+        return {
+            **res,
+            "three_path_sources": b.telemetry.get_pulse_summary(window_hours=window_hours)["three_path_sources"],
+        }
 
     @app.post("/api/v1/telemetry/litellm-webhook")
     async def receive_litellm_webhook(request: Request) -> dict[str, Any]:
@@ -393,7 +402,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.put("/api/v1/pricing")
     def upsert_model_pricing(req: PricingUpsertRequest) -> dict[str, Any]:
-        with ctx().db.connect() as conn:
+        b = ctx()
+        custom_cfg = b.db.get_setting("custom_priced_models") or {"models": []}
+        models_set = set(custom_cfg.get("models", []))
+        models_set.add(req.model_name)
+        b.db.set_setting("custom_priced_models", {"models": sorted(models_set)})
+
+        with b.db.connect() as conn:
             conn.execute(
                 """
                 INSERT INTO model_pricing VALUES (?,?,?,?,?)
@@ -405,7 +420,45 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 """,
                 (req.model_name, req.input_per_1m, req.cache_read_per_1m, req.cache_write_per_1m, req.output_per_1m),
             )
-        return req.model_dump()
+            # Re-evaluate existing successful ledger entries & direct buckets for this model so Ledger & Pulse match 100%
+            rows_to_recalc = conn.execute(
+                "SELECT id, uncached_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens FROM request_ledger WHERE model_name = ? AND status_code < 400",
+                (req.model_name,),
+            ).fetchall()
+            for lr in rows_to_recalc:
+                c_new = b.telemetry.calculate_cost(
+                    req.model_name,
+                    {
+                        "uncached_input_tokens": int(lr["uncached_input_tokens"]),
+                        "cache_read_tokens": int(lr["cache_read_tokens"]),
+                        "cache_write_tokens": int(lr["cache_write_tokens"]),
+                        "output_tokens": int(lr["output_tokens"]),
+                    },
+                )
+                conn.execute(
+                    "UPDATE request_ledger SET cost_usd = ?, baseline_cost_usd = ?, cache_savings_usd = ? WHERE id = ?",
+                    (c_new["cost_usd"], c_new["baseline_cost_usd"], c_new["cache_savings_usd"], lr["id"]),
+                )
+            direct_to_recalc = conn.execute(
+                "SELECT bucket_id, prompt_tokens, cache_read_tokens, output_tokens FROM cloud_direct_metrics WHERE model_name = ?",
+                (req.model_name,),
+            ).fetchall()
+            for dr in direct_to_recalc:
+                u_in = max(0, int(dr["prompt_tokens"]) - int(dr["cache_read_tokens"]))
+                c_new = b.telemetry.calculate_cost(
+                    req.model_name,
+                    {
+                        "uncached_input_tokens": u_in,
+                        "cache_read_tokens": int(dr["cache_read_tokens"]),
+                        "cache_write_tokens": 0,
+                        "output_tokens": int(dr["output_tokens"]),
+                    },
+                )
+                conn.execute(
+                    "UPDATE cloud_direct_metrics SET estimated_cost_usd = ? WHERE bucket_id = ?",
+                    (c_new["cost_usd"], dr["bucket_id"]),
+                )
+        return {**req.model_dump(), "rate_source": "custom"}
 
     @app.get("/api/v1/ledger")
     def list_ledger(
@@ -414,6 +467,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         region: str | None = None,
         model_name: str | None = None,
     ) -> dict[str, Any]:
+        b = ctx()
         clauses: list[str] = []
         params: list[Any] = []
         if principal_email:
@@ -426,21 +480,57 @@ def create_app(db_path: str | None = None) -> FastAPI:
             clauses.append("model_name = ?")
             params.append(model_name)
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        params.append(limit)
 
-        with ctx().db.connect() as conn:
+        d_clauses: list[str] = []
+        d_params: list[Any] = []
+        if region:
+            d_clauses.append("region = ?")
+            d_params.append(region)
+        if model_name:
+            d_clauses.append("model_name = ?")
+            d_params.append(model_name)
+        d_where = ("WHERE " + " AND ".join(d_clauses)) if d_clauses else ""
+
+        with b.db.connect() as conn:
             items = [
                 dict(r)
                 for r in conn.execute(
                     f"SELECT * FROM request_ledger {where_sql} ORDER BY timestamp DESC, rowid DESC LIMIT ?",
-                    params,
+                    [*params, limit],
+                ).fetchall()
+            ]
+            raw_direct = [
+                dict(r)
+                for r in conn.execute(
+                    f"SELECT * FROM cloud_direct_metrics {d_where} ORDER BY bucket_timestamp DESC LIMIT ?",
+                    [*d_params, limit],
                 ).fetchall()
             ]
             pricing = {
                 r["model_name"]: dict(r)
                 for r in conn.execute("SELECT * FROM model_pricing").fetchall()
             }
-        return {"items": items, "pricing": pricing}
+
+        direct_buckets = []
+        for dr in raw_direct:
+            u_in = max(0, int(dr["prompt_tokens"]) - int(dr["cache_read_tokens"]))
+            c_calc = b.telemetry.calculate_cost(
+                dr["model_name"],
+                {
+                    "uncached_input_tokens": u_in,
+                    "cache_read_tokens": int(dr["cache_read_tokens"]),
+                    "cache_write_tokens": 0,
+                    "output_tokens": int(dr["output_tokens"]),
+                },
+            )
+            direct_buckets.append(
+                {
+                    **dr,
+                    "uncached_input_tokens": u_in,
+                    **c_calc,
+                }
+            )
+        return {"items": items, "direct_buckets": direct_buckets, "pricing": pricing}
 
     @app.post("/api/v1/telemetry/ingest")
     def ingest_telemetry(req: TelemetryIngestRequest) -> dict[str, Any]:

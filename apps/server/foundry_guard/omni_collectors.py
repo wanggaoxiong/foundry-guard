@@ -52,12 +52,14 @@ class OmniTelemetryCollector:
         self.started_at_mono = time.monotonic()
         self.started_at_iso = utc_now_iso()
         self._last_monitor_sync_mono: float = 0.0
+        self._synced_lookback_hours: int = 0
         self.last_monitor_sync_iso: str | None = None
         self.last_gateway_poll_iso: str | None = None
         self.last_collector_note: str = "ready"
 
     # --- Path 1: Zero-Intrusive Azure Monitor Direct Metrics Sync (Multi-Account Aware) ---
-    def sync_azure_monitor_metrics(self, force: bool = False) -> dict[str, Any]:
+    def sync_azure_monitor_metrics(self, force: bool = False, lookback_hours: int = 24) -> dict[str, Any]:
+        target_hours = max(24, min(168, int(lookback_hours)))
         cfg = self.db.get_setting("connection_settings")
         if self.azure_ctl.mode == "twin" or cfg.get("workspace_mode") == "demo_sandbox":
             return {"status": "skipped_demo_mode", "buckets_upserted": 0}
@@ -67,7 +69,12 @@ class OmniTelemetryCollector:
             return {"status": "consent_disabled", "buckets_upserted": 0}
 
         now_mono = time.monotonic()
-        if not force and self._last_monitor_sync_mono > 0 and (now_mono - self._last_monitor_sync_mono < 120.0):
+        if (
+            not force
+            and self._last_monitor_sync_mono > 0
+            and (now_mono - self._last_monitor_sync_mono < 120.0)
+            and self._synced_lookback_hours >= target_hours
+        ):
             return {"status": "cached_fresh", "last_synced_at": self.last_monitor_sync_iso, "buckets_upserted": 0}
 
         if not self._lock.acquire(blocking=False):
@@ -95,7 +102,7 @@ class OmniTelemetryCollector:
             now_utc = datetime.now(timezone.utc)
             next_q = ((now_utc.minute // 15) + 1) * 15
             aligned_end = now_utc.replace(minute=0, second=0, microsecond=0) + timedelta(minutes=next_q)
-            start_utc = aligned_end - timedelta(hours=24)
+            start_utc = aligned_end - timedelta(hours=target_hours)
             start_iso_clean = start_utc.isoformat()
             timespan = f"{start_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}/{aligned_end.strftime('%Y-%m-%dT%H:%M:%SZ')}"
             synced_iso = now_utc.replace(microsecond=0).isoformat()
@@ -225,6 +232,7 @@ class OmniTelemetryCollector:
                         )
 
             self._last_monitor_sync_mono = time.monotonic()
+            self._synced_lookback_hours = max(self._synced_lookback_hours, target_hours)
             self.last_monitor_sync_iso = synced_iso
             self.last_collector_note = f"synced_{len(upserted_rows)}_buckets"
             return {

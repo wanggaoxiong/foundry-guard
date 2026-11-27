@@ -23,7 +23,7 @@ echo "      or  './start-mac.sh --daemon' to detach from Terminal!"
 echo "================================================================"
 
 if [[ ! -f "${REPO_DIR}/apps/web/dist/index.html" ]] || [[ -n "$(find "${REPO_DIR}/apps/web/src" -newer "${REPO_DIR}/apps/web/dist/index.html" 2>/dev/null | head -n 1)" ]]; then
-  echo "[1/3] Building latest Apple-minimalist Web Console v2.0..."
+  echo "[1/3] Building latest Apple-minimalist Web Console v4.0..."
   if [[ ! -d "${REPO_DIR}/apps/web/node_modules" ]]; then
     (cd "${REPO_DIR}/apps/web" && npm install --no-audit --no-fund)
   fi

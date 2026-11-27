@@ -2,6 +2,7 @@ name: foundry-guard
 
 services:
   server:
+    image: ${FG_IMAGE:-ghcr.io/wanggaoxiong/foundry-guard:latest}
     build:
       context: ..
       dockerfile: deploy/Dockerfile.server
@@ -10,30 +11,38 @@ services:
     ports:
       - "${FOUNDRY_GUARD_PORT:-8787}:8787"
     environment:
-      - FG_DB_PATH=/data/foundry_guard.db
+      - FG_DB_PATH=/data/foundry_guard_live.db
+      - FG_HOST=0.0.0.0
+      - FG_PORT=8787
       - FG_AZURE_MODE=${FG_AZURE_MODE:-auto}
-      - FG_ADMIN_TOKEN=${FG_ADMIN_TOKEN:-fg-admin-local-dev}
-      - FG_CORS_ORIGINS=${FG_CORS_ORIGINS:-http://localhost:5173,http://localhost:8787}
+      - FG_REQUIRE_CONSOLE_AUTH=${FG_REQUIRE_CONSOLE_AUTH:-true}
+      - FG_ADMIN_PASSCODE=${FG_ADMIN_PASSCODE:-${FG_ADMIN_TOKEN:-}}
+      - FG_CORS_ORIGINS=${FG_CORS_ORIGINS:-http://localhost:8787,http://127.0.0.1:8787}
     volumes:
       - foundry_guard_data:/data
-      - /var/run/docker.sock:/var/run/docker.sock
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/api/v1/health')"]
-      interval: 15s
-      timeout: 5s
+      interval: 10s
+      timeout: 4s
       retries: 5
 
-  web:
-    build:
-      context: ../apps/web
-      dockerfile: ../../deploy/Dockerfile.web
-    container_name: foundry-guard-web
+  guardian:
+    image: docker:27-cli
+    container_name: foundry-guard-guardian
     restart: unless-stopped
-    ports:
-      - "${FOUNDRY_GUARD_WEB_PORT:-5173}:80"
+    profiles: ["sidecar"]
+    environment:
+      - FG_IMAGE=${FG_IMAGE:-ghcr.io/wanggaoxiong/foundry-guard:latest}
+      - FG_CONTAINER_NAME=foundry-guard-server
+      - FG_HEALTH_URL=http://server:8787
+      - FG_POLL_SECONDS=${FG_POLL_SECONDS:-180}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - foundry_guard_data:/data
+      - ./guardian-sidecar.sh:/usr/local/bin/guardian-sidecar.sh:ro
+    entrypoint: ["/bin/sh", "/usr/local/bin/guardian-sidecar.sh"]
     depends_on:
-      server:
-        condition: service_healthy
+      - server
 
 volumes:
   foundry_guard_data:

@@ -91,15 +91,18 @@ class PrincipalCreateRequest(BaseModel):
     rpm_limit: int = Field(default=60, ge=1, le=50000)
     tpm_limit: int = Field(default=120000, ge=1000, le=100000000)
     daily_budget_usd: float = Field(default=25.0, ge=0.5, le=100000.0)
+    monthly_budget_usd: float = Field(default=500.0, ge=1.0, le=1000000.0)
     allowed_ips: list[str] = Field(default_factory=list)
 
 
 class PrincipalPatchRequest(BaseModel):
     allowed_regions: list[str] | None = None
     allowed_models: list[str] | None = None
+    allowed_ips: list[str] | None = None
     rpm_limit: int | None = Field(default=None, ge=1, le=50000)
     tpm_limit: int | None = Field(default=None, ge=1000, le=100000000)
     daily_budget_usd: int | float | None = Field(default=None, ge=0.5, le=100000.0)
+    monthly_budget_usd: int | float | None = Field(default=None, ge=1.0, le=1000000.0)
     status: Literal["active", "frozen"] | None = None
     auth_mode: SecurityMode | None = None
 
@@ -135,6 +138,10 @@ class GatewayBootstrapRequest(BaseModel):
     port: int | None = None
     dry_run: bool = True
     wire_foundry_channels: bool = True
+    upstream_mode: Literal["fg_bridge", "azure_direct"] = "fg_bridge"
+    upstream_resource_name: str = ""
+    fg_bridge_url: str = "http://127.0.0.1:8787/v1"
+    image_registry: str = ""
 
 
 class CodexFleetConfigUpdate(BaseModel):
@@ -251,5 +258,23 @@ class ConsentPolicyUpdateRequest(BaseModel):
     l3_allow_resource_mutations: bool = False
     estimated_daily_log_gb: float = Field(default=0.5, ge=0.0, le=500.0)
     confirmed_by: str = "admin@local.foundry"
+
+
+RolloutStage = Literal["stage_1_observe", "stage_2_guardrail", "stage_3_enforce"]
+
+
+class GovernanceStageUpdateRequest(BaseModel):
+    rollout_stage: RolloutStage = "stage_2_guardrail"
+    display_currency: Literal["USD", "CNY"] = "USD"
+    usd_to_cny_rate: float = Field(default=7.25, ge=1.0, le=20.0)
+    ptu_hourly_rate_usd: float = Field(default=2.00, ge=0.05, le=100.0)
+
+
+class TelemetryBusinessEventRequest(BaseModel):
+    event_name: str = Field(min_length=1, max_length=80)
+    actor_role: str = "admin"
+    entity_id: str = ""
+    detail: str = ""
+
 
 

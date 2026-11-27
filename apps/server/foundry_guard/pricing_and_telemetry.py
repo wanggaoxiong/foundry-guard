@@ -5,6 +5,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from .crypto_and_redaction import redact_sensitive_text
 from .database import Database, utc_now_iso
 
 
@@ -164,12 +165,18 @@ class TelemetryEngine:
         info = self.get_model_rates_info(model_name)
         return info["input_per_1m"], info["cache_read_per_1m"], info["cache_write_per_1m"], info["output_per_1m"]
 
-    def calculate_cost(self, model_name: str, tokens_4d: dict[str, int]) -> dict[str, Any]:
+    def calculate_cost(self, model_name: str, tokens_4d: dict[str, int], sku: str = "GlobalStandard") -> dict[str, Any]:
         info = self.get_model_rates_info(model_name)
-        in_r = info["input_per_1m"]
-        cr_r = info["cache_read_per_1m"]
-        cw_r = info["cache_write_per_1m"]
-        out_r = info["output_per_1m"]
+        sku_low = (sku or "GlobalStandard").lower()
+        is_ptu = "provisioned" in sku_low or sku_low == "ptu"
+        is_batch = "batch" in sku_low
+
+        mult = 0.0 if is_ptu else (0.5 if is_batch else 1.0)
+        in_r = round(info["input_per_1m"] * mult, 6)
+        cr_r = round(info["cache_read_per_1m"] * mult, 6)
+        cw_r = round(info["cache_write_per_1m"] * mult, 6)
+        out_r = round(info["output_per_1m"] * mult, 6)
+
         u_in = tokens_4d["uncached_input_tokens"]
         c_read = tokens_4d["cache_read_tokens"]
         c_write = tokens_4d["cache_write_tokens"]
@@ -180,8 +187,10 @@ class TelemetryEngine:
         cw_cost = (c_write * cw_r) / 1_000_000.0
         out_cost = (out_t * out_r) / 1_000_000.0
         actual_cost = in_cost + cr_cost + cw_cost + out_cost
-        baseline_cost = ((u_in + c_read + c_write) * in_r + out_t * out_r) / 1_000_000.0
+        # Baseline is full Standard PayGo without cache or SKU discount (measures equivalent PayGo value for PTU/Batch/Cache!)
+        baseline_cost = ((u_in + c_read + c_write) * info["input_per_1m"] + out_t * info["output_per_1m"]) / 1_000_000.0
         savings = max(0.0, baseline_cost - actual_cost)
+        rate_src = "ptu_committed" if is_ptu else ("batch_50pct_off" if is_batch else info["rate_source"])
         return {
             "input_cost_usd": round(in_cost, 6),
             "cache_read_cost_usd": round(cr_cost, 6),
@@ -194,7 +203,8 @@ class TelemetryEngine:
             "cache_read_rate_per_1m": cr_r,
             "cache_write_rate_per_1m": cw_r,
             "output_rate_per_1m": out_r,
-            "rate_source": info["rate_source"],
+            "rate_source": rate_src,
+            "sku": sku or "GlobalStandard",
         }
 
     def record_invocation(
@@ -228,10 +238,26 @@ class TelemetryEngine:
         ts = override_timestamp or utc_now_iso()
         resolved_geo = resolve_geo_location(client_ip, geo_location)
         tool = classify_client_tool(user_agent)
+        clean_preview = redact_sensitive_text(prompt_preview)[:240]
 
         with self.db.connect() as conn:
+            dep_sku_row = conn.execute(
+                "SELECT sku FROM foundry_deployments WHERE resource_name = ? AND deployment_name = ? LIMIT 1",
+                (resource_name, deployment_name),
+            ).fetchone()
+            resolved_sku = str(dep_sku_row["sku"]) if dep_sku_row and dep_sku_row["sku"] else "GlobalStandard"
+            if status_code < 400 and resolved_sku != "GlobalStandard":
+                cost_info = self.calculate_cost(model_name, tokens_4d, sku=resolved_sku)
             conn.execute(
-                "INSERT INTO request_ledger VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                """
+                INSERT INTO request_ledger (
+                    id, timestamp, principal_email, team, client_ip, geo_location, client_tool,
+                    auth_mode, region, resource_name, deployment_name, model_name, wire_api,
+                    status_code, ttft_ms, latency_ms, uncached_input_tokens, cache_read_tokens,
+                    cache_write_tokens, output_tokens, reasoning_tokens, total_tokens,
+                    cost_usd, baseline_cost_usd, cache_savings_usd, prompt_preview
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
                 (
                     req_id,
                     ts,
@@ -258,7 +284,7 @@ class TelemetryEngine:
                     cost_info["cost_usd"],
                     cost_info["baseline_cost_usd"],
                     cost_info["cache_savings_usd"],
-                    prompt_preview[:240],
+                    clean_preview,
                 ),
             )
 
@@ -434,6 +460,11 @@ class TelemetryEngine:
                 res_by_name[r["name"]] = r
 
             scoped = bool(account_id or subscription_id)
+            dep_rows_all = [dict(r) for r in conn.execute("SELECT * FROM foundry_deployments").fetchall()]
+            gw_nodes = {
+                r["id"]: dict(r)
+                for r in conn.execute("SELECT * FROM gateway_nodes").fetchall()
+            }
             raw_ledger = [
                 dict(r)
                 for r in conn.execute("SELECT * FROM request_ledger WHERE timestamp >= ?", (cutoff_iso,)).fetchall()
@@ -447,11 +478,28 @@ class TelemetryEngine:
                 for r in conn.execute("SELECT * FROM alert_events WHERE created_at >= ?", (cutoff_iso,)).fetchall()
             ]
 
-        # Filter by Account / Subscription scope if requested
+        dep_sku_map = {(d["resource_name"], d["deployment_name"]): str(d.get("sku") or "GlobalStandard") for d in dep_rows_all}
+        dep_default_res = {d["deployment_name"]: (d["resource_name"], d["region"]) for d in dep_rows_all}
+
+        # Filter by Account / Subscription scope & normalize external gateway upstream resource mapping
         ledger_rows: list[dict[str, Any]] = []
         for r in raw_ledger:
+            r = dict(r)
+            if str(r["resource_name"]).startswith("newapi:"):
+                nid = str(r["resource_name"]).split("newapi:", 1)[1]
+                gn = gw_nodes.get(nid, {})
+                if gn.get("upstream_resource_name"):
+                    r["resource_name"] = gn["upstream_resource_name"]
+                    if gn.get("upstream_region"):
+                        r["region"] = gn["upstream_region"]
+                elif r["deployment_name"] in dep_default_res:
+                    r["resource_name"], r["region"] = dep_default_res[r["deployment_name"]]
+            elif r["resource_name"] == "litellm-external" and r["deployment_name"] in dep_default_res:
+                r["resource_name"], r["region"] = dep_default_res[r["deployment_name"]]
+
             if scoped and r["resource_name"] not in res_by_name:
                 continue
+            resolved_sku = dep_sku_map.get((r["resource_name"], r["deployment_name"]), "GlobalStandard")
             if int(r["status_code"]) < 400:
                 c_live = self.calculate_cost(
                     r["model_name"],
@@ -461,6 +509,7 @@ class TelemetryEngine:
                         "cache_write_tokens": int(r["cache_write_tokens"]),
                         "output_tokens": int(r["output_tokens"]),
                     },
+                    sku=resolved_sku,
                 )
                 r = {**r, **c_live}
             else:
@@ -481,10 +530,12 @@ class TelemetryEngine:
 
         direct_rows = [d for d in raw_direct if (not scoped or d["resource_name"] in res_by_name)]
 
-        # Smart Deduplication: subtract only live-upstream-forwarded gateway rows in matching (resource, deployment, hour)
+        # Strict 3-Path Reconciliation: subtract BOTH built-in live upstream calls AND external LiteLLM/NewAPI calls hitting the same Foundry resource & hour!
         live_forwarded_by_key: dict[tuple[str, str, str], dict[str, int]] = {}
         for r in ledger_rows:
-            if str(r.get("prompt_preview") or "").startswith("[Live ") and int(r["status_code"]) < 400:
+            is_live_builtin = str(r.get("prompt_preview") or "").startswith("[Live ")
+            is_external_gw = r["client_tool"] in ("litellm-proxy", "newapi-gateway") and r["resource_name"] in res_by_name
+            if (is_live_builtin or is_external_gw) and int(r["status_code"]) < 400:
                 hr_key = str(r["timestamp"])[:13]
                 k = (r["resource_name"], r["deployment_name"], hr_key)
                 slot = live_forwarded_by_key.setdefault(k, {"reqs": 0, "prompt": 0, "cache_read": 0, "output": 0})
@@ -517,6 +568,7 @@ class TelemetryEngine:
             if reqs <= 0 and p_tok <= 0 and out_tok <= 0:
                 continue
             uncached_in = max(0, p_tok - cr_tok)
+            d_sku = dep_sku_map.get((d["resource_name"], d["deployment_name"]), "GlobalStandard")
             cost_calc = self.calculate_cost(
                 d["model_name"],
                 {
@@ -525,6 +577,7 @@ class TelemetryEngine:
                     "cache_write_tokens": 0,
                     "output_tokens": out_tok,
                 },
+                sku=d_sku,
             )
             net_direct_rows.append(
                 {
@@ -975,9 +1028,32 @@ class TelemetryEngine:
         total_prompt = u_in + c_read + c_write
         cache_hit_rate = round((c_read / max(1, total_prompt)) * 100.0, 1)
 
+        gov_cfg = self.db.get_setting("governance_stage")
+        ptu_rate_hr = float(gov_cfg.get("ptu_hourly_rate_usd", 2.00))
+        ptu_deps = [
+            d
+            for d in dep_rows_all
+            if (not scoped or d["resource_name"] in res_by_name) and "provisioned" in str(d.get("sku") or "").lower()
+        ]
+        total_ptu_units = sum(int(d.get("capacity_tpm_k") or 0) for d in ptu_deps)
+        ptu_committed_usd = round(total_ptu_units * ptu_rate_hr * win_h, 4)
+        ptu_equiv_paygo_usd = round(
+            sum(float(r["baseline_cost_usd"]) for r in active_ledger if r.get("rate_source") == "ptu_committed")
+            + sum(float(d["baseline_cost_usd"]) for d in active_direct if d.get("rate_source") == "ptu_committed"),
+            4,
+        )
+
         return {
             "path_filter": path_filter,
             "window_hours": win_h,
+            "governance_stage": gov_cfg,
+            "ptu_summary": {
+                "ptu_deployments_count": len(ptu_deps),
+                "total_ptu_units": total_ptu_units,
+                "window_commitment_usd": ptu_committed_usd,
+                "equivalent_paygo_value_usd": ptu_equiv_paygo_usd,
+                "net_ptu_savings_or_waste_usd": round(ptu_equiv_paygo_usd - ptu_committed_usd, 4),
+            },
             "security_score": max(60, score),
             "security_findings": findings,
             "window_24h": {

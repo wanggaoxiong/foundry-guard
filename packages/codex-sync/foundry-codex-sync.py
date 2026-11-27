@@ -84,7 +84,12 @@ def create_snapshot(target_home: Path, env_key: str, capture_os_env: bool) -> di
         "previous_launchctl_value": prev_launchctl,
         "files": files_manifest,
     }
-    (snap_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    mf_file = snap_dir / "manifest.json"
+    mf_file.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    try:
+        os.chmod(mf_file, 0o600)
+    except OSError:
+        pass
     return manifest
 
 
@@ -173,7 +178,11 @@ def rollback_snapshot(
     }
 
 
-def render_codex_toml(profile: dict[str, Any]) -> str:
+def render_codex_toml(profile: dict[str, Any], existing_toml: str = "") -> str:
+    """
+    Losslessly merges Foundry Guard's managed provider & default profile into an existing config.toml,
+    100% preserving user-authored sections such as [mcp_servers.*], [projects.*], and custom profiles!
+    """
     provider_id = profile.get("provider_id", "foundry-guard")
     provider_name = profile.get("provider_name", "Azure Foundry (Managed by Foundry Guard)")
     model = profile.get("model", "gpt-5.4")
@@ -184,12 +193,61 @@ def render_codex_toml(profile: dict[str, Any]) -> str:
     multi_agent = bool(profile.get("multi_agent", True))
     revision = profile.get("revision", 1)
 
-    return (
+    managed_sections = {f"model_providers.{provider_id}", "profiles.default"}
+    managed_root_keys = {"model", "model_provider", "model_reasoning_effort"}
+
+    preserved_root_lines: list[str] = []
+    preserved_blocks: list[tuple[str, list[str]]] = []
+    existing_features_lines: list[str] = []
+
+    if existing_toml.strip():
+        cur_header: str | None = None
+        cur_lines: list[str] = []
+
+        def _flush() -> None:
+            if cur_header is None:
+                return
+            if cur_header in managed_sections:
+                return
+            if cur_header == "features":
+                for fl in cur_lines:
+                    if not fl.strip().startswith("multi_agent"):
+                        existing_features_lines.append(fl)
+                return
+            preserved_blocks.append((cur_header, list(cur_lines)))
+
+        for raw_line in existing_toml.splitlines():
+            stripped = raw_line.strip()
+            if stripped.startswith("[") and stripped.endswith("]") and not stripped.startswith("[["):
+                _flush()
+                cur_header = stripped[1:-1].strip()
+                cur_lines = []
+                continue
+            if cur_header is None:
+                if stripped.startswith("# Managed by Foundry Guard"):
+                    continue
+                key_part = stripped.split("=", 1)[0].strip() if "=" in stripped else ""
+                if key_part in managed_root_keys:
+                    continue
+                if stripped or preserved_root_lines:
+                    preserved_root_lines.append(raw_line)
+            else:
+                cur_lines.append(raw_line)
+        _flush()
+
+    out_parts = [
         f"# Managed by Foundry Guard (revision {revision})\n"
         f'model = "{model}"\n'
         f'model_provider = "{provider_id}"\n'
-        f'model_reasoning_effort = "{reasoning_effort}"\n\n'
-        f"[model_providers.{provider_id}]\n"
+        f'model_reasoning_effort = "{reasoning_effort}"\n'
+    ]
+    if preserved_root_lines:
+        clean_root = "\n".join(preserved_root_lines).strip()
+        if clean_root:
+            out_parts.append(clean_root + "\n")
+
+    out_parts.append(
+        f"\n[model_providers.{provider_id}]\n"
         f'name = "{provider_name}"\n'
         f'base_url = "{base_url}"\n'
         f'env_key = "{env_key}"\n'
@@ -201,6 +259,16 @@ def render_codex_toml(profile: dict[str, Any]) -> str:
         f"[features]\n"
         f"multi_agent = {'true' if multi_agent else 'false'}\n"
     )
+    if existing_features_lines:
+        extra_feat = "\n".join(existing_features_lines).strip()
+        if extra_feat:
+            out_parts[-1] += extra_feat + "\n"
+
+    for hdr, blk_lines in preserved_blocks:
+        body_txt = "\n".join(blk_lines).rstrip()
+        out_parts.append(f"\n[{hdr}]\n{body_txt}\n" if body_txt else f"\n[{hdr}]\n")
+
+    return "".join(out_parts)
 
 
 def update_shell_rc(rc_path: Path, env_key: str, api_key: str) -> None:
@@ -240,6 +308,10 @@ def write_atomic_config(config_file: Path, content: str) -> Path | None:
     if config_file.exists():
         backup_path = config_file.with_suffix(".toml.bak")
         shutil.copy2(config_file, backup_path)
+        try:
+            os.chmod(backup_path, stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            pass
 
     fd, tmp_name = tempfile.mkstemp(dir=str(config_file.parent), prefix=".config.", suffix=".toml")
     try:
@@ -277,7 +349,8 @@ def apply_codex_profile(
     snapshot = create_snapshot(target_home, env_key, capture_os_env=apply_os_env)
 
     config_file = target_home / ".codex" / "config.toml"
-    rendered = render_codex_toml(profile)
+    existing_toml = config_file.read_text(encoding="utf-8", errors="ignore") if config_file.exists() else ""
+    rendered = render_codex_toml(profile, existing_toml=existing_toml)
     backup_path = write_atomic_config(config_file, rendered)
 
     api_key = profile.get("api_key")

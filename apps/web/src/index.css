@@ -6,10 +6,22 @@
     letter-spacing: -0.012em;
   }
 
+  html[data-font-scale="lg"] {
+    font-size: 106.25%;
+  }
+
+  html[data-font-scale="xl"] {
+    font-size: 112.5%;
+  }
+
   .font-mono-tabular {
     font-family: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-variant-numeric: tabular-nums;
   }
+}
+
+.masked-secret-disc {
+  -webkit-text-security: disc;
 }
 
 .apple-card {

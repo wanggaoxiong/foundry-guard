@@ -848,6 +848,334 @@ def test_v36_strict_path_scope_4d_unit_rates_calibration_and_direct_ledger(clien
     assert abs(dbkt["cost_usd"] - 0.5625) < 0.001
 
 
+def test_v40_rollback_safe_explicit_inserts_and_sqlite_wal_full_pragma(client: TestClient) -> None:
+    import re
+
+    # 1. Verify SQLite Crash-Durability PRAGMAs (WAL + synchronous=FULL=2)
+    db = client.app.state.demo_bundle.db
+    with db.connect() as conn:
+        jm = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+        sync_val = conn.execute("PRAGMA synchronous;").fetchone()[0]
+        assert str(jm).lower() == "wal"
+        assert int(sync_val) == 2  # 2 == FULL
+
+    # 2. Iron-Gate Code Scan: ZERO column-less positional `INSERT INTO <table> VALUES` across all backend modules!
+    server_pkg = REPO_ROOT / "apps" / "server" / "foundry_guard"
+    positional_insert_re = re.compile(r"INSERT\s+(?:OR\s+\w+\s+)?INTO\s+[a-zA-Z0-9_]+\s+VALUES", re.IGNORECASE)
+    offenders: list[str] = []
+    for py_file in sorted(server_pkg.glob("*.py")):
+        src = py_file.read_text(encoding="utf-8")
+        for m in positional_insert_re.finditer(src):
+            offenders.append(f"{py_file.name}: {m.group(0)}")
+    assert offenders == [], f"Found rollback-unsafe positional INSERTs: {offenders}"
+
+
+def test_v40_console_auth_fail_closed_empty_passcode_expiry_and_rbac(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from foundry_guard.database import hash_virtual_key
+    from foundry_guard.main import create_app
+
+    # 1. Fail-Closed when FG_REQUIRE_CONSOLE_AUTH=true and NO passcode is set -> must reject empty login!
+    monkeypatch.setenv("FG_AZURE_MODE", "twin")
+    monkeypatch.setenv("FG_REQUIRE_CONSOLE_AUTH", "true")
+    monkeypatch.delenv("FG_ADMIN_PASSCODE", raising=False)
+    monkeypatch.delenv("FG_ADMIN_TOKEN", raising=False)
+
+    app_nopass = create_app(db_path=str(tmp_path / "nopass_demo.db"))
+    with TestClient(app_nopass) as c_no:
+        assert c_no.get("/api/v1/health").status_code == 200
+        assert c_no.get("/api/v1/pulse").status_code == 401
+        bad_login = c_no.post("/api/v1/auth/login", json={"email": "attacker@lan", "passcode": ""})
+        assert bad_login.status_code == 503
+
+    # 2. Set FG_ADMIN_PASSCODE -> verify login, RBAC (member blocked from mutating), and session expiry enforcement!
+    monkeypatch.setenv("FG_ADMIN_PASSCODE", "prod-strong-pass-2026")
+    app_sec = create_app(db_path=str(tmp_path / "sec_demo.db"))
+    with TestClient(app_sec) as c_sec:
+        assert c_sec.post("/api/v1/auth/login", json={"passcode": "wrong"}).status_code == 401
+
+        member_tok = c_sec.post(
+            "/api/v1/auth/login",
+            json={"email": "viewer@contoso.com", "passcode": "prod-strong-pass-2026", "role": "member"},
+        ).json()["session_token"]
+        assert c_sec.get("/api/v1/pulse", headers={"X-FG-Session": member_tok}).status_code == 200
+        # Member cannot execute mutating admin endpoints!
+        assert (
+            c_sec.post(
+                "/api/v1/principals",
+                headers={"X-FG-Session": member_tok},
+                json={"email": "x@contoso.com", "display_name": "X"},
+            ).status_code
+            == 403
+        )
+
+        admin_tok = c_sec.post(
+            "/api/v1/auth/login",
+            json={"email": "admin@contoso.com", "passcode": "prod-strong-pass-2026", "role": "admin"},
+        ).json()["session_token"]
+        assert (
+            c_sec.post(
+                "/api/v1/principals",
+                headers={"X-FG-Session": admin_tok},
+                json={"email": "ok@contoso.com", "display_name": "OK"},
+            ).status_code
+            == 200
+        )
+
+        # Force-expire the session in SQLite and verify immediate 401 rejection
+        with app_sec.state.live_bundle.db.connect() as conn:
+            conn.execute(
+                "UPDATE auth_sessions SET expires_at = '2020-01-01T00:00:00+00:00' WHERE token_hash = ?",
+                (hash_virtual_key(admin_tok),),
+            )
+        assert c_sec.get("/api/v1/pulse", headers={"X-FG-Session": admin_tok}).status_code == 401
+
+
+def test_v40_zero_plaintext_secrets_at_rest_idempotent_codex_and_grace_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from foundry_guard.main import create_app
+
+    monkeypatch.setenv("FG_AZURE_MODE", "auto")
+    monkeypatch.setenv("FG_DISABLE_BG_COLLECTOR", "true")
+    monkeypatch.setenv("IGNORE_RUNTIME_SETTINGS", "1")
+    live_db_file = tmp_path / "foundry_guard_live.db"
+    demo_db_file = tmp_path / "foundry_guard_demo.db"
+
+    app = create_app(db_path=str(live_db_file))
+    raw_sp_secret = "SUPER_SECRET_SP_VALUE_99887766"
+    raw_bearer = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.SUPER_SECRET_BEARER_TOKEN"
+    raw_gw_key = "sk-litellm-master-secret-55443322"
+    raw_webhook = "https://contoso.webhook.office.com/webhookb2/secret-guid-token-1234567890"
+
+    with TestClient(app) as c:
+        c.put(
+            "/api/v1/settings/connection",
+            json={
+                "workspace_mode": "demo_sandbox",
+                "auth_method": "service_principal",
+                "tenant_id": "t-123",
+                "client_id": "c-123",
+                "client_secret": raw_sp_secret,
+                "bearer_token": raw_bearer,
+            },
+        )
+        c.post(
+            "/api/v1/accounts",
+            json={
+                "alias": "Encrypted SP Account",
+                "cloud_env": "AzureCloud",
+                "auth_type": "service_principal",
+                "tenant_id": "t-456",
+                "client_id": "c-456",
+                "client_secret": raw_sp_secret,
+                "bearer_token": raw_bearer,
+            },
+        )
+        c.post(
+            "/api/v1/gateways/bootstrap",
+            json={
+                "target_type": "external_url",
+                "external_endpoint": "http://127.0.0.1:59991",
+                "admin_key": raw_gw_key,
+                "engine": "litellm",
+            },
+        )
+        c.put(
+            "/api/v1/alerts/channels",
+            json={
+                "email_to": "sec@contoso.com",
+                "smtp_host": "",
+                "sms_to": "+8613800000000",
+                "sms_webhook_url": raw_webhook,
+                "teams_webhook_url": raw_webhook,
+            },
+        )
+        c.post(
+            "/api/v1/telemetry/ingest",
+            json={
+                "principal_email": "alice@contoso.com",
+                "prompt_preview": "Leaked AZURE_API_KEY=sk-live-abcdef1234567890987654321 in prompt",
+            },
+        )
+
+        # Alerts API must mask webhook URLs; Ledger must redact inline secrets
+        alerts_json = c.get("/api/v1/alerts").json()
+        assert raw_webhook not in json.dumps(alerts_json)
+        assert "••••" in alerts_json["channels_config"]["teams_webhook_url"]
+        ledger_json = c.get("/api/v1/ledger").json()
+        assert "sk-live-abcdef1234567890987654321" not in json.dumps(ledger_json)
+
+        # Idempotent Multi-Device Codex Profile + 24h Grace Window on explicit key rotation!
+        prof1 = c.get("/api/v1/codex/profile?email=alice@contoso.com").json()
+        prof2 = c.get("/api/v1/codex/profile?email=alice@contoso.com").json()
+        assert prof1["api_key"] == prof2["api_key"]  # Laptop A & DevBox B receive the SAME key without killing each other!
+
+        old_key = prof1["api_key"]
+        principals = c.get("/api/v1/principals").json()["items"]
+        alice_id = next(p["id"] for p in principals if p["email"] == "alice@contoso.com")
+        rot = c.post(f"/api/v1/principals/{alice_id}/rotate-key").json()
+        new_key = rot["one_time_virtual_key"]
+        assert new_key != old_key
+
+        # Both old_key (within 24h grace window) and new_key work seamlessly on /v1/models!
+        assert c.get("/v1/models", headers={"Authorization": f"Bearer {old_key}"}).status_code == 200
+        assert c.get("/v1/models", headers={"Authorization": f"Bearer {new_key}"}).status_code == 200
+
+    # Inspect raw bytes of BOTH live & demo SQLite files (including -wal) -> ZERO plaintext secrets!
+    for fpath in tmp_path.glob("foundry_guard_*"):
+        raw_bytes = fpath.read_bytes()
+        for secret_str in (raw_sp_secret, raw_bearer, raw_gw_key, raw_webhook, "sk-live-abcdef1234567890987654321"):
+            assert secret_str.encode("utf-8") not in raw_bytes, f"Plaintext secret leaked in {fpath.name}!"
+    assert demo_db_file.exists()
+
+
+def test_v40_ide_endpoints_budget_cutoff_ext_dedup_ptu_and_lossless_toml(client: TestClient, tmp_path: Path) -> None:
+    from foundry_guard.database import utc_now_iso
+
+    # 1. Create a tight-budget developer and verify GET /v1/models, /v1/embeddings, /v1/messages & Pre-Flight Budget Gate!
+    created = client.post(
+        "/api/v1/principals",
+        json={
+            "email": "tight@contoso.com",
+            "display_name": "Tight Budget Dev",
+            "allowed_regions": ["eastus2", "swedencentral"],
+            "allowed_models": ["gpt-5.4", "claude-sonnet-4.5"],
+            "daily_budget_usd": 0.50,
+            "monthly_budget_usd": 5.00,
+        },
+    ).json()
+    vk = created["virtual_key"]
+    hdr = {"Authorization": f"Bearer {vk}"}
+
+    models_res = client.get("/v1/models", headers=hdr)
+    assert models_res.status_code == 200
+    model_ids = [m["id"] for m in models_res.json()["data"]]
+    assert "gpt-5.4" in model_ids and "deepseek-r1" not in model_ids
+
+    msg_res = client.post("/v1/messages", headers=hdr, json={"model": "claude-sonnet-4.5", "messages": [{"role": "user", "content": "hi"}]})
+    assert msg_res.status_code == 200
+    assert msg_res.json()["type"] == "message"
+
+    # Unmatched /v1/* endpoint must return JSON 404 (NEVER SPA HTML!)
+    unmatched = client.get("/v1/unknown-ide-probe", headers=hdr)
+    assert unmatched.status_code == 404
+    assert unmatched.json()["error"]["code"] == "unknown_endpoint"
+
+    # Insert $0.55 spend today for tight@contoso.com -> next request is blocked PRE-FLIGHT with 429 budget_exceeded!
+    client.post(
+        "/api/v1/telemetry/ingest",
+        json={
+            "principal_email": "tight@contoso.com",
+            "region": "eastus2",
+            "resource_name": "foundry-eastus2-prod",
+            "deployment_name": "gpt-5.4",
+            "model_name": "gpt-5.4",
+            "usage": {"uncached_input_tokens": 250000, "output_tokens": 1000},
+        },
+    )
+    over_budget = client.post("/v1/responses", headers=hdr, json={"model": "gpt-5.4", "input": "Blocked before upstream"})
+    assert over_budget.status_code == 429
+    assert over_budget.json()["error"]["code"] == "budget_exceeded"
+
+    # 2. Verify External Gateway (LiteLLM) Deduplication against Azure Monitor Direct Metrics (No 200% Double Counting!)
+    now_iso = utc_now_iso()
+    db = client.app.state.demo_bundle.db
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO cloud_direct_metrics (
+                bucket_id, bucket_timestamp, region, resource_name, deployment_name,
+                model_name, requests_count, prompt_tokens, cache_read_tokens,
+                output_tokens, total_tokens, estimated_cost_usd, synced_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("bkt-dedup-ext", now_iso, "eastus2", "foundry-eastus2-prod", "gpt-5.4", "gpt-5.4", 5, 50000, 0, 5000, 55000, 0.175, now_iso),
+        )
+    # Ingest 3 LiteLLM calls hitting the SAME foundry-eastus2-prod / gpt-5.4 in the same hour
+    for i in range(3):
+        client.post(
+            "/api/v1/telemetry/litellm-webhook",
+            json={
+                "id": f"ext-dedup-{i}",
+                "model": "azure/gpt-5.4",
+                "api_base": "https://foundry-eastus2-prod.cognitiveservices.azure.com",
+                "prompt_tokens": 10000,
+                "completion_tokens": 1000,
+            },
+        )
+    p_dedup = client.get("/api/v1/pulse?path_filter=all").json()
+    # Net direct calls on gpt-5.4 must be 5 - 3 = 2 (NOT 5!), preventing double-billing!
+    dep_direct = next(
+        d for d in p_dedup["three_path_sources"]["azure_monitor_direct"]["by_deployment"] if d["deployment_name"] == "gpt-5.4"
+    )
+    assert dep_direct["calls"] == 2
+
+    # 3. Verify PTU (ProvisionedManaged) SKU Marginal Cost = $0.00 + PTU Commitment Summary!
+    client.post(
+        "/api/v1/foundry/deployments",
+        json={
+            "resource_name": "foundry-eastus2-prod",
+            "region": "eastus2",
+            "deployment_name": "gpt-5.4-ptu",
+            "model_name": "gpt-5.4",
+            "sku": "GlobalProvisionedManaged",
+            "capacity_tpm_k": 50,
+        },
+    )
+    ptu_ing = client.post(
+        "/api/v1/telemetry/ingest",
+        json={
+            "principal_email": "alice@contoso.com",
+            "region": "eastus2",
+            "resource_name": "foundry-eastus2-prod",
+            "deployment_name": "gpt-5.4-ptu",
+            "model_name": "gpt-5.4",
+            "usage": {"uncached_input_tokens": 100000, "output_tokens": 5000},
+        },
+    ).json()["invocation"]
+    assert ptu_ing["cost_usd"] == 0.0
+    assert ptu_ing["baseline_cost_usd"] > 0.25
+    pulse_ptu = client.get("/api/v1/pulse").json()
+    assert pulse_ptu["ptu_summary"]["ptu_deployments_count"] >= 1
+    assert pulse_ptu["ptu_summary"]["window_commitment_usd"] > 0
+
+    # 4. Verify Pure Read-Only Gateway Previewer & Lossless Codex TOML Merge preserving [mcp_servers.*]
+    gw_before = len(client.get("/api/v1/gateways").json()["items"])
+    prev = client.post("/api/v1/gateways/preview", json={"engine": "litellm", "upstream_mode": "fg_bridge"}).json()
+    assert len(client.get("/api/v1/gateways").json()["items"]) == gw_before
+    assert "your-foundry-resource" not in prev["litellm_config_yaml"]
+    assert "gpt-5.4" in prev["discovered_models"]
+
+    fake_codex_home = tmp_path / "dev-home"
+    (fake_codex_home / ".codex").mkdir(parents=True)
+    (fake_codex_home / ".codex" / "config.toml").write_text(
+        'model = "old-model"\n\n[mcp_servers.github]\ncommand = "npx"\nargs = ["-y", "@modelcontextprotocol/server-github"]\n',
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(CODEX_SYNC_PY),
+            "--home-dir",
+            str(fake_codex_home),
+            "--base-url",
+            "http://127.0.0.1:8787/v1",
+            "--model",
+            "gpt-6.2-sol",
+            "--api-key",
+            "fg-vk-test-merge",
+            "--no-os-env",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.returncode == 0
+    merged_toml = (fake_codex_home / ".codex" / "config.toml").read_text(encoding="utf-8")
+    assert 'model = "gpt-6.2-sol"' in merged_toml
+    assert "[mcp_servers.github]" in merged_toml
+    assert "@modelcontextprotocol/server-github" in merged_toml
+
+
+
 
 
 

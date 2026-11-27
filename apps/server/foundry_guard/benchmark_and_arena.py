@@ -8,6 +8,7 @@ import secrets
 import shutil
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -74,21 +75,7 @@ class BenchmarkAndFinOpsEngine:
         self.telemetry = telemetry
         self.local_vault = local_vault
         self.token_provider = token_provider
-        self._ensure_table()
-
-    def _ensure_table(self) -> None:
-        with self.db.connect() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS benchmark_runs (
-                    id TEXT PRIMARY KEY,
-                    scenario TEXT NOT NULL,
-                    probe_mode TEXT NOT NULL,
-                    results_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                )
-                """
-            )
+        self._local_edge_cache: tuple[dict[str, Any], float] | None = None
 
     def get_passive_performance_summary(self) -> list[dict[str, Any]]:
         """Computes real observed TTFT (P50/P95), Output TPS, and error rates from request_ledger."""
@@ -142,6 +129,25 @@ class BenchmarkAndFinOpsEngine:
         est_input_tokens = max(64, len(prompt) // 3)
         out_tokens = req.expected_output_tokens
 
+        if req.live_probe:
+            consent = self.db.get_setting("consent_policy")
+            conn_cfg = self.db.get_setting("connection_settings")
+            is_live_ws = conn_cfg.get("workspace_mode") == "azure_live" and os.environ.get("FG_AZURE_MODE") != "twin"
+            if is_live_ws and not consent.get("l2_live_benchmark_probes", False):
+                raise ValueError(
+                    "真实流式拨测 (live_probe) 会消耗少量 Token，请先在「连接与授权」中开启 L2 主动拨测授权开关，或取消勾选真实拨测使用 $0 架构校准测速。"
+                )
+            utc_today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+            with self.db.connect() as conn:
+                probe_spent = float(
+                    conn.execute(
+                        "SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS s FROM finops_meta_cost_ledger WHERE feature_key = 'active_benchmark_probe' AND created_at >= ?",
+                        (utc_today,),
+                    ).fetchone()["s"]
+                )
+            if probe_spent >= 0.50:
+                raise ValueError(f"今日主动拨测元成本已触及 $0.50 安全熔断上限（当前 ${probe_spent:.4f}），已自动保护账户预算。")
+
         with self.db.connect() as conn:
             deps = {
                 r["deployment_name"]: dict(r)
@@ -153,10 +159,9 @@ class BenchmarkAndFinOpsEngine:
             }
 
         bearer = self.token_provider() if req.live_probe else None
-        results: list[dict[str, Any]] = []
-        actual_probe_mode = "calibrated_zero_cost"
+        actual_probe_modes: list[str] = []
 
-        for model_id in req.target_models[:6]:
+        def _probe_single(model_id: str) -> dict[str, Any]:
             dep = deps.get(model_id)
             res = resources.get(dep["resource_id"]) if dep else None
             allocated_tpm = int(dep["capacity_tpm_k"]) * 1000 if dep else 200_000
@@ -166,14 +171,15 @@ class BenchmarkAndFinOpsEngine:
             ttft_ms: int | None = None
             e2e_ms: int | None = None
             actual_out_tokens = out_tokens
+            actual_in_tokens = est_input_tokens
 
-            # Optional real HTTP probe against live Azure Foundry deployment
             if req.live_probe and bearer and res and res.get("endpoint") and "foundry-" not in res["endpoint"]:
                 endpoint = str(res["endpoint"]).rstrip("/")
                 url = f"{endpoint}/openai/deployments/{model_id}/chat/completions?api-version=2025-04-01-preview"
                 t0 = time.perf_counter()
                 first_byte_ms = None
-                chunks_text = ""
+                chunks_chars = 0
+                captured_u: dict[str, Any] = {}
                 try:
                     with httpx.Client(timeout=20.0) as client:
                         with client.stream(
@@ -184,23 +190,48 @@ class BenchmarkAndFinOpsEngine:
                                 "messages": [{"role": "user", "content": prompt}],
                                 "max_completion_tokens": min(160, out_tokens),
                                 "stream": True,
+                                "stream_options": {"include_usage": True},
                             },
                         ) as resp:
                             if resp.status_code == 200:
-                                actual_probe_mode = "azure_live_stream"
+                                actual_probe_modes.append("azure_live_stream")
                                 for line in resp.iter_lines():
                                     if first_byte_ms is None and line:
                                         first_byte_ms = max(25, int((time.perf_counter() - t0) * 1000))
                                     if line.startswith("data: ") and line[6:].strip() != "[DONE]":
-                                        chunks_text += line
+                                        try:
+                                            evt = json.loads(line[6:])
+                                            if isinstance(evt.get("usage"), dict):
+                                                captured_u = evt["usage"]
+                                            for ch in evt.get("choices") or []:
+                                                chunks_chars += len(str((ch.get("delta") or {}).get("content") or ""))
+                                        except Exception:
+                                            pass
                                 e2e_ms = max((first_byte_ms or 80) + 40, int((time.perf_counter() - t0) * 1000))
                                 ttft_ms = first_byte_ms or int(e2e_ms * 0.35)
-                                actual_out_tokens = max(32, min(160, len(chunks_text) // 45))
+                                actual_in_tokens = int(captured_u.get("prompt_tokens") or est_input_tokens)
+                                actual_out_tokens = int(captured_u.get("completion_tokens") or max(24, chunks_chars // 4))
+                                c_meta = self.telemetry.calculate_cost(
+                                    model_id,
+                                    {
+                                        "uncached_input_tokens": actual_in_tokens,
+                                        "cache_read_tokens": 0,
+                                        "cache_write_tokens": 0,
+                                        "output_tokens": actual_out_tokens,
+                                    },
+                                )
+                                self.db.log_meta_cost(
+                                    feature_key="active_benchmark_probe",
+                                    provider="azure_foundry_llm",
+                                    model_or_sku=model_id,
+                                    usage_qty=actual_in_tokens + actual_out_tokens,
+                                    unit_type="tokens",
+                                    estimated_cost_usd=c_meta["cost_usd"],
+                                )
                 except Exception:
                     ttft_ms = None
 
             if ttft_ms is None or e2e_ms is None:
-                # Deterministic + slight jitter architectural benchmark (zero token spend!)
                 base_ttft, base_tps = CALIBRATED_PROFILES.get(
                     model_id,
                     (85, 65.0) if model_id.startswith("local:") else (260, 85.0),
@@ -218,36 +249,38 @@ class BenchmarkAndFinOpsEngine:
                 cached_70_cost = 0.0
             else:
                 in_r, cr_r, _, out_r = self.telemetry.get_model_rates(model_id)
-                uncached_cost = (est_input_tokens * in_r + actual_out_tokens * out_r) / 1_000_000.0
-                cached_70_cost = ((est_input_tokens * 0.3 * in_r) + (est_input_tokens * 0.7 * cr_r) + actual_out_tokens * out_r) / 1_000_000.0
+                uncached_cost = (actual_in_tokens * in_r + actual_out_tokens * out_r) / 1_000_000.0
+                cached_70_cost = ((actual_in_tokens * 0.3 * in_r) + (actual_in_tokens * 0.7 * cr_r) + actual_out_tokens * out_r) / 1_000_000.0
 
-            # Speed-to-Cost Value Score (higher TPS, lower TTFT, lower cost -> higher 0-100 score)
             speed_score = min(60.0, (output_tps / 2.2) + max(0.0, (500 - ttft_ms) / 25.0))
             cost_score = 40.0 if cached_70_cost == 0 else min(40.0, 0.08 / max(0.0002, cached_70_cost))
             value_score = int(round(min(99.0, max(35.0, speed_score + cost_score))))
 
-            results.append(
-                {
-                    "model_name": model_id,
-                    "region": region,
-                    "ttft_ms": ttft_ms,
-                    "e2e_latency_ms": e2e_ms,
-                    "output_tps": output_tps,
-                    "allocated_rpm": allocated_rpm,
-                    "allocated_tpm": allocated_tpm,
-                    "est_max_concurrency": max(1, int(allocated_tpm / max(500, est_input_tokens + actual_out_tokens))),
-                    "single_call_cost_usd": round(uncached_cost, 6),
-                    "cached_70_cost_usd": round(cached_70_cost, 6),
-                    "value_score": value_score,
-                }
-            )
+            return {
+                "model_name": model_id,
+                "region": region,
+                "ttft_ms": ttft_ms,
+                "e2e_latency_ms": e2e_ms,
+                "output_tps": output_tps,
+                "allocated_rpm": allocated_rpm,
+                "allocated_tpm": allocated_tpm,
+                "est_max_concurrency": max(1, int(allocated_tpm / max(500, actual_in_tokens + actual_out_tokens))),
+                "single_call_cost_usd": round(uncached_cost, 6),
+                "cached_70_cost_usd": round(cached_70_cost, 6),
+                "value_score": value_score,
+            }
 
+        targets = list(req.target_models[:6])
+        with ThreadPoolExecutor(max_workers=min(6, max(1, len(targets)))) as pool:
+            results = list(pool.map(_probe_single, targets))
+
+        actual_probe_mode = "azure_live_stream" if actual_probe_modes else "calibrated_zero_cost"
         results.sort(key=lambda r: r["value_score"], reverse=True)
         run_id = f"bench-{secrets.token_hex(4)}"
         now_iso = utc_now_iso()
         with self.db.connect() as conn:
             conn.execute(
-                "INSERT INTO benchmark_runs VALUES (?,?,?,?,?)",
+                "INSERT INTO benchmark_runs (id, scenario, probe_mode, results_json, created_at) VALUES (?, ?, ?, ?, ?)",
                 (run_id, req.prompt_preset, actual_probe_mode, json.dumps(results), now_iso),
             )
 
@@ -330,8 +363,11 @@ class BenchmarkAndFinOpsEngine:
             "comparisons": comparisons,
         }
 
-    def get_local_edge_metrics(self) -> dict[str, Any]:
-        """Dedicated metrics view for Local Edge Dashboard (separate from Cloud Foundry Dashboard)."""
+    def get_local_edge_metrics(self, force: bool = False) -> dict[str, Any]:
+        """Dedicated metrics view for Local Edge with 30s SWR cache so lsof/sysctl never spam."""
+        now_mono = time.monotonic()
+        if not force and self._local_edge_cache and self._local_edge_cache[1] > now_mono:
+            return self._local_edge_cache[0]
         cpu_cores = os.cpu_count() or 8
         try:
             load_1m, load_5m, _ = os.getloadavg()
@@ -380,7 +416,7 @@ class BenchmarkAndFinOpsEngine:
         # Estimate equivalent cloud API spend saved by keeping sensitive/local calls on device ($3.5 / 1M blended)
         shadow_savings_usd = round((local_toks * 3.50) / 1_000_000.0, 4)
 
-        return {
+        payload = {
             "hardware": {
                 "os": platform.system(),
                 "arch": platform.machine(),
@@ -405,3 +441,5 @@ class BenchmarkAndFinOpsEngine:
                 "privacy_locality": "100% On-Device / Loopback",
             },
         }
+        self._local_edge_cache = (payload, now_mono + 30.0)
+        return payload

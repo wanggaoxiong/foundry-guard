@@ -18,6 +18,8 @@ from typing import Any
 
 import httpx
 
+from .crypto_and_redaction import ENC_PREFIX, EnvelopeCipher
+
 
 SECRET_PATTERNS = [
     ("AZURE_FOUNDRY_KEY", re.compile(r"(AZURE_(?:OPENAI_)?API_KEY|FOUNDRY_API_KEY|OPENAI_API_KEY)\s*[=:]\s*['\"]?([A-Za-z0-9_\-\.]{16,})['\"]?")),
@@ -61,6 +63,7 @@ class LocalRadarAndConfigVault:
             os.chmod(self.vault_root, 0o700)
         except OSError:
             pass
+        self.cipher = EnvelopeCipher(key_dir=self.vault_root)
 
     def _sandbox_root(self) -> Path:
         sb = self.vault_root.parent / "local-scan-sandbox"
@@ -423,6 +426,11 @@ class LocalRadarAndConfigVault:
                                 rf"\1\2\3{replacement_virtual_key}\3",
                                 line,
                             )
+                            line = re.sub(
+                                r"(AZURE_OPENAI_ENDPOINT|OPENAI_BASE_URL)(\s*[=:]\s*)(['\"]?)(https?://[^\s'\"]+)\3",
+                                r"\1\2\3http://127.0.0.1:8787\3",
+                                line,
+                            )
                         new_lines.append(line)
                     after = "\n".join(new_lines) + ("\n" if before.endswith("\n") else "")
 
@@ -507,13 +515,14 @@ class LocalRadarAndConfigVault:
         files_entries: list[dict[str, Any]] = []
         for path_str, edit in planned_edits.items():
             raw_before = edit["before"].encode("utf-8")
+            b64_plain = base64.b64encode(raw_before).decode("ascii") if edit["existed"] else None
             files_entries.append(
                 {
                     "file_path": path_str,
                     "existed": bool(edit["existed"]),
                     "before_mode": int(edit["before_mode"]),
                     "sha256": _sha256_bytes(raw_before),
-                    "content_b64": base64.b64encode(raw_before).decode("ascii") if edit["existed"] else None,
+                    "content_b64": self.cipher.encrypt(b64_plain) if b64_plain is not None else None,
                 }
             )
 
@@ -583,7 +592,9 @@ class LocalRadarAndConfigVault:
                 continue
             p = Path(entry["file_path"])
             if entry["existed"] and entry.get("content_b64") is not None:
-                raw = base64.b64decode(entry["content_b64"])
+                stored_blob = str(entry["content_b64"])
+                b64_str = self.cipher.decrypt(stored_blob) if stored_blob.startswith(ENC_PREFIX) else stored_blob
+                raw = base64.b64decode(b64_str)
                 if _sha256_bytes(raw) != entry["sha256"]:
                     raise RuntimeError(f"SHA-256 integrity check failed for {p}")
                 p.parent.mkdir(parents=True, exist_ok=True)

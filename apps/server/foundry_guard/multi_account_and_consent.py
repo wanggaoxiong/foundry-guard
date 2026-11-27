@@ -88,9 +88,16 @@ class MultiAccountAndConsentEngine:
             az_dir = str(profile_path)
 
         now_iso = utc_now_iso()
+        enc_secret = self.db.encrypt_secret(req.client_secret.strip()) if req.client_secret.strip() else ""
+        enc_bearer = self.db.encrypt_secret(req.bearer_token.strip()) if req.bearer_token.strip() else ""
         with self.db.connect() as conn:
             conn.execute(
-                "INSERT INTO cloud_accounts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                """
+                INSERT INTO cloud_accounts (
+                    id, alias, cloud_env, auth_type, az_config_dir, tenant_id, client_id,
+                    client_secret, bearer_token, selected_subscriptions_json, user_principal, enabled, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
                 (
                     acct_id,
                     req.alias.strip(),
@@ -99,14 +106,15 @@ class MultiAccountAndConsentEngine:
                     az_dir,
                     req.tenant_id.strip(),
                     req.client_id.strip(),
-                    req.client_secret.strip(),
-                    req.bearer_token.strip(),
+                    enc_secret,
+                    enc_bearer,
                     json.dumps(req.selected_subscriptions),
                     req.client_id.strip() if req.auth_type == "service_principal" else "",
                     1 if req.enabled else 0,
                     now_iso,
                 ),
             )
+        self.db.log_business_event("cloud_account_connected", entity_id=acct_id, detail=f"{req.alias} ({req.cloud_env})")
         return next(a for a in self.list_accounts() if a["id"] == acct_id)
 
     def patch_account(self, account_id: str, req: CloudAccountPatchRequest) -> dict[str, Any]:
@@ -118,8 +126,16 @@ class MultiAccountAndConsentEngine:
             sel_subs = json.dumps(req.selected_subscriptions) if req.selected_subscriptions is not None else row["selected_subscriptions_json"]
             tenant_id = req.tenant_id.strip() if req.tenant_id is not None else row["tenant_id"]
             client_id = req.client_id.strip() if req.client_id is not None else row["client_id"]
-            client_secret = req.client_secret.strip() if (req.client_secret is not None and req.client_secret != "") else row["client_secret"]
-            bearer_token = req.bearer_token.strip() if (req.bearer_token is not None and req.bearer_token != "") else row["bearer_token"]
+            client_secret = (
+                self.db.encrypt_secret(req.client_secret.strip())
+                if (req.client_secret is not None and req.client_secret.strip() not in ("", "••••••••"))
+                else row["client_secret"]
+            )
+            bearer_token = (
+                self.db.encrypt_secret(req.bearer_token.strip())
+                if (req.bearer_token is not None and req.bearer_token.strip() not in ("", "••••••••"))
+                else row["bearer_token"]
+            )
             enabled = (1 if req.enabled else 0) if req.enabled is not None else row["enabled"]
 
             conn.execute(
@@ -225,15 +241,17 @@ class MultiAccountAndConsentEngine:
 
         auth_type = acct.get("auth_type", "host_az_cli")
         token: str | None = None
+        dec_secret = self.db.decrypt_secret(str(acct.get("client_secret") or ""))
+        dec_bearer = self.db.decrypt_secret(str(acct.get("bearer_token") or ""))
 
-        if auth_type == "service_principal" and acct.get("tenant_id") and acct.get("client_id") and acct.get("client_secret"):
+        if auth_type == "service_principal" and acct.get("tenant_id") and acct.get("client_id") and dec_secret:
             try:
                 resp = httpx.post(
                     f"{endpoints['login_base']}/{acct['tenant_id']}/oauth2/v2.0/token",
                     data={
                         "grant_type": "client_credentials",
                         "client_id": acct["client_id"],
-                        "client_secret": acct["client_secret"],
+                        "client_secret": dec_secret,
                         "scope": f"{resource_url.rstrip('/')}/.default",
                     },
                     timeout=8.0,
@@ -242,8 +260,8 @@ class MultiAccountAndConsentEngine:
                     token = resp.json().get("access_token")
             except Exception:
                 token = None
-        elif auth_type == "bearer_token" and acct.get("bearer_token"):
-            token = str(acct["bearer_token"]).strip()
+        elif auth_type == "bearer_token" and dec_bearer:
+            token = dec_bearer.strip()
         elif auth_type in ("host_az_cli", "isolated_az_profile"):
             az_bin = self.az_manager.resolve_az_binary()
             if az_bin:
@@ -373,6 +391,8 @@ class MultiAccountAndConsentEngine:
 
         return {
             "consent": consent,
+            "governance_stage": self.db.get_setting("governance_stage"),
+            "four_layer_telemetry": self.db.get_four_layer_telemetry_summary(),
             "estimated_monthly_meta_cost_usd": total_meta_monthly,
             "components": components,
             "least_privilege_cli_script": least_privilege_cli,

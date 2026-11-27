@@ -31,7 +31,14 @@ interface ConsentState {
 export const ArchitectureAndConsentView: React.FC = () => {
   const [components, setComponents] = useState<ComponentNode[]>([]);
   const [consent, setConsent] = useState<ConsentState | null>(null);
+  const [localDailyGb, setLocalDailyGb] = useState(0.5);
   const [metaCostUsd, setMetaCostUsd] = useState(0);
+  const [fourLayer, setFourLayer] = useState<{
+    layer1_business_funnel?: Array<{ event_name: string; count: number }>;
+    layer2_ops_reach?: { total_dispatched: number; acknowledged_or_acted: number; action_rate_pct: number; saved_minutes_est: number };
+    layer3_system_routing?: Array<{ engine_tier: string; calls: number; avg_latency_ms: number }>;
+    layer4_self_meta_cost?: { observed_30d_meta_cost_usd: number; by_feature: Array<{ feature_key: string; events: number; cost_usd: number }> };
+  } | null>(null);
   const [cliScript, setCliScript] = useState("");
   const [selectedNode, setSelectedNode] = useState<ComponentNode | null>(null);
   const [copiedCli, setCopiedCli] = useState(false);
@@ -44,11 +51,14 @@ export const ArchitectureAndConsentView: React.FC = () => {
   const loadBlueprint = async () => {
     const res = await apiFetch<{
       consent: ConsentState;
+      four_layer_telemetry?: typeof fourLayer;
       estimated_monthly_meta_cost_usd: number;
       components: ComponentNode[];
       least_privilege_cli_script: string;
     }>("/api/v1/architecture");
     setConsent(res.consent);
+    setLocalDailyGb(res.consent.estimated_daily_log_gb);
+    setFourLayer(res.four_layer_telemetry || null);
     setMetaCostUsd(res.estimated_monthly_meta_cost_usd);
     setComponents(res.components);
     setCliScript(res.least_privilege_cli_script);
@@ -88,10 +98,10 @@ export const ArchitectureAndConsentView: React.FC = () => {
   };
 
   const statusBadge = (st: ComponentNode["status"]) => {
-    if (st === "enabled") return <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-800">● 已启用</span>;
-    if (st === "consent_required") return <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-amber-900">🔒 待客户授权</span>;
-    if (st === "optional") return <span className="rounded-full bg-black/[0.06] px-2.5 py-0.5 text-[10px] text-[#515154]">按需选配</span>;
-    return <span className="rounded-full bg-red-500/10 px-2.5 py-0.5 text-[10px] text-red-700">已停用</span>;
+    if (st === "enabled") return <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800">● 已启用</span>;
+    if (st === "consent_required") return <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-900">🔒 待授权</span>;
+    if (st === "optional") return <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] text-slate-600">按需选配</span>;
+    return <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] text-slate-500">已静默关闭</span>;
   };
 
   return (
@@ -132,14 +142,64 @@ export const ArchitectureAndConsentView: React.FC = () => {
               min={0.1}
               max={20}
               step={0.1}
-              value={consent.estimated_daily_log_gb}
-              onChange={(e) => void saveConsent({ ...consent, estimated_daily_log_gb: Number(e.target.value) })}
+              value={localDailyGb}
+              onChange={(e) => setLocalDailyGb(Number(e.target.value))}
+              onMouseUp={() => void saveConsent({ ...consent, estimated_daily_log_gb: localDailyGb })}
+              onTouchEnd={() => void saveConsent({ ...consent, estimated_daily_log_gb: localDailyGb })}
               className="w-28 accent-[#1D1D1F]"
             />
-            <span className="font-mono-tabular font-semibold">{consent.estimated_daily_log_gb.toFixed(1)} GB/天</span>
+            <span className="font-mono-tabular font-semibold">{localDailyGb.toFixed(1)} GB/天</span>
           </div>
         )}
       </div>
+
+      {/* 4-Layer Production Telemetry & Observed Meta-Cost Summary */}
+      {fourLayer && (
+        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="apple-card p-4">
+            <div className="text-[11px] font-medium text-[#86868B]">Layer 1 · 业务纳管转化事件</div>
+            <div className="mt-1 font-mono-tabular text-[18px] font-semibold text-[#1D1D1F]">
+              {(fourLayer.layer1_business_funnel || []).reduce((a, b) => a + b.count, 0)}
+            </div>
+            <div className="mt-0.5 text-[11px] text-[#515154] truncate">
+              {(fourLayer.layer1_business_funnel || [])
+                .slice(0, 2)
+                .map((f) => `${f.event_name}(${f.count})`)
+                .join(" · ") || "等待首次治理动作"}
+            </div>
+          </div>
+
+          <div className="apple-card p-4">
+            <div className="text-[11px] font-medium text-[#86868B]">Layer 2 · 告警行动率 & 提效账单</div>
+            <div className="mt-1 font-mono-tabular text-[18px] font-semibold text-emerald-700">
+              省 {fourLayer.layer2_ops_reach?.saved_minutes_est ?? 0} 分钟
+            </div>
+            <div className="mt-0.5 text-[11px] text-[#515154] font-mono-tabular">
+              触达行动率 {fourLayer.layer2_ops_reach?.action_rate_pct ?? 100}% ({fourLayer.layer2_ops_reach?.acknowledged_or_acted ?? 0}/{fourLayer.layer2_ops_reach?.total_dispatched ?? 0})
+            </div>
+          </div>
+
+          <div className="apple-card p-4">
+            <div className="text-[11px] font-medium text-[#86868B]">Layer 3 · L2/L1 零成本前置路由</div>
+            <div className="mt-1 font-mono-tabular text-[18px] font-semibold text-[#1D1D1F]">
+              {(fourLayer.layer3_system_routing || []).find((x) => x.engine_tier === "L2_rule")?.calls ?? 0} 次 $0 拦截
+            </div>
+            <div className="mt-0.5 text-[11px] text-[#515154] font-mono-tabular">
+              L1 大模型穿透 {(fourLayer.layer3_system_routing || []).find((x) => x.engine_tier === "L1_llm")?.calls ?? 0} 次
+            </div>
+          </div>
+
+          <div className="apple-card p-4">
+            <div className="text-[11px] font-medium text-[#86868B]">Layer 4 · 30d 实测平台自身元成本</div>
+            <div className="mt-1 font-mono-tabular text-[18px] font-semibold text-[#1D1D1F]">
+              {formatUsd(fourLayer.layer4_self_meta_cost?.observed_30d_meta_cost_usd ?? 0)}
+            </div>
+            <div className="mt-0.5 text-[11px] text-[#515154]">
+              含语音纠偏 / 主动拨测 / Monitor 查询实测总计
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Interactive Live Architecture Blueprint + Inspector */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
@@ -321,6 +381,54 @@ export const ArchitectureAndConsentView: React.FC = () => {
                 }`}
               >
                 {consent.l2_app_insights_prompt_trace ? "✓ 已授权开启" : "点击授权开启"}
+              </button>
+            </div>
+
+            <div className="flex items-start justify-between gap-3 rounded-2xl border border-black/[0.06] bg-[#F5F5F7]/55 p-4">
+              <div>
+                <div className="font-semibold text-[#1D1D1F]">L2 · 真实流式拨测授权（上限 $0.50/天自动熔断）</div>
+                <div className="text-[11px] text-[#515154] mt-0.5">
+                  允许「测速与比价」向真实云端模型发送短流探测；关闭时仅运行 $0 架构基线测算。
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  toggleMeteredGate(
+                    "l2_live_benchmark_probes",
+                    "开启真实云端流式拨测授权",
+                    "开启后允许主动发送短文本流式推理以实测真实网络 TTFT（内置 $0.50/天 硬熔断保护）。"
+                  )
+                }
+                className={`shrink-0 rounded-full px-3 py-1 text-[11px] font-medium ${
+                  consent.l2_live_benchmark_probes ? "bg-emerald-600 text-white" : "bg-white border border-black/15 text-[#1D1D1F]"
+                }`}
+              >
+                {consent.l2_live_benchmark_probes ? "✓ 已授权开启" : "点击授权开启"}
+              </button>
+            </div>
+
+            <div className="flex items-start justify-between gap-3 rounded-2xl border border-black/[0.06] bg-[#F5F5F7]/55 p-4">
+              <div>
+                <div className="font-semibold text-[#1D1D1F]">L2 · 外部付费短信告警通道授权</div>
+                <div className="text-[11px] text-[#515154] mt-0.5">
+                  开启后允许高危盗刷告警触发付费短信 Webhook（Teams 与邮件通知始终免费可用）。
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  toggleMeteredGate(
+                    "l2_sms_paid_channel",
+                    "开启付费短信告警通道授权",
+                    "外部短信网关通常按条计费（约 $0.01/条，系统内置 5 分钟防刷冷却）。确认授权开启？"
+                  )
+                }
+                className={`shrink-0 rounded-full px-3 py-1 text-[11px] font-medium ${
+                  consent.l2_sms_paid_channel ? "bg-emerald-600 text-white" : "bg-white border border-black/15 text-[#1D1D1F]"
+                }`}
+              >
+                {consent.l2_sms_paid_channel ? "✓ 已授权开启" : "点击授权开启"}
               </button>
             </div>
 

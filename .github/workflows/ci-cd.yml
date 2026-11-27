@@ -1,0 +1,117 @@
+name: Foundry Guard Production Iron-Gate CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  iron-gate-ci:
+    name: Shell + TypeScript + Vitest + Pytest + Multi-Stage Smoke Gate
+    runs-on: ubuntu-latest
+    env:
+      IGNORE_RUNTIME_SETTINGS: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Verify operational shell scripts & version parity
+        run: |
+          bash -n service-ctl.sh start-mac.sh deploy/guardian-sidecar.sh packages/bootstrap/bootstrap-gateway.sh packages/bootstrap/remote-deploy.sh packages/bootstrap/entra-token-daemon.sh
+          python3 - <<'PY'
+          import json, pathlib, re
+          init_v = re.search(r'__version__\s*=\s*"([^"]+)"', pathlib.Path("apps/server/foundry_guard/__init__.py").read_text()).group(1)
+          toml_v = re.search(r'version\s*=\s*"([^"]+)"', pathlib.Path("apps/server/pyproject.toml").read_text()).group(1)
+          pkg_v = json.loads(pathlib.Path("apps/web/package.json").read_text())["version"]
+          assert init_v == toml_v == pkg_v, f"Version mismatch: {init_v} vs {toml_v} vs {pkg_v}"
+          print(f"Verified unified release version: {init_v}")
+          PY
+
+      - name: Build & test Apple Minimalist Web Console
+        working-directory: apps/web
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+          npm run build
+
+      - name: Install backend & run full E2E + Security Red-Line Iron Gate
+        run: |
+          pip install -e "apps/server[dev]"
+          pytest -v apps/server/tests
+
+      - name: Multi-Stage Live + Demo Uvicorn Boot & 3-Point Probe Smoke Test
+        run: |
+          python3 - <<'PY'
+          import os, tempfile
+          from fastapi.testclient import TestClient
+          from foundry_guard.main import create_app
+
+          with tempfile.TemporaryDirectory() as tmp:
+              os.environ["FG_DB_PATH"] = f"{tmp}/foundry_guard_live.db"
+              app = create_app()
+              with TestClient(app) as c:
+                  h = c.get("/api/v1/health")
+                  assert h.status_code == 200 and h.json()["db_integrity"] == "ok"
+                  spa = c.get("/")
+                  assert spa.status_code == 200 and "Foundry Guard" in spa.text
+                  c.put("/api/v1/settings/mode", json={"mode": "demo_sandbox"})
+                  p = c.get("/api/v1/pulse")
+                  assert p.status_code == 200
+          print("Multi-stage boot smoke gate passed!")
+          PY
+
+  publish-ghcr:
+    name: Publish Immutable GHCR Image (:latest + :vYYYYMMDD-sha)
+    needs: iron-gate-ci
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute immutable rollback tag
+        id: tag
+        run: |
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          DATE_STR="$(date -u +%Y%m%d)"
+          IMAGE_LC="$(echo "ghcr.io/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          echo "image=${IMAGE_LC}" >> "$GITHUB_OUTPUT"
+          echo "immutable_tag=v${DATE_STR}-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push single-port production image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.server
+          push: true
+          tags: |
+            ${{ steps.tag.outputs.image }}:latest
+            ${{ steps.tag.outputs.image }}:${{ steps.tag.outputs.immutable_tag }}

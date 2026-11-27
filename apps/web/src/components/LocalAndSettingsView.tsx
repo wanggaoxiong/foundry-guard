@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import { apiFetch } from "../lib/api";
 import type { CloudAccount, FoundryProject, FoundryResource, Watermark, WorkspaceMode } from "../types/api";
-import { ActionButton, HelpTip, ModuleGuideBanner } from "./ActionPrimitives";
+import { ActionButton, HelpTip, MaskedSecretInput, ModuleGuideBanner, UndoToastBar } from "./ActionPrimitives";
 
 interface ScanFinding {
   id: string;
@@ -246,9 +246,11 @@ export const LocalRadarAndVaultView: React.FC = () => {
                   />
                   <ActionButton
                     variant="primary"
+                    disabled={!diffPreview}
                     label="2. 生成快照并加固"
                     busyLabel="创建快照加固中..."
                     doneLabel="已完成加固"
+                    actionHint={!diffPreview ? "请先点击「1. 预览加固 Diff」核对变更后再执行加固" : "生成加密快照并原子加固"}
                     icon={<ShieldCheck className="h-3.5 w-3.5" />}
                     onClick={applyHardening}
                   />
@@ -374,6 +376,9 @@ export const SettingsAndOnboardingView: React.FC<{
   const [tenantId, setTenantId] = useState("");
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
+  const [bearerToken, setBearerToken] = useState("");
+  const [aliasMissing, setAliasMissing] = useState(false);
+  const [pendingDeleteAcct, setPendingDeleteAcct] = useState<{ acct: CloudAccount; timerId: number } | null>(null);
   const [preferAzCli, setPreferAzCli] = useState(true);
   const [selectedSubs, setSelectedSubs] = useState<string[]>([]);
   const [brainResource, setBrainResource] = useState("");
@@ -453,7 +458,7 @@ export const SettingsAndOnboardingView: React.FC<{
           tenant_id: tenantId,
           client_id: clientId,
           client_secret: clientSecret,
-          bearer_token: "",
+          bearer_token: bearerToken,
           selected_subscriptions: selectedSubs,
           prefer_az_cli_mutations: preferAzCli,
           brain_resource_name: brainResource,
@@ -620,26 +625,43 @@ export const SettingsAndOnboardingView: React.FC<{
                 写操作优先调用本机原生 `az` CLI 并生成等效审计命令
               </label>
             </div>
+          ) : authMethod === "bearer_token" ? (
+            <div className="space-y-2 text-[12px]">
+              <label className="block text-[11px] text-[#86868B]">
+                短期 Entra ID / ARM Bearer Token（信封加密存储 · 适合临时诊断与免装 CLI 接入）
+              </label>
+              <MaskedSecretInput
+                placeholder="粘贴 eyJ0eXAiOiJKV1Qi... 访问令牌"
+                value={bearerToken}
+                onChange={setBearerToken}
+                ariaLabel="Bearer Token"
+                className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 text-[12px]"
+              />
+            </div>
           ) : (
             <div className="space-y-2.5 text-[12px]">
               <input
                 placeholder="Microsoft Entra Tenant ID"
+                autoComplete="off"
+                spellCheck={false}
                 value={tenantId}
                 onChange={(e) => setTenantId(e.target.value)}
                 className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 font-mono-tabular"
               />
               <input
                 placeholder="App Registration Client ID"
+                autoComplete="off"
+                spellCheck={false}
                 value={clientId}
                 onChange={(e) => setClientId(e.target.value)}
                 className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 font-mono-tabular"
               />
-              <input
-                type="password"
+              <MaskedSecretInput
                 placeholder="Client Secret (纯 HTTPS 免 CLI 直连 Azure ARM)"
                 value={clientSecret}
-                onChange={(e) => setClientSecret(e.target.value)}
-                className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 font-mono-tabular"
+                onChange={setClientSecret}
+                ariaLabel="Client Secret"
+                className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 text-[12px]"
               />
             </div>
           )}
@@ -689,6 +711,9 @@ export const SettingsAndOnboardingView: React.FC<{
             </div>
 
             <input
+              type="search"
+              autoComplete="off"
+              spellCheck={false}
               placeholder="搜索订阅名称或 Subscription ID (如 MCAPS)..."
               value={subFilter}
               onChange={(e) => setSubFilter(e.target.value)}
@@ -779,12 +804,17 @@ export const SettingsAndOnboardingView: React.FC<{
                 {ac.id !== "acct-host-default" && (
                   <button
                     type="button"
-                    onClick={async () => {
-                      await apiFetch(`/api/v1/accounts/${ac.id}`, { method: "DELETE" });
-                      await loadSettings();
-                      await onRefreshAll();
+                    onClick={() => {
+                      setAccounts((prev) => prev.filter((x) => x.id !== ac.id));
+                      const tid = window.setTimeout(async () => {
+                        setPendingDeleteAcct(null);
+                        await apiFetch(`/api/v1/accounts/${ac.id}`, { method: "DELETE" });
+                        await loadSettings();
+                        await onRefreshAll();
+                      }, 3500);
+                      setPendingDeleteAcct({ acct: ac, timerId: tid });
                     }}
-                    className="text-[11px] text-red-600 hover:underline"
+                    className="text-[11px] text-[#515154] hover:text-red-600"
                   >
                     移除
                   </button>
@@ -822,15 +852,19 @@ export const SettingsAndOnboardingView: React.FC<{
           ))}
         </div>
 
-        {/* Add Additional Cloud Account Form */}
         <div className="rounded-2xl border border-dashed border-black/15 p-4 space-y-3 text-[12px]">
           <div className="font-semibold text-[#1D1D1F]">+ 新增额外 Azure 账号 / 租户连接器</div>
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
             <input
-              placeholder="账号别名 (如：集团生产租户 / 海外订阅)"
+              placeholder="账号别名 (必填，如：集团生产租户)"
               value={newAcctAlias}
-              onChange={(e) => setNewAcctAlias(e.target.value)}
-              className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5"
+              onChange={(e) => {
+                setNewAcctAlias(e.target.value);
+                if (aliasMissing) setAliasMissing(false);
+              }}
+              className={`rounded-xl border px-3 py-1.5 ${
+                aliasMissing ? "border-amber-500 ring-2 ring-amber-500/30 bg-amber-50/30" : "border-black/10 bg-[#F5F5F7]/70"
+              }`}
             />
             <select
               value={newAcctEnv}
@@ -854,22 +888,26 @@ export const SettingsAndOnboardingView: React.FC<{
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <input
                 placeholder="Tenant ID"
+                autoComplete="off"
+                spellCheck={false}
                 value={newSpTenant}
                 onChange={(e) => setNewSpTenant(e.target.value)}
                 className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 font-mono-tabular"
               />
               <input
                 placeholder="Client ID"
+                autoComplete="off"
+                spellCheck={false}
                 value={newSpClient}
                 onChange={(e) => setNewSpClient(e.target.value)}
                 className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 font-mono-tabular"
               />
-              <input
-                type="password"
+              <MaskedSecretInput
                 placeholder="Client Secret"
                 value={newSpSecret}
-                onChange={(e) => setNewSpSecret(e.target.value)}
-                className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 font-mono-tabular"
+                onChange={setNewSpSecret}
+                ariaLabel="Multi-Account Client Secret"
+                className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 text-[12px]"
               />
             </div>
           )}
@@ -881,7 +919,10 @@ export const SettingsAndOnboardingView: React.FC<{
               busyLabel="注册连接器..."
               doneLabel="账号已添加"
               onClick={async () => {
-                if (!newAcctAlias.trim()) return;
+                if (!newAcctAlias.trim()) {
+                  setAliasMissing(true);
+                  return false;
+                }
                 await apiFetch("/api/v1/accounts", {
                   method: "POST",
                   body: JSON.stringify({
@@ -897,11 +938,24 @@ export const SettingsAndOnboardingView: React.FC<{
                 setNewSpSecret("");
                 await loadSettings();
                 await onRefreshAll();
+                return true;
               }}
             />
           </div>
         </div>
       </div>
+
+      <UndoToastBar
+        message={pendingDeleteAcct ? `即将移除账号「${pendingDeleteAcct.acct.alias}」` : null}
+        onUndo={() => {
+          if (pendingDeleteAcct) {
+            window.clearTimeout(pendingDeleteAcct.timerId);
+            setAccounts((prev) => [...prev, pendingDeleteAcct.acct]);
+            setPendingDeleteAcct(null);
+          }
+        }}
+        onDismiss={() => setPendingDeleteAcct(null)}
+      />
 
       {/* 5. Production Long-Running Service Daemon Card (Full Lifecycle + Online Log Viewer) */}
       {daemonInfo && (

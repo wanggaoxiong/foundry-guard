@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import secrets
 import smtplib
@@ -9,8 +10,32 @@ from typing import Any
 
 import httpx
 
+from .crypto_and_redaction import redact_sensitive_text
 from .database import Database, utc_now_iso
 from .security_and_azure import AzureFoundryControlEngine
+
+
+def _ip_in_allowlist(ip_str: str, allowlist: list[str]) -> bool:
+    if not allowlist:
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return ip_str in allowlist
+    for entry in allowlist:
+        clean = entry.strip()
+        if not clean:
+            continue
+        try:
+            if "/" in clean:
+                if ip_obj in ipaddress.ip_network(clean, strict=False):
+                    return True
+            elif ip_obj == ipaddress.ip_address(clean):
+                return True
+        except ValueError:
+            if ip_str == clean:
+                return True
+    return False
 
 
 class AlertAndGuardrailEngine:
@@ -65,17 +90,17 @@ class AlertAndGuardrailEngine:
         auto_action_taken: str,
         dedup_window_minutes: int = 5,
     ) -> dict[str, Any]:
-        # 5-Minute Alert Deduplication Cooldown: suppress repeated identical alerts within active window
+        # 5-Minute Alert Deduplication Cooldown keyed on (rule_name, severity, principal_email) so 100% critical escalations are NEVER swallowed by 80% warnings!
         if dedup_window_minutes > 0:
             cutoff_iso = (datetime.now(timezone.utc) - timedelta(minutes=dedup_window_minutes)).replace(microsecond=0).isoformat()
             with self.db.connect() as conn:
                 dup = conn.execute(
                     """
                     SELECT id, created_at FROM alert_events
-                    WHERE rule_name = ? AND COALESCE(principal_email, '') = COALESCE(?, '') AND created_at >= ?
+                    WHERE rule_name = ? AND severity = ? AND COALESCE(principal_email, '') = COALESCE(?, '') AND created_at >= ?
                     ORDER BY created_at DESC LIMIT 1
                     """,
-                    (rule_name, principal_email, cutoff_iso),
+                    (rule_name, severity, principal_email, cutoff_iso),
                 ).fetchone()
             if dup:
                 return {
@@ -90,7 +115,9 @@ class AlertAndGuardrailEngine:
                 }
 
         notif_cfg = self.db.get_setting("notification_channels")
-        teams_card = self.build_teams_adaptive_card(severity, title, detail, principal_email, auto_action_taken)
+        consent = self.db.get_setting("consent_policy")
+        clean_detail = redact_sensitive_text(detail)
+        teams_card = self.build_teams_adaptive_card(severity, title, clean_detail, principal_email, auto_action_taken)
         delivery_results: dict[str, str] = {}
 
         if "teams" in channels:
@@ -107,11 +134,21 @@ class AlertAndGuardrailEngine:
         if "sms" in channels:
             sms_hook = notif_cfg.get("sms_webhook_url", "").strip()
             sms_to = notif_cfg.get("sms_to", "+8613800138000")
-            sms_body = {"to": sms_to, "message": f"[FoundryGuard {severity.upper()}] {title} — {auto_action_taken}"}
-            if sms_hook:
+            if not consent.get("l2_sms_paid_channel", False):
+                delivery_results["sms"] = "gated_l2_sms_consent_disabled"
+            elif sms_hook:
+                sms_body = {"to": sms_to, "message": f"[FoundryGuard {severity.upper()}] {title} — {auto_action_taken}"}
                 try:
                     resp = httpx.post(sms_hook, json=sms_body, timeout=4.0)
                     delivery_results["sms"] = f"sent_http_{resp.status_code}"
+                    self.db.log_meta_cost(
+                        feature_key="sms_security_alert",
+                        provider="sms_webhook",
+                        model_or_sku="enterprise_sms",
+                        usage_qty=1,
+                        unit_type="message",
+                        estimated_cost_usd=0.01,
+                    )
                 except Exception as exc:
                     delivery_results["sms"] = f"sms_error:{exc.__class__.__name__}"
             else:
@@ -126,7 +163,7 @@ class AlertAndGuardrailEngine:
                     msg["Subject"] = f"[Foundry Guard] {title}"
                     msg["From"] = "noreply@foundry-guard.local"
                     msg["To"] = email_to
-                    msg.set_content(f"{detail}\n\nAuto-Mitigation: {auto_action_taken}")
+                    msg.set_content(f"{clean_detail}\n\nAuto-Mitigation: {auto_action_taken}")
                     with smtplib.SMTP(smtp_host, 25, timeout=4) as smtp:
                         smtp.send_message(msg)
                     delivery_results["email"] = f"sent_to_{email_to}"
@@ -144,13 +181,18 @@ class AlertAndGuardrailEngine:
 
         with self.db.connect() as conn:
             conn.execute(
-                "INSERT INTO alert_events VALUES (?,?,?,?,?,?,?,?,?,?)",
+                """
+                INSERT INTO alert_events (
+                    id, rule_name, severity, title, detail, principal_email,
+                    channels_dispatched_json, auto_action_taken, payload_preview_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
                 (
                     evt_id,
                     rule_name,
                     severity,
                     title,
-                    detail,
+                    clean_detail,
                     principal_email,
                     json.dumps(channels),
                     auto_action_taken,
@@ -158,6 +200,8 @@ class AlertAndGuardrailEngine:
                     now_iso,
                 ),
             )
+        for ch in channels:
+            self.db.log_ops_reach(channel=ch, template_key=rule_name, alert_id=evt_id)
 
         return {
             "id": evt_id,
@@ -172,35 +216,59 @@ class AlertAndGuardrailEngine:
             "created_at": now_iso,
         }
 
+    def acknowledge_alert(self, alert_id: str, actor_email: str = "admin@local.foundry") -> dict[str, Any]:
+        now_iso = utc_now_iso()
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT * FROM alert_events WHERE id = ?", (alert_id,)).fetchone()
+            if not row:
+                raise KeyError(f"Alert {alert_id} not found")
+            conn.execute(
+                "UPDATE alert_events SET opened_at = COALESCE(NULLIF(opened_at, ''), ?), acted_at = ?, acknowledged_by = ? WHERE id = ?",
+                (now_iso, now_iso, actor_email, alert_id),
+            )
+            conn.execute(
+                "UPDATE telemetry_ops_reach SET opened_at = ?, acted_at = ? WHERE alert_id = ?",
+                (now_iso, now_iso, alert_id),
+            )
+            return dict(conn.execute("SELECT * FROM alert_events WHERE id = ?", (alert_id,)).fetchone())
+
     def evaluate_post_invocation(self, invocation: dict[str, Any]) -> list[dict[str, Any]]:
-        """Runs active guardrail rules immediately after recording an invocation."""
+        """Runs active guardrail rules immediately after recording an invocation (Stage-aware + CIDR allowlist-aware)."""
         triggered: list[dict[str, Any]] = []
         email = invocation["principal_email"]
         now = datetime.now(timezone.utc)
+        rollout_stage = self.db.get_setting("governance_stage").get("rollout_stage", "stage_2_guardrail")
+        observe_only = rollout_stage == "stage_1_observe"
 
         with self.db.connect() as conn:
             rules = [dict(r) for r in conn.execute("SELECT * FROM alert_rules WHERE enabled = 1").fetchall()]
             principal = conn.execute("SELECT * FROM principals WHERE email = ?", (email,)).fetchone()
             resource = conn.execute("SELECT * FROM foundry_resources WHERE name = ?", (invocation["resource_name"],)).fetchone()
 
+        allowed_ips = json.loads(principal["allowed_ips_json"]) if principal and principal["allowed_ips_json"] else []
+
         for rule in rules:
             channels = json.loads(rule["channels_json"])
             window_cutoff = (now - timedelta(minutes=int(rule["window_minutes"]))).replace(microsecond=0).isoformat()
 
-            # 1. Multi-IP / Cross-Geo Token Theft Detection
+            # 1. Multi-IP / Cross-Geo Token Theft Detection (ignores corporate NAT allowlisted IPs)
             if rule["metric_type"] == "multi_ip_anomaly":
+                if _ip_in_allowlist(invocation["client_ip"], allowed_ips):
+                    continue
                 with self.db.connect() as conn:
-                    distinct_ips = conn.execute(
-                        "SELECT COUNT(DISTINCT client_ip) AS cnt FROM request_ledger WHERE principal_email = ? AND timestamp >= ?",
+                    ip_rows = conn.execute(
+                        "SELECT DISTINCT client_ip FROM request_ledger WHERE principal_email = ? AND timestamp >= ?",
                         (email, window_cutoff),
-                    ).fetchone()["cnt"]
+                    ).fetchall()
+                non_allowlisted_ips = [r["client_ip"] for r in ip_rows if not _ip_in_allowlist(r["client_ip"], allowed_ips)]
+                distinct_ips = len(non_allowlisted_ips)
                 if distinct_ips >= int(rule["threshold"]):
-                    action = "logged_only"
-                    if rule["auto_freeze"] and principal:
+                    action = "stage_1_observe_logged" if observe_only else "logged_only"
+                    if not observe_only and rule["auto_freeze"] and principal:
                         with self.db.connect() as conn:
                             conn.execute("UPDATE principals SET status = 'frozen' WHERE email = ?", (email,))
                         action = f"auto_froze_principal:{email}"
-                    if rule["auto_rotate_keys"] and resource:
+                    if not observe_only and rule["auto_rotate_keys"] and resource:
                         self.azure_engine.rotate_dual_keys_zero_downtime(resource["id"], trigger_source="guardrail_multi_ip")
                         action += "+rotated_foundry_keys"
                     evt = self.dispatch_alert(
@@ -216,63 +284,66 @@ class AlertAndGuardrailEngine:
                     if not evt.get("deduplicated"):
                         triggered.append(evt)
 
-            # 2. Daily Budget Cap Protection
+            # 2. Natural UTC-Day Budget Cap Protection (decoupled from permanent security freeze — auto-resets at 00:00Z!)
             elif rule["metric_type"] == "daily_budget_pct" and principal:
-                day_cutoff = (now - timedelta(hours=24)).replace(microsecond=0).isoformat()
+                utc_today_start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+                next_utc_midnight = (now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).isoformat()
                 with self.db.connect() as conn:
                     spent = float(
                         conn.execute(
                             "SELECT COALESCE(SUM(cost_usd), 0.0) AS s FROM request_ledger WHERE principal_email = ? AND timestamp >= ?",
-                            (email, day_cutoff),
+                            (email, utc_today_start),
                         ).fetchone()["s"]
                     )
                 budget = max(0.01, float(principal["daily_budget_usd"]))
                 pct = (spent / budget) * 100.0
                 if pct >= float(rule["threshold"]):
                     action = "warning_notified"
-                    if pct >= 100.0 and rule["auto_freeze"]:
+                    if pct >= 100.0 and not observe_only and rule["auto_freeze"]:
                         with self.db.connect() as conn:
-                            conn.execute("UPDATE principals SET status = 'frozen' WHERE email = ?", (email,))
-                        action = f"budget_exceeded_auto_froze:{email}"
+                            conn.execute(
+                                "UPDATE principals SET budget_exceeded_until = ? WHERE email = ?",
+                                (next_utc_midnight, email),
+                            )
+                        action = f"budget_capped_until_utc_midnight:{email}"
                     evt = self.dispatch_alert(
                         rule_name=rule["name"],
                         severity="critical" if pct >= 100.0 else "warning",
                         title=f"单日预算水位告警：{email} 已消耗 {pct:.1f}% (${spent:.4f} / ${budget:.2f})",
-                        detail=f"触发模型：{invocation['region']}/{invocation['deployment_name']}。",
+                        detail=f"触发模型：{invocation['region']}/{invocation['deployment_name']}（次日 UTC 00:00 自动恢复配额）。",
                         principal_email=email,
                         channels=channels,
                         auto_action_taken=action,
                     )
-                    triggered.append(evt)
+                    if not evt.get("deduplicated"):
+                        triggered.append(evt)
 
-            # 3. Consecutive 401/403 Brute-Force Surge
-            elif rule["metric_type"] == "auth_failure_burst" and invocation["status_code"] in (401, 403):
+            # 3. Consecutive 401 Brute-Force Surge (ignores benign 403 model_not_permitted IDE capability probes!)
+            elif rule["metric_type"] == "auth_failure_burst" and invocation["status_code"] == 401:
                 with self.db.connect() as conn:
                     fails = conn.execute(
                         """
                         SELECT COUNT(*) AS cnt FROM request_ledger
-                        WHERE principal_email = ? AND status_code IN (401, 403) AND timestamp >= ?
+                        WHERE client_ip = ? AND status_code = 401 AND timestamp >= ?
                         """,
-                        (email, window_cutoff),
+                        (invocation["client_ip"], window_cutoff),
                     ).fetchone()["cnt"]
                 if fails >= int(rule["threshold"]):
-                    action = "logged_only"
-                    if rule["auto_freeze"] and principal:
+                    action = "stage_1_observe_logged" if observe_only else "ip_auth_burst_alerted"
+                    if not observe_only and rule["auto_freeze"] and principal:
                         with self.db.connect() as conn:
                             conn.execute("UPDATE principals SET status = 'frozen' WHERE email = ?", (email,))
                         action = f"auto_froze_principal:{email}"
-                    if rule["auto_rotate_keys"] and resource:
-                        self.azure_engine.rotate_dual_keys_zero_downtime(resource["id"], trigger_source="guardrail_auth_burst")
-                        action += "+emergency_key_rotation"
                     evt = self.dispatch_alert(
                         rule_name=rule["name"],
                         severity="critical",
-                        title=f"越权/鉴权失败激增：{email} 在 {rule['window_minutes']} 分钟内连续失败 {fails} 次",
-                        detail=f"源 IP {invocation['client_ip']} ({invocation['geo_location']}) 尝试访问 {invocation['deployment_name']}。",
+                        title=f"鉴权暴力探测激增：源 IP {invocation['client_ip']} 在 {rule['window_minutes']} 分钟内连续 401 失败 {fails} 次",
+                        detail=f"目标模型 {invocation['deployment_name']}（{invocation['geo_location']}）。",
                         principal_email=email,
                         channels=channels,
                         auto_action_taken=action,
                     )
-                    triggered.append(evt)
+                    if not evt.get("deduplicated"):
+                        triggered.append(evt)
 
         return triggered

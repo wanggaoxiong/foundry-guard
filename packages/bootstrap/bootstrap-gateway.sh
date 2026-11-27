@@ -10,11 +10,12 @@ MODE="auto"                 # auto | check-only | adopt-only | provision
 PORT=""
 INSTALL_DIR="${HOME}/.foundry-guard/gateway"
 AZURE_ENDPOINT=""
-AZURE_API_KEY=""
+AZURE_API_KEY="${FG_BOOTSTRAP_AZURE_API_KEY:-}"
 AZURE_MODEL="gpt-5.4"
 AZURE_API_VERSION="2025-04-01-preview"
 CALLBACK_URL=""
-ADMIN_KEY=""
+ADMIN_KEY="${FG_BOOTSTRAP_ADMIN_KEY:-}"
+IMAGE_REGISTRY=""
 DRY_RUN="false"
 JSON_ONLY="false"
 
@@ -57,6 +58,7 @@ while [[ $# -gt 0 ]]; do
     --azure-model) AZURE_MODEL="$2"; shift 2 ;;
     --callback-url) CALLBACK_URL="$2"; shift 2 ;;
     --admin-key) ADMIN_KEY="$2"; shift 2 ;;
+    --image-registry) IMAGE_REGISTRY="${2%/}/"; shift 2 ;;
     --dry-run) DRY_RUN="true"; shift ;;
     --json-only) JSON_ONLY="true"; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -222,8 +224,9 @@ if [[ "$EXISTING_DETECTED" == "true" ]]; then
       log_step "Step 4/5 Syncing Azure Foundry deployment (${AZURE_MODEL}) to adopted NewAPI via Channel API..."
       curl -s -X POST "http://127.0.0.1:${PORT}/api/channel/" \
         -H "Authorization: Bearer ${ADMIN_KEY}" \
+        -H "New-Api-User: 1" \
         -H "Content-Type: application/json" \
-        -d "{\"name\":\"foundry-${AZURE_MODEL}\",\"type\":3,\"key\":\"${AZURE_API_KEY}\",\"base_url\":\"${AZURE_ENDPOINT}\",\"models\":\"${AZURE_MODEL}\",\"other\":\"${AZURE_API_VERSION}\"}" >/dev/null || true
+        -d "{\"name\":\"foundry-${AZURE_MODEL}\",\"type\":1,\"key\":\"${AZURE_API_KEY}\",\"base_url\":\"${AZURE_ENDPOINT}\",\"models\":\"${AZURE_MODEL}\"}" >/dev/null || true
     fi
   fi
   emit_json "adopted" "true" "Existing ${ENGINE} detected via ${DETECTION_SOURCE}; skipped duplicate installation and adopted cleanly."
@@ -247,14 +250,14 @@ DB_PASS="$(gen_secret)"
 SESSION_SECRET="$(gen_secret)"
 
 if [[ "$ENGINE" == "litellm" ]]; then
+  UPSTREAM_BASE="${AZURE_ENDPOINT:-http://host.docker.internal:8787/v1}"
   cat > "${INSTALL_DIR}/litellm_config.yaml" <<EOF
 model_list:
   - model_name: ${AZURE_MODEL}
     litellm_params:
-      model: azure/${AZURE_MODEL}
-      api_base: ${AZURE_ENDPOINT:-https://your-foundry-resource.cognitiveservices.azure.com}
+      model: openai/${AZURE_MODEL}
+      api_base: ${UPSTREAM_BASE}
       api_key: ${AZURE_API_KEY:-os.environ/AZURE_API_KEY}
-      api_version: "${AZURE_API_VERSION}"
 
 litellm_settings:
   drop_params: true
@@ -266,12 +269,13 @@ general_settings:
   master_key: "${ADMIN_KEY}"
   store_model_in_db: true
 EOF
+  chmod 600 "${INSTALL_DIR}/litellm_config.yaml"
 
   cat > "${INSTALL_DIR}/docker-compose.yml" <<EOF
 name: foundry-guard-litellm
 services:
   postgres:
-    image: postgres:16-alpine
+    image: ${IMAGE_REGISTRY}postgres:16-alpine
     restart: unless-stopped
     environment:
       POSTGRES_DB: litellm
@@ -286,19 +290,22 @@ services:
       retries: 10
 
   redis:
-    image: redis:7-alpine
+    image: ${IMAGE_REGISTRY}redis:7-alpine
     restart: unless-stopped
 
   litellm:
-    image: ghcr.io/berriai/litellm:main-stable
+    image: ${IMAGE_REGISTRY}ghcr.io/berriai/litellm:main-v1.63.11-stable
     restart: unless-stopped
     ports:
       - "${PORT}:4000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       DATABASE_URL: postgresql://litellm:${DB_PASS}@postgres:5432/litellm
       REDIS_HOST: redis
       REDIS_PORT: "6379"
       LITELLM_MASTER_KEY: "${ADMIN_KEY}"
+      AZURE_API_KEY: "${AZURE_API_KEY}"
       WEBHOOK_URL: "${CALLBACK_URL}"
     volumes:
       - ./litellm_config.yaml:/app/config.yaml:ro
@@ -312,12 +319,13 @@ services:
 volumes:
   litellm_pgdata:
 EOF
+  chmod 600 "${INSTALL_DIR}/docker-compose.yml"
 else
   cat > "${INSTALL_DIR}/docker-compose.yml" <<EOF
 name: foundry-guard-newapi
 services:
   postgres:
-    image: postgres:16-alpine
+    image: ${IMAGE_REGISTRY}postgres:16-alpine
     restart: unless-stopped
     environment:
       POSTGRES_DB: newapi
@@ -332,14 +340,16 @@ services:
       retries: 10
 
   redis:
-    image: redis:7-alpine
+    image: ${IMAGE_REGISTRY}redis:7-alpine
     restart: unless-stopped
 
   newapi:
-    image: calciumion/new-api:latest
+    image: ${IMAGE_REGISTRY}calciumion/new-api:v0.11.4
     restart: unless-stopped
     ports:
       - "${PORT}:3000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       SQL_DSN: postgres://newapi:${DB_PASS}@postgres:5432/newapi?sslmode=disable
       REDIS_CONN_STRING: redis://redis:6379
@@ -358,6 +368,7 @@ volumes:
   newapi_pgdata:
   newapi_data:
 EOF
+  chmod 600 "${INSTALL_DIR}/docker-compose.yml"
 fi
 
 cat > "${INSTALL_DIR}/gateway-credentials.env" <<EOF
@@ -373,27 +384,31 @@ if [[ "$DRY_RUN" == "true" ]]; then
   exit 0
 fi
 
-# Install Docker automatically on Ubuntu/Debian or CentOS/RHEL/Rocky if missing
+# Install Docker automatically on Ubuntu/Debian or CentOS/RHEL/Rocky if missing (gracefully degrades if passwordless sudo is unavailable!)
 if [[ "$DOCKER_RUNNING" != "true" && "$OS_FAMILY" == "linux" ]]; then
+  if [[ "$(id -u)" -ne 0 ]] && ! sudo -n true >/dev/null 2>&1; then
+    emit_json "manifests_ready_sudo_required" "false" "Docker not running and passwordless sudo unavailable; generated hardened manifests in ${INSTALL_DIR} ready for ops execution."
+    exit 0
+  fi
   if command -v apt-get >/dev/null 2>&1; then
     log_step "Step 4/5 Installing Docker Engine on Ubuntu/Debian..."
-    sudo apt-get update -qq
-    sudo apt-get install -y -qq ca-certificates curl docker.io docker-compose-v2
-    sudo systemctl enable --now docker
+    sudo -n apt-get update -qq
+    sudo -n apt-get install -y -qq ca-certificates curl docker.io docker-compose-v2
+    sudo -n systemctl enable --now docker
     DOCKER_RUNNING="true"
   elif command -v dnf >/dev/null 2>&1; then
     log_step "Step 4/5 Installing Docker Engine on CentOS/RHEL/Rocky via dnf..."
-    sudo dnf -y install dnf-plugins-core ca-certificates curl
-    sudo dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo || true
-    sudo dnf -y install docker-ce docker-ce-cli containerd.io docker-compose-plugin
-    sudo systemctl enable --now docker
+    sudo -n dnf -y install dnf-plugins-core ca-certificates curl
+    sudo -n dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo || true
+    sudo -n dnf -y install docker-ce docker-ce-cli containerd.io docker-compose-plugin
+    sudo -n systemctl enable --now docker
     DOCKER_RUNNING="true"
   elif command -v yum >/dev/null 2>&1; then
     log_step "Step 4/5 Installing Docker Engine on CentOS/RHEL via yum..."
-    sudo yum install -y yum-utils ca-certificates curl
-    sudo yum-config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo || true
-    sudo yum install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
-    sudo systemctl enable --now docker
+    sudo -n yum install -y yum-utils ca-certificates curl
+    sudo -n yum-config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo || true
+    sudo -n yum install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+    sudo -n systemctl enable --now docker
     DOCKER_RUNNING="true"
   fi
 fi
@@ -402,12 +417,21 @@ if [[ "$DOCKER_RUNNING" == "true" ]]; then
   log_step "Step 4/5 Starting ${ENGINE} stack via Docker Compose..."
   (cd "$INSTALL_DIR" && docker compose up -d)
   log_step "Step 5/5 Verifying ${ENGINE} readiness on port ${PORT}..."
-  for _ in $(seq 1 20); do
-    if curl -s -o /dev/null "http://127.0.0.1:${PORT}" 2>/dev/null; then
+  HEALTH_PATH="/health/liveliness"
+  [[ "$ENGINE" == "newapi" ]] && HEALTH_PATH="/api/status"
+  for _ in $(seq 1 25); do
+    if curl -sf "http://127.0.0.1:${PORT}${HEALTH_PATH}" >/dev/null 2>&1; then
       break
     fi
     sleep 1
   done
+  if [[ "$ENGINE" == "newapi" && -n "$AZURE_ENDPOINT" && -n "$AZURE_API_KEY" ]]; then
+    curl -s -X POST "http://127.0.0.1:${PORT}/api/channel/" \
+      -H "Authorization: Bearer ${ADMIN_KEY}" \
+      -H "New-Api-User: 1" \
+      -H "Content-Type: application/json" \
+      -d "{\"name\":\"foundry-guard-bridge\",\"type\":1,\"key\":\"${AZURE_API_KEY}\",\"base_url\":\"${AZURE_ENDPOINT}\",\"models\":\"${AZURE_MODEL}\"}" >/dev/null || true
+  fi
   emit_json "provisioned" "false" "Successfully provisioned ${ENGINE} stack on port ${PORT}."
   exit 0
 fi

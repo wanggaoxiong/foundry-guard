@@ -12,6 +12,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from .crypto_and_redaction import ENC_PREFIX, EnvelopeCipher
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -20,6 +22,11 @@ def utc_now_iso() -> str:
 def hash_virtual_key(raw_vk: str) -> str:
     return hashlib.sha256(raw_vk.encode("utf-8")).hexdigest()
 
+
+SENSITIVE_SETTINGS_FIELDS: dict[str, tuple[str, ...]] = {
+    "connection_settings": ("client_secret", "bearer_token"),
+    "notification_channels": ("sms_webhook_url", "teams_webhook_url"),
+}
 
 DEFAULT_MODEL_PRICING = [
     ("gpt-6.2-sol", 3.00, 0.30, 3.00, 12.00),
@@ -47,7 +54,14 @@ DEFAULT_MODEL_PRICING = [
 
 
 class Database:
-    """Thread-safe SQLite WAL persistence engine with Physical Live vs Demo Isolation and SHA-256 Key Hashing."""
+    """
+    Crash-Durable SQLite WAL+FULL Persistence Engine:
+      - PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=15000
+      - 100% Explicit-Column INSERTs & Rollback-Safe Additive Migrations
+      - Authenticated Envelope Encryption at rest (zero plaintext secrets in SQLite)
+      - 24h Dual-Slot Grace Window for Virtual Key Rotation
+      - Built-in 4-Layer Telemetry & Meta-Cost Ledgers
+    """
 
     def __init__(self, db_path: str | None = None, seed_demo: bool | None = None) -> None:
         resolved = db_path or os.environ.get("FG_DB_PATH", str(Path.cwd() / ".foundry-guard-data" / "foundry_guard.db"))
@@ -56,11 +70,34 @@ class Database:
             self.seed_demo = os.environ.get("FG_AZURE_MODE", "auto") == "twin" or resolved.endswith("_demo.db")
         else:
             self.seed_demo = seed_demo
+
+        key_dir: Path | None = None
         if resolved != ":memory:":
-            Path(resolved).parent.mkdir(parents=True, exist_ok=True)
+            parent = Path(resolved).parent
+            parent.mkdir(parents=True, exist_ok=True)
+            key_dir = parent
+        self.cipher = EnvelopeCipher(key_dir=key_dir)
         self._lock = threading.RLock()
         self._init_schema()
+        self._enforce_file_permissions()
         self._seed_if_empty()
+
+    def _enforce_file_permissions(self) -> None:
+        if self.db_path == ":memory:":
+            return
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{self.db_path}{suffix}")
+            if p.exists():
+                try:
+                    os.chmod(p, 0o600)
+                except OSError:
+                    pass
+
+    def encrypt_secret(self, raw: str) -> str:
+        return self.cipher.encrypt(raw)
+
+    def decrypt_secret(self, stored: str) -> str:
+        return self.cipher.decrypt(stored)
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -68,7 +105,10 @@ class Database:
             conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=FULL;")
+            conn.execute("PRAGMA busy_timeout=15000;")
             conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("PRAGMA wal_autocheckpoint=1000;")
             try:
                 yield conn
                 conn.commit()
@@ -77,6 +117,51 @@ class Database:
                 raise
             finally:
                 conn.close()
+
+    def checkpoint_and_optimize(self) -> None:
+        if self.db_path == ":memory:":
+            return
+        try:
+            with self.connect() as conn:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                conn.execute("PRAGMA optimize;")
+            self._enforce_file_permissions()
+        except Exception:
+            pass
+
+    def online_backup(self, dest_path: str | Path) -> str:
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            src_conn = sqlite3.connect(self.db_path, timeout=15.0)
+            dst_conn = sqlite3.connect(str(dest), timeout=15.0)
+            try:
+                src_conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+                src_conn.close()
+        try:
+            os.chmod(dest, 0o600)
+        except OSError:
+            pass
+        return str(dest)
+
+    def prune_retention(self, retention_days: int = 90) -> dict[str, int]:
+        cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=max(7, retention_days))).replace(microsecond=0).isoformat()
+        now_iso = utc_now_iso()
+        with self.connect() as conn:
+            c1 = conn.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (now_iso,)).rowcount
+            c2 = conn.execute("DELETE FROM request_ledger WHERE timestamp < ?", (cutoff_iso,)).rowcount
+            c3 = conn.execute("DELETE FROM cloud_direct_metrics WHERE bucket_timestamp < ?", (cutoff_iso,)).rowcount
+            c4 = conn.execute("DELETE FROM ingested_external_logs WHERE ingested_at < ?", (cutoff_iso,)).rowcount
+            c5 = conn.execute("DELETE FROM telemetry_system_logs WHERE created_at < ?", (cutoff_iso,)).rowcount
+        return {
+            "expired_sessions": c1,
+            "pruned_ledger": c2,
+            "pruned_direct_metrics": c3,
+            "pruned_external_dedup": c4,
+            "pruned_system_logs": c5,
+        }
 
     def _init_schema(self) -> None:
         with self.connect() as conn:
@@ -184,7 +269,11 @@ class Database:
                     allowed_ips_json TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'active',
                     created_at TEXT NOT NULL,
-                    virtual_key_hash TEXT NOT NULL DEFAULT ''
+                    virtual_key_hash TEXT NOT NULL DEFAULT '',
+                    prev_virtual_key_hash TEXT NOT NULL DEFAULT '',
+                    prev_key_expires_at TEXT NOT NULL DEFAULT '',
+                    monthly_budget_usd REAL NOT NULL DEFAULT 500.0,
+                    budget_exceeded_until TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS request_ledger (
@@ -241,7 +330,10 @@ class Database:
                     responses_api_ready INTEGER NOT NULL DEFAULT 1,
                     detected_version TEXT NOT NULL,
                     synced_models_count INTEGER NOT NULL DEFAULT 0,
-                    last_checked_at TEXT NOT NULL
+                    last_checked_at TEXT NOT NULL,
+                    upstream_mode TEXT NOT NULL DEFAULT 'fg_bridge',
+                    upstream_resource_name TEXT NOT NULL DEFAULT '',
+                    upstream_region TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS alert_rules (
@@ -266,7 +358,10 @@ class Database:
                     channels_dispatched_json TEXT NOT NULL,
                     auto_action_taken TEXT NOT NULL,
                     payload_preview_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    opened_at TEXT NOT NULL DEFAULT '',
+                    acted_at TEXT NOT NULL DEFAULT '',
+                    acknowledged_by TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS platform_settings (
@@ -346,19 +441,146 @@ class Database:
                     cloud_env TEXT NOT NULL DEFAULT 'AzureCloud',
                     synced_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS benchmark_runs (
+                    id TEXT PRIMARY KEY,
+                    scenario TEXT NOT NULL,
+                    probe_mode TEXT NOT NULL,
+                    results_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                -- 4-Layer Production Telemetry Ledgers
+                CREATE TABLE IF NOT EXISTS telemetry_business_events (
+                    id TEXT PRIMARY KEY,
+                    trace_id TEXT NOT NULL DEFAULT '',
+                    stage_mode TEXT NOT NULL DEFAULT 'stage_2_guardrail',
+                    actor_role TEXT NOT NULL DEFAULT 'admin',
+                    actor_id TEXT NOT NULL DEFAULT 'admin@local.foundry',
+                    event_name TEXT NOT NULL,
+                    entity_id TEXT NOT NULL DEFAULT '',
+                    detail TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS telemetry_ops_reach (
+                    id TEXT PRIMARY KEY,
+                    alert_id TEXT NOT NULL DEFAULT '',
+                    channel TEXT NOT NULL,
+                    template_key TEXT NOT NULL,
+                    sent_at TEXT NOT NULL,
+                    opened_at TEXT NOT NULL DEFAULT '',
+                    acted_at TEXT NOT NULL DEFAULT '',
+                    saved_seconds_est INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS telemetry_system_logs (
+                    id TEXT PRIMARY KEY,
+                    trace_id TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    method TEXT NOT NULL,
+                    status_code INTEGER NOT NULL,
+                    latency_ms INTEGER NOT NULL,
+                    engine_tier TEXT NOT NULL DEFAULT 'control_plane',
+                    error_code TEXT NOT NULL DEFAULT '',
+                    git_sha TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS finops_meta_cost_ledger (
+                    id TEXT PRIMARY KEY,
+                    trace_id TEXT NOT NULL DEFAULT '',
+                    feature_key TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model_or_sku TEXT NOT NULL,
+                    usage_qty REAL NOT NULL,
+                    unit_type TEXT NOT NULL,
+                    estimated_cost_usd REAL NOT NULL,
+                    is_revenue_backed INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+
+                -- Composite Secondary Indexes for Sub-Millisecond Lookups
+                CREATE INDEX IF NOT EXISTS idx_ledger_ts ON request_ledger(timestamp DESC);
+                CREATE INDEX IF NOT EXISTS idx_ledger_principal_ts ON request_ledger(principal_email, timestamp DESC);
+                CREATE INDEX IF NOT EXISTS idx_direct_res_ts ON cloud_direct_metrics(resource_name, bucket_timestamp DESC);
+                CREATE INDEX IF NOT EXISTS idx_ext_logs_ingested ON ingested_external_logs(ingested_at);
+                CREATE INDEX IF NOT EXISTS idx_alerts_created ON alert_events(created_at DESC);
                 """
             )
-            # Seamless schema upgrade for pre-existing local SQLite databases
-            cols = {r["name"] for r in conn.execute("PRAGMA table_info(principals)").fetchall()}
-            if "virtual_key_hash" not in cols:
-                conn.execute("ALTER TABLE principals ADD COLUMN virtual_key_hash TEXT NOT NULL DEFAULT ''")
-            # Backfill hashes if any legacy row has an empty hash
+
+            # Rollback-Safe Additive Column Migrations for pre-v4.0 SQLite databases
+            p_cols = {r["name"] for r in conn.execute("PRAGMA table_info(principals)").fetchall()}
+            for col_name, col_def in [
+                ("virtual_key_hash", "TEXT NOT NULL DEFAULT ''"),
+                ("prev_virtual_key_hash", "TEXT NOT NULL DEFAULT ''"),
+                ("prev_key_expires_at", "TEXT NOT NULL DEFAULT ''"),
+                ("monthly_budget_usd", "REAL NOT NULL DEFAULT 500.0"),
+                ("budget_exceeded_until", "TEXT NOT NULL DEFAULT ''"),
+            ]:
+                if col_name not in p_cols:
+                    conn.execute(f"ALTER TABLE principals ADD COLUMN {col_name} {col_def}")
+
+            g_cols = {r["name"] for r in conn.execute("PRAGMA table_info(gateway_nodes)").fetchall()}
+            for col_name, col_def in [
+                ("upstream_mode", "TEXT NOT NULL DEFAULT 'fg_bridge'"),
+                ("upstream_resource_name", "TEXT NOT NULL DEFAULT ''"),
+                ("upstream_region", "TEXT NOT NULL DEFAULT ''"),
+            ]:
+                if col_name not in g_cols:
+                    conn.execute(f"ALTER TABLE gateway_nodes ADD COLUMN {col_name} {col_def}")
+
+            a_cols = {r["name"] for r in conn.execute("PRAGMA table_info(alert_events)").fetchall()}
+            for col_name, col_def in [
+                ("opened_at", "TEXT NOT NULL DEFAULT ''"),
+                ("acted_at", "TEXT NOT NULL DEFAULT ''"),
+                ("acknowledged_by", "TEXT NOT NULL DEFAULT ''"),
+            ]:
+                if col_name not in a_cols:
+                    conn.execute(f"ALTER TABLE alert_events ADD COLUMN {col_name} {col_def}")
+
+            # Backfill hashes & migrate any legacy plaintext secrets to encrypted envelopes
             for row in conn.execute("SELECT id, virtual_key, virtual_key_hash FROM principals").fetchall():
                 if not row["virtual_key_hash"] and row["virtual_key"] and not row["virtual_key"].startswith("["):
                     conn.execute(
-                        "UPDATE principals SET virtual_key_hash = ? WHERE id = ?",
+                        "UPDATE principals SET virtual_key = '[sha256-hashed-only]', virtual_key_hash = ? WHERE id = ?",
                         (hash_virtual_key(row["virtual_key"]), row["id"]),
                     )
+
+            for row in conn.execute("SELECT id, client_secret, bearer_token FROM cloud_accounts").fetchall():
+                cs, bt = row["client_secret"] or "", row["bearer_token"] or ""
+                if (cs and not cs.startswith(ENC_PREFIX)) or (bt and not bt.startswith(ENC_PREFIX)):
+                    conn.execute(
+                        "UPDATE cloud_accounts SET client_secret = ?, bearer_token = ? WHERE id = ?",
+                        (self.encrypt_secret(cs) if cs else "", self.encrypt_secret(bt) if bt else "", row["id"]),
+                    )
+
+            for row in conn.execute("SELECT node_id, admin_key FROM gateway_node_credentials").fetchall():
+                ak = row["admin_key"] or ""
+                if ak and not ak.startswith(ENC_PREFIX):
+                    conn.execute(
+                        "UPDATE gateway_node_credentials SET admin_key = ? WHERE node_id = ?",
+                        (self.encrypt_secret(ak), row["node_id"]),
+                    )
+
+            for s_key, fields in SENSITIVE_SETTINGS_FIELDS.items():
+                s_row = conn.execute("SELECT value_json FROM platform_settings WHERE key = ?", (s_key,)).fetchone()
+                if s_row:
+                    try:
+                        obj = json.loads(s_row["value_json"])
+                        changed = False
+                        for f in fields:
+                            val = str(obj.get(f) or "")
+                            if val and not val.startswith(ENC_PREFIX):
+                                obj[f] = self.encrypt_secret(val)
+                                changed = True
+                        if changed:
+                            conn.execute(
+                                "UPDATE platform_settings SET value_json = ? WHERE key = ?",
+                                (json.dumps(obj, ensure_ascii=False), s_key),
+                            )
+                    except Exception:
+                        pass
 
     def _seed_if_empty(self) -> None:
         with self.connect() as conn:
@@ -366,28 +588,38 @@ class Database:
             now_iso = now.replace(microsecond=0).isoformat()
             exp_iso = (now + timedelta(minutes=42)).replace(microsecond=0).isoformat()
 
-            # Always ensure complete 4D Token Pricing Matrix is up to date
             conn.executemany(
-                "INSERT OR IGNORE INTO model_pricing VALUES (?,?,?,?,?)",
+                """
+                INSERT OR IGNORE INTO model_pricing (
+                    model_name, input_per_1m, cache_read_per_1m, cache_write_per_1m, output_per_1m
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
                 DEFAULT_MODEL_PRICING,
             )
 
-            # Always ensure Baseline Guardrail Rules exist
             rules_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM alert_rules").fetchone()["cnt"]
             if rules_cnt == 0:
                 rules = [
                     ("rule-geo-theft", "跨地域/多 IP 并发盗刷熔断", "multi_ip_anomaly", 3.0, 5, json.dumps(["teams", "sms", "email"]), 1, 0, 1),
                     ("rule-budget-80", "单用户日预算超阈值保护 (80%)", "daily_budget_pct", 80.0, 60, json.dumps(["teams", "email"]), 1, 0, 1),
                     ("rule-tpm-85", "Region 模型 TPM 配额水位预警 (85%)", "tpm_saturation_pct", 85.0, 5, json.dumps(["teams", "email"]), 0, 0, 1),
-                    ("rule-401-burst", "连续越权 / 401 暴力探测告警", "auth_failure_burst", 5.0, 5, json.dumps(["teams", "sms"]), 1, 1, 1),
+                    ("rule-401-burst", "连续越权 / 401 暴力探测告警", "auth_failure_burst", 5.0, 5, json.dumps(["teams", "sms"]), 1, 0, 1),
                 ]
-                conn.executemany("INSERT INTO alert_rules VALUES (?,?,?,?,?,?,?,?,?)", rules)
+                conn.executemany(
+                    """
+                    INSERT INTO alert_rules (
+                        id, name, metric_type, threshold, window_minutes, channels_json, auto_freeze, auto_rotate_keys, enabled
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rules,
+                )
 
-            # Always ensure default Host Azure CLI connector exists in cloud_accounts
             conn.execute(
                 """
-                INSERT OR IGNORE INTO cloud_accounts
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                INSERT OR IGNORE INTO cloud_accounts (
+                    id, alias, cloud_env, auth_type, az_config_dir, tenant_id, client_id,
+                    client_secret, bearer_token, selected_subscriptions_json, user_principal, enabled, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     "acct-host-default",
@@ -406,7 +638,6 @@ class Database:
                 ),
             )
 
-            # Always ensure default platform settings exist
             default_ws_mode = "demo_sandbox" if self.seed_demo else "azure_live"
             default_settings = [
                 (
@@ -428,6 +659,19 @@ class Database:
                     now_iso,
                 ),
                 (
+                    "governance_stage",
+                    json.dumps(
+                        {
+                            "rollout_stage": "stage_2_guardrail",
+                            "display_currency": "USD",
+                            "usd_to_cny_rate": 7.25,
+                            "ptu_hourly_rate_usd": 2.00,
+                            "updated_at": now_iso,
+                        }
+                    ),
+                    now_iso,
+                ),
+                (
                     "connection_settings",
                     json.dumps(
                         {
@@ -438,7 +682,7 @@ class Database:
                             "selected_subscriptions": [],
                             "prefer_az_cli_mutations": True,
                             "brain_resource_name": "",
-                            "brain_deployment": "gpt-6.2-sol",
+                            "brain_deployment": "gpt-5.4-mini",
                             "realtime_resource_name": "",
                             "realtime_deployment": "gpt-realtime-2.1",
                         }
@@ -457,7 +701,7 @@ class Database:
                             "env_key": "AZURE_API_KEY",
                             "wire_api": "responses",
                             "multi_agent": True,
-                            "revision": 3,
+                            "revision": 4,
                         }
                     ),
                     now_iso,
@@ -479,7 +723,7 @@ class Database:
                     "voice_copilot",
                     json.dumps(
                         {
-                            "brain_deployment": "gpt-6.2-sol",
+                            "brain_deployment": "gpt-5.4-mini",
                             "realtime_deployment": "gpt-realtime-2.1",
                             "transcribe_deployment": "gpt-4o-transcribe",
                             "region": "eastus",
@@ -489,9 +733,11 @@ class Database:
                     now_iso,
                 ),
             ]
-            conn.executemany("INSERT OR IGNORE INTO platform_settings VALUES (?,?,?)", default_settings)
+            conn.executemany(
+                "INSERT OR IGNORE INTO platform_settings (key, value_json, updated_at) VALUES (?, ?, ?)",
+                default_settings,
+            )
 
-            # Baseline Model Catalog for intelligent disambiguation even before first cloud sync
             catalog_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM foundry_catalog").fetchone()["cnt"]
             if catalog_cnt == 0:
                 base_catalog = [
@@ -515,16 +761,28 @@ class Database:
                     ("westus3", "gpt-5.4", "2026-06-01", "OpenAI", json.dumps(["GlobalStandard"]), 800),
                     ("westus3", "deepseek-r1", "2025-09-01", "DeepSeek", json.dumps(["GlobalStandard"]), 600),
                 ]
-                conn.executemany("INSERT OR IGNORE INTO foundry_catalog VALUES (?,?,?,?,?,?)", base_catalog)
+                conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO foundry_catalog (
+                        region, model_name, model_version, model_format, skus_json, max_capacity
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    base_catalog,
+                )
 
-            # In Azure Live mode (seed_demo=False), NEVER inject fake demo resources or fake ledger rows!
             if not self.seed_demo:
                 p_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM principals").fetchone()["cnt"]
                 if p_cnt == 0:
                     raw_vk = f"fg-vk-admin-{secrets.token_hex(8)}"
                     masked = f"{raw_vk[:10]}••••••••{raw_vk[-4:]}"
                     conn.execute(
-                        "INSERT INTO principals VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        """
+                        INSERT INTO principals (
+                            id, email, display_name, team, role, auth_mode, virtual_key, virtual_key_masked,
+                            allowed_regions_json, allowed_models_json, rpm_limit, tpm_limit, daily_budget_usd,
+                            allowed_ips_json, status, created_at, virtual_key_hash, monthly_budget_usd
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
                         (
                             "usr-admin-live",
                             "admin@local.foundry",
@@ -543,6 +801,7 @@ class Database:
                             "active",
                             now_iso,
                             hash_virtual_key(raw_vk),
+                            2000.0,
                         ),
                     )
                 return
@@ -553,7 +812,6 @@ class Database:
 
             sub_id = "7b8f91a2-4c11-4e92-9f0a-8d2e1140a901"
 
-            # 1. Seed Demo Sandbox Azure Foundry Multi-Region Resources
             resources = [
                 (
                     "res-eastus2-01",
@@ -619,9 +877,18 @@ class Database:
                     now_iso,
                 ),
             ]
-            conn.executemany("INSERT INTO foundry_resources VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", resources)
+            conn.executemany(
+                """
+                INSERT INTO foundry_resources (
+                    id, name, subscription_id, resource_group, region, endpoint, kind, security_mode,
+                    disable_local_auth, diagnostic_logging, key_vault_name, active_key_slot,
+                    key1_masked, key2_masked, token_renewal_minutes, token_expires_at,
+                    rotation_interval_days, last_rotated_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                resources,
+            )
 
-            # 2. Seed Demo Deployments
             deployments = [
                 ("dep-01", "res-eastus2-01", "foundry-eastus2-prod", "eastus2", "gpt-5.4", "gpt-5.4", "2026-06-01", "GlobalStandard", 300, 1800, 1, "Succeeded", now_iso),
                 ("dep-02", "res-eastus2-01", "foundry-eastus2-prod", "eastus2", "gpt-realtime", "gpt-realtime", "2026-04-01", "GlobalStandard", 100, 600, 0, "Succeeded", now_iso),
@@ -629,9 +896,16 @@ class Database:
                 ("dep-04", "res-sweden-01", "foundry-sweden-hub", "swedencentral", "claude-sonnet-4.5", "claude-sonnet-4.5", "2026-02-01", "GlobalStandard", 200, 1200, 0, "Succeeded", now_iso),
                 ("dep-05", "res-westus3-01", "foundry-westus3-research", "westus3", "deepseek-r1", "deepseek-r1", "2025-09-01", "GlobalStandard", 150, 900, 0, "Succeeded", now_iso),
             ]
-            conn.executemany("INSERT INTO foundry_deployments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", deployments)
+            conn.executemany(
+                """
+                INSERT INTO foundry_deployments (
+                    id, resource_id, resource_name, region, deployment_name, model_name,
+                    model_version, sku, capacity_tpm_k, rpm_limit, is_voice_brain, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                deployments,
+            )
 
-            # 3. Seed Regional Quota Radar
             quotas = [
                 ("eastus", "gpt-6.2-sol", "GlobalStandard", 2000, 400),
                 ("eastus", "gpt-6.2-astra", "GlobalStandard", 2000, 300),
@@ -650,9 +924,11 @@ class Database:
                 ("japaneast", "gpt-4.1-mini", "GlobalStandard", 1000, 100),
                 ("japaneast", "gpt-realtime", "GlobalStandard", 200, 0),
             ]
-            conn.executemany("INSERT OR IGNORE INTO regional_quotas VALUES (?,?,?,?,?)", quotas)
+            conn.executemany(
+                "INSERT OR IGNORE INTO regional_quotas (region, model_family, sku, total_tpm_k, used_tpm_k) VALUES (?, ?, ?, ?, ?)",
+                quotas,
+            )
 
-            # 4. Seed Fine-Grained Principals with SHA-256 Hashes (Zero plaintext stored in DB!)
             def mk_vk(tag: str) -> tuple[str, str, str]:
                 raw = f"fg-vk-{tag}-{secrets.token_hex(8)}"
                 return raw, f"{raw[:10]}••••••••{raw[-4:]}", hash_virtual_key(raw)
@@ -679,6 +955,7 @@ class Database:
                     "active",
                     now_iso,
                     h1,
+                    1000.0,
                 ),
                 (
                     "usr-bob",
@@ -698,6 +975,7 @@ class Database:
                     "active",
                     now_iso,
                     h2,
+                    300.0,
                 ),
                 (
                     "usr-svc-batch",
@@ -717,11 +995,20 @@ class Database:
                     "active",
                     now_iso,
                     h3,
+                    1500.0,
                 ),
             ]
-            conn.executemany("INSERT INTO principals VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", principals)
+            conn.executemany(
+                """
+                INSERT INTO principals (
+                    id, email, display_name, team, role, auth_mode, virtual_key, virtual_key_masked,
+                    allowed_regions_json, allowed_models_json, rpm_limit, tpm_limit, daily_budget_usd,
+                    allowed_ips_json, status, created_at, virtual_key_hash, monthly_budget_usd
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                principals,
+            )
 
-            # 5. Seed Realistic 5W1H + 4D Cache Token Ledger Entries
             sample_calls = [
                 ("alice@contoso.com", "Core AI Platform", "103.21.244.18", "Singapore · SG", "codex-cli", "entra_rbac", "eastus2", "foundry-eastus2-prod", "gpt-5.4", "gpt-5.4", "responses", 200, 285, 1140, 4200, 38000, 0, 1450, 620, "Codex multi-file refactor session", 2),
                 ("alice@contoso.com", "Core AI Platform", "103.21.244.18", "Singapore · SG", "codex-cli", "entra_rbac", "swedencentral", "foundry-sweden-hub", "claude-sonnet-4.5", "claude-sonnet-4.5", "responses", 200, 340, 1620, 1800, 24000, 6500, 980, 0, "Architecture security audit", 6),
@@ -738,7 +1025,15 @@ class Database:
                 saved = max(0.0, baseline - cost)
                 ts = (now - timedelta(minutes=mins_ago)).replace(microsecond=0).isoformat()
                 conn.execute(
-                    "INSERT INTO request_ledger VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    """
+                    INSERT INTO request_ledger (
+                        id, timestamp, principal_email, team, client_ip, geo_location, client_tool,
+                        auth_mode, region, resource_name, deployment_name, model_name, wire_api,
+                        status_code, ttft_ms, latency_ms, uncached_input_tokens, cache_read_tokens,
+                        cache_write_tokens, output_tokens, reasoning_tokens, total_tokens,
+                        cost_usd, baseline_cost_usd, cache_savings_usd, prompt_preview
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
                     (
                         f"req-seed-{idx:03d}",
                         ts,
@@ -773,37 +1068,125 @@ class Database:
         if not raw_vk:
             return None
         candidate_hash = hash_virtual_key(raw_vk)
+        now_iso = utc_now_iso()
         with self.connect() as conn:
             rows = conn.execute("SELECT * FROM principals").fetchall()
             for r in rows:
                 stored_hash = r["virtual_key_hash"] or ""
                 if stored_hash and hmac.compare_digest(stored_hash, candidate_hash):
                     return dict(r)
+                prev_hash = r["prev_virtual_key_hash"] or ""
+                prev_exp = r["prev_key_expires_at"] or ""
+                if prev_hash and prev_exp > now_iso and hmac.compare_digest(prev_hash, candidate_hash):
+                    return dict(r)
         return None
 
-    def rotate_principal_virtual_key(self, principal_id: str) -> dict[str, str]:
+    def rotate_principal_virtual_key(self, principal_id: str, grace_hours: int = 24) -> dict[str, str]:
         with self.connect() as conn:
-            row = conn.execute("SELECT id, email FROM principals WHERE id = ?", (principal_id,)).fetchone()
+            row = conn.execute("SELECT id, email, virtual_key_hash FROM principals WHERE id = ?", (principal_id,)).fetchone()
             if not row:
                 raise KeyError(f"Principal {principal_id} not found")
             tag = row["email"].split("@")[0][:8]
             raw_vk = f"fg-vk-{tag}-{secrets.token_hex(8)}"
             masked = f"{raw_vk[:10]}••••••••{raw_vk[-4:]}"
             vk_hash = hash_virtual_key(raw_vk)
-            conn.execute(
-                "UPDATE principals SET virtual_key = '[sha256-hashed-only]', virtual_key_masked = ?, virtual_key_hash = ? WHERE id = ?",
-                (masked, vk_hash, principal_id),
+            old_hash = row["virtual_key_hash"] or ""
+            grace_exp = (
+                (datetime.now(timezone.utc) + timedelta(hours=max(0, grace_hours))).replace(microsecond=0).isoformat()
+                if old_hash and grace_hours > 0
+                else ""
             )
-            return {"id": principal_id, "email": row["email"], "one_time_virtual_key": raw_vk, "virtual_key_masked": masked}
+            conn.execute(
+                """
+                UPDATE principals
+                SET virtual_key = '[sha256-hashed-only]',
+                    virtual_key_masked = ?,
+                    virtual_key_hash = ?,
+                    prev_virtual_key_hash = ?,
+                    prev_key_expires_at = ?
+                WHERE id = ?
+                """,
+                (masked, vk_hash, old_hash if grace_exp else "", grace_exp, principal_id),
+            )
+            return {
+                "id": principal_id,
+                "email": row["email"],
+                "one_time_virtual_key": raw_vk,
+                "virtual_key_masked": masked,
+                "grace_expires_at": grace_exp,
+            }
+
+    def ensure_service_bridge_principal(self, alias_tag: str = "gw-bridge") -> str:
+        """Creates or rotates a dedicated long-lived gateway bridge Virtual Key for NewAPI / LiteLLM -> :8787/v1."""
+        email = f"{alias_tag}@gateway-bridge.local"
+        now_iso = utc_now_iso()
+        raw_vk = f"fg-vk-bridge-{secrets.token_hex(10)}"
+        masked = f"{raw_vk[:10]}••••••••{raw_vk[-4:]}"
+        vk_hash = hash_virtual_key(raw_vk)
+        with self.connect() as conn:
+            existing = conn.execute("SELECT id, virtual_key_hash FROM principals WHERE email = ?", (email,)).fetchone()
+            if existing:
+                grace_exp = (datetime.now(timezone.utc) + timedelta(hours=72)).replace(microsecond=0).isoformat()
+                conn.execute(
+                    """
+                    UPDATE principals
+                    SET virtual_key_masked = ?, virtual_key_hash = ?, prev_virtual_key_hash = ?, prev_key_expires_at = ?, status = 'active'
+                    WHERE id = ?
+                    """,
+                    (masked, vk_hash, existing["virtual_key_hash"] or "", grace_exp, existing["id"]),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO principals (
+                        id, email, display_name, team, role, auth_mode, virtual_key, virtual_key_masked,
+                        allowed_regions_json, allowed_models_json, rpm_limit, tpm_limit, daily_budget_usd,
+                        allowed_ips_json, status, created_at, virtual_key_hash, monthly_budget_usd
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"usr-gw-{secrets.token_hex(3)}",
+                        email,
+                        "Managed Gateway Bridge",
+                        "Gateway Infrastructure",
+                        "service-principal",
+                        "entra_rbac",
+                        "[sha256-hashed-only]",
+                        masked,
+                        json.dumps(["eastus", "eastus2", "swedencentral", "westus3", "japaneast"]),
+                        json.dumps(["*"]),
+                        10000,
+                        20000000,
+                        5000.0,
+                        json.dumps([]),
+                        "active",
+                        now_iso,
+                        vk_hash,
+                        100000.0,
+                    ),
+                )
+        return raw_vk
 
     def get_setting(self, key: str, default: dict[str, Any] | None = None) -> dict[str, Any]:
         with self.connect() as conn:
             row = conn.execute("SELECT value_json FROM platform_settings WHERE key = ?", (key,)).fetchone()
             if not row:
                 return default or {}
-            return json.loads(row["value_json"])
+            data = json.loads(row["value_json"])
+        if key in SENSITIVE_SETTINGS_FIELDS and isinstance(data, dict):
+            data = dict(data)
+            for f in SENSITIVE_SETTINGS_FIELDS[key]:
+                if data.get(f):
+                    data[f] = self.decrypt_secret(str(data[f]))
+        return data
 
     def set_setting(self, key: str, value: dict[str, Any]) -> dict[str, Any]:
+        to_store = dict(value)
+        if key in SENSITIVE_SETTINGS_FIELDS:
+            for f in SENSITIVE_SETTINGS_FIELDS[key]:
+                raw_v = str(to_store.get(f) or "")
+                if raw_v:
+                    to_store[f] = self.encrypt_secret(raw_v)
         with self.connect() as conn:
             conn.execute(
                 """
@@ -811,6 +1194,183 @@ class Database:
                 VALUES (?, ?, ?)
                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
                 """,
-                (key, json.dumps(value, ensure_ascii=False), utc_now_iso()),
+                (key, json.dumps(to_store, ensure_ascii=False), utc_now_iso()),
             )
         return value
+
+    # --- 4-Layer Production Telemetry Helpers ---
+    def log_business_event(
+        self,
+        event_name: str,
+        *,
+        actor_role: str = "admin",
+        actor_id: str = "admin@local.foundry",
+        entity_id: str = "",
+        detail: str = "",
+        trace_id: str = "",
+    ) -> None:
+        stage = self.get_setting("governance_stage").get("rollout_stage", "stage_2_guardrail")
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO telemetry_business_events (
+                    id, trace_id, stage_mode, actor_role, actor_id, event_name, entity_id, detail, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (f"bev-{secrets.token_hex(5)}", trace_id, stage, actor_role, actor_id, event_name, entity_id, detail[:240], utc_now_iso()),
+            )
+
+    def log_ops_reach(
+        self,
+        *,
+        channel: str,
+        template_key: str,
+        alert_id: str = "",
+        saved_seconds_est: int = 0,
+        acted: bool = False,
+    ) -> None:
+        now_iso = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO telemetry_ops_reach (
+                    id, alert_id, channel, template_key, sent_at, opened_at, acted_at, saved_seconds_est
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"ops-{secrets.token_hex(5)}",
+                    alert_id,
+                    channel,
+                    template_key,
+                    now_iso,
+                    now_iso if acted else "",
+                    now_iso if acted else "",
+                    saved_seconds_est,
+                ),
+            )
+
+    def log_system_trace(
+        self,
+        *,
+        trace_id: str,
+        endpoint: str,
+        method: str,
+        status_code: int,
+        latency_ms: int,
+        engine_tier: str = "control_plane",
+        error_code: str = "",
+        git_sha: str = "",
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO telemetry_system_logs (
+                    id, trace_id, endpoint, method, status_code, latency_ms, engine_tier, error_code, git_sha, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (f"sys-{secrets.token_hex(5)}", trace_id, endpoint[:120], method, status_code, latency_ms, engine_tier, error_code[:60], git_sha[:16], utc_now_iso()),
+            )
+
+    def log_meta_cost(
+        self,
+        *,
+        feature_key: str,
+        provider: str,
+        model_or_sku: str,
+        usage_qty: float,
+        unit_type: str,
+        estimated_cost_usd: float,
+        trace_id: str = "",
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO finops_meta_cost_ledger (
+                    id, trace_id, feature_key, provider, model_or_sku, usage_qty, unit_type, estimated_cost_usd, is_revenue_backed, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"mc-{secrets.token_hex(5)}",
+                    trace_id,
+                    feature_key,
+                    provider,
+                    model_or_sku,
+                    round(float(usage_qty), 4),
+                    unit_type,
+                    round(float(estimated_cost_usd), 6),
+                    1,
+                    utc_now_iso(),
+                ),
+            )
+
+    def get_four_layer_telemetry_summary(self) -> dict[str, Any]:
+        cutoff_30d = (datetime.now(timezone.utc) - timedelta(days=30)).replace(microsecond=0).isoformat()
+        with self.connect() as conn:
+            funnel_rows = conn.execute(
+                """
+                SELECT event_name, COUNT(*) AS cnt
+                FROM telemetry_business_events
+                WHERE created_at >= ?
+                GROUP BY event_name ORDER BY cnt DESC
+                """,
+                (cutoff_30d,),
+            ).fetchall()
+            ops_stats = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_sent,
+                    COALESCE(SUM(CASE WHEN acted_at != '' THEN 1 ELSE 0 END), 0) AS acted_cnt,
+                    COALESCE(SUM(saved_seconds_est), 0) AS saved_sec
+                FROM telemetry_ops_reach
+                WHERE sent_at >= ?
+                """,
+                (cutoff_30d,),
+            ).fetchone()
+            tier_rows = conn.execute(
+                """
+                SELECT engine_tier, COUNT(*) AS cnt, COALESCE(AVG(latency_ms), 0) AS avg_ms
+                FROM telemetry_system_logs
+                WHERE created_at >= ?
+                GROUP BY engine_tier
+                """,
+                (cutoff_30d,),
+            ).fetchall()
+            meta_rows = conn.execute(
+                """
+                SELECT feature_key, provider, COUNT(*) AS events, COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
+                FROM finops_meta_cost_ledger
+                WHERE created_at >= ?
+                GROUP BY feature_key, provider
+                """,
+                (cutoff_30d,),
+            ).fetchall()
+
+        total_sent = int(ops_stats["total_sent"])
+        acted_cnt = int(ops_stats["acted_cnt"])
+        saved_sec = int(ops_stats["saved_sec"])
+        observed_meta_usd = round(sum(float(r["cost_usd"]) for r in meta_rows), 4)
+        return {
+            "layer1_business_funnel": [{"event_name": r["event_name"], "count": int(r["cnt"])} for r in funnel_rows],
+            "layer2_ops_reach": {
+                "total_dispatched": total_sent,
+                "acknowledged_or_acted": acted_cnt,
+                "action_rate_pct": round((acted_cnt / max(1, total_sent)) * 100.0, 1) if total_sent > 0 else 100.0,
+                "saved_minutes_est": round(saved_sec / 60.0, 1),
+            },
+            "layer3_system_routing": [
+                {"engine_tier": r["engine_tier"], "calls": int(r["cnt"]), "avg_latency_ms": round(float(r["avg_ms"]), 1)}
+                for r in tier_rows
+            ],
+            "layer4_self_meta_cost": {
+                "observed_30d_meta_cost_usd": observed_meta_usd,
+                "by_feature": [
+                    {
+                        "feature_key": r["feature_key"],
+                        "provider": r["provider"],
+                        "events": int(r["events"]),
+                        "cost_usd": round(float(r["cost_usd"]), 5),
+                    }
+                    for r in meta_rows
+                ],
+            },
+        }

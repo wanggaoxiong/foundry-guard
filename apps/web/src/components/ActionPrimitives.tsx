@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from "react";
-import { AlertCircle, Check, HelpCircle, Info, Loader2, RefreshCw, X } from "lucide-react";
+import { AlertCircle, Check, Eye, EyeOff, HelpCircle, Info, Loader2, RefreshCw, RotateCcw, X } from "lucide-react";
 import type { CacheMeta } from "../types/api";
 
 interface ActionButtonProps {
-  onClick: () => Promise<void> | void;
+  onClick: () => Promise<void | boolean> | void | boolean;
   label: string;
   busyLabel?: string;
   doneLabel?: string;
@@ -53,7 +53,11 @@ export const ActionButton: React.FC<ActionButtonProps> = ({
     setPhase("running");
     setErrMsg("");
     try {
-      await onClick();
+      const outcome = await onClick();
+      if (outcome === false) {
+        setPhase("idle");
+        return;
+      }
       setPhase("done");
     } catch (err) {
       setErrMsg((err as Error).message || "失败");
@@ -283,3 +287,85 @@ export const FreshnessBadge: React.FC<{
     </div>
   );
 };
+
+/**
+ * Browser-Autofill-Safe Masked Secret Input (Zero raw password-type inputs on non-login tool forms!).
+ * Prevents Chrome/Safari/1Password from polluting adjacent SSH Host or Client ID fields.
+ */
+export const MaskedSecretInput: React.FC<{
+  value: string;
+  onChange: (nextVal: string) => void;
+  placeholder?: string;
+  className?: string;
+  ariaLabel?: string;
+}> = ({ value, onChange, placeholder = "", className = "", ariaLabel = "密钥输入" }) => {
+  const [revealed, setRevealed] = useState(false);
+
+  return (
+    <div className="relative flex items-center w-full">
+      <input
+        type="text"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        aria-label={ariaLabel}
+        autoComplete="off"
+        spellCheck={false}
+        data-1p-ignore="true"
+        data-lpignore="true"
+        data-form-type="other"
+        className={`w-full pr-8 font-mono-tabular ${revealed ? "" : "masked-secret-disc"} ${className}`}
+      />
+      <button
+        type="button"
+        onClick={() => setRevealed((v) => !v)}
+        aria-label={revealed ? "隐藏掩码" : "显示明文"}
+        className="absolute right-2 rounded-full p-1 text-[#86868B] hover:text-[#1D1D1F]"
+      >
+        {revealed ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+      </button>
+    </div>
+  );
+};
+
+/**
+ * Apple HIG 3.5-Second Reversible Undo Capsule Bar for High-Impact Actions.
+ */
+export const UndoToastBar: React.FC<{
+  message: string | null;
+  onUndo: () => Promise<void> | void;
+  onDismiss: () => void;
+  durationMs?: number;
+}> = ({ message, onUndo, onDismiss, durationMs = 3500 }) => {
+  useEffect(() => {
+    if (!message) return;
+    const t = window.setTimeout(() => onDismiss(), durationMs);
+    return () => window.clearTimeout(t);
+  }, [message, onDismiss, durationMs]);
+
+  if (!message) return null;
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="fixed bottom-5 left-1/2 z-50 -translate-x-1/2 flex items-center gap-3 rounded-full bg-[#1D1D1F] px-4 py-2.5 text-[12px] text-white shadow-xl border border-white/10"
+    >
+      <span>{message}</span>
+      <button
+        type="button"
+        onClick={() => {
+          void onUndo();
+          onDismiss();
+        }}
+        className="inline-flex items-center gap-1 rounded-full bg-[#0071E3] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#0062C4]"
+      >
+        <RotateCcw className="h-3 w-3" /> 撤回 (3.5s)
+      </button>
+      <button type="button" onClick={onDismiss} aria-label="关闭通知" className="text-white/60 hover:text-white">
+        <X className="h-3.5 w-3.5" />
+      </button>
+    </div>
+  );
+};
+

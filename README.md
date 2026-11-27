@@ -1,6 +1,6 @@
 # Foundry Guard
 
-**Apple × Figma 极简风格 · Azure Foundry 安全治理、4D 缓存计费监控、语音原生控制与 LiteLLM / NewAPI 跨平台幂等部署平台**
+**Apple × Figma 极简风格 · Azure Foundry 生产级安全治理、4D/PTU 精算对账、四层遥测、自愈部署与 LiteLLM / NewAPI 免密长效桥接平台 (v4.0)**
 
 Foundry Guard 为企业安全、可观测、零摩擦地使用 **Microsoft Azure Foundry** 提供一站式闭环控制舱，彻底解决 API Key 共享泄露、Token 被盗刷、跨 Region 盲试配额失败、以及多网关/Codex 终端配置割裂等痛点。
 

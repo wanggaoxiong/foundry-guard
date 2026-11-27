@@ -5,11 +5,13 @@ import json
 import os
 import re
 import secrets
+import time
 from typing import Any
 
 import httpx
 
 from .alerts_and_guardrails import AlertAndGuardrailEngine
+from .crypto_and_redaction import redact_sensitive_text
 from .database import Database, utc_now_iso
 from .pricing_and_telemetry import TelemetryEngine
 from .schemas import DeploymentCreateRequest, VoiceCommandRequest
@@ -97,18 +99,32 @@ class FoundryVoiceCopilot:
         self.azure_engine = azure_engine
         self.telemetry_engine = telemetry_engine
         self.alert_engine = alert_engine
+        self._disambig_cache: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
 
     def negotiate_realtime_session(self) -> dict[str, Any]:
         vc = self.db.get_setting("voice_copilot")
+        cfg = self.db.get_setting("connection_settings")
         live_endpoint = os.environ.get("AZURE_OPENAI_ENDPOINT", "").rstrip("/")
         live_key = os.environ.get("AZURE_OPENAI_API_KEY", "")
         deployment = vc.get("realtime_deployment", "gpt-realtime")
 
-        if live_endpoint and live_key:
+        if not live_endpoint and cfg.get("realtime_resource_name"):
+            with self.db.connect() as conn:
+                r_row = conn.execute("SELECT endpoint FROM foundry_resources WHERE name = ?", (cfg["realtime_resource_name"],)).fetchone()
+                if r_row and r_row["endpoint"]:
+                    live_endpoint = str(r_row["endpoint"]).rstrip("/")
+
+        bearer_tok = None if live_key else self.azure_engine.get_cognitive_bearer_token()
+        if live_endpoint and (live_key or bearer_tok):
+            auth_headers = (
+                {"api-key": live_key, "Content-Type": "application/json"}
+                if live_key
+                else {"Authorization": f"Bearer {bearer_tok}", "Content-Type": "application/json"}
+            )
             try:
                 resp = httpx.post(
                     f"{live_endpoint}/openai/realtimeapi/sessions?api-version=2025-04-01-preview",
-                    headers={"api-key": live_key, "Content-Type": "application/json"},
+                    headers=auth_headers,
                     json={
                         "model": deployment,
                         "voice": "alloy",
@@ -233,7 +249,23 @@ class FoundryVoiceCopilot:
                 timeout=3.5,
             )
             if resp.status_code == 200:
-                parsed = json.loads(resp.json()["choices"][0]["message"]["content"])
+                body = resp.json()
+                usage = body.get("usage") or {}
+                in_toks = int(usage.get("prompt_tokens", 120))
+                out_toks = int(usage.get("completion_tokens", 45))
+                c_meta = self.telemetry_engine.calculate_cost(
+                    brain_dep,
+                    {"uncached_input_tokens": in_toks, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": out_toks},
+                )
+                self.db.log_meta_cost(
+                    feature_key="voice_disambiguation_llm",
+                    provider="azure_foundry_llm",
+                    model_or_sku=brain_dep,
+                    usage_qty=in_toks + out_toks,
+                    unit_type="tokens",
+                    estimated_cost_usd=c_meta["cost_usd"],
+                )
+                parsed = json.loads(body["choices"][0]["message"]["content"])
                 if parsed.get("selected_model") in candidate_models:
                     return parsed
         except Exception:
@@ -241,8 +273,14 @@ class FoundryVoiceCopilot:
         return None
 
     def disambiguate_model_and_region(self, text: str) -> dict[str, Any]:
+        t0 = time.perf_counter()
         ctx = self._get_catalog_context()
         candidate_models = [m["model_name"] for m in ctx["models"]] or ["gpt-6.2-sol", "gpt-5.4", "gpt-4.1-mini"]
+        cache_key = (text.strip().lower(), tuple(candidate_models))
+        if cache_key in self._disambig_cache:
+            cached_res = dict(self._disambig_cache[cache_key])
+            cached_res["catalog_context"] = ctx
+            return cached_res
         resource_regions = sorted({r["region"] for r in ctx["resources"]} | {"eastus", "eastus2", "swedencentral", "westus3", "japaneast"})
 
         # 1. Region extraction (handling "美东" smartly between eastus and eastus2)
@@ -284,10 +322,15 @@ class FoundryVoiceCopilot:
         best_score, best_model = scored[0]
         alternatives = [m for _, m in scored[:5]]
         engine_used = "phonetic_catalog_matcher"
+        engine_tier = "L2_rule"
         reason_zh = ""
 
-        # 3. Consult Live Self-Hosted Foundry Brain LLM when available for higher semantic accuracy
-        llm_res = self._try_live_foundry_llm_disambiguate(text, candidate_models, resource_regions)
+        # 3. FinOps Deterministic-First Gate: ONLY call paid L1 Brain LLM when L2 deterministic score < 0.88!
+        llm_res = (
+            self._try_live_foundry_llm_disambiguate(text, candidate_models, resource_regions)
+            if best_score < 0.88
+            else None
+        )
         if llm_res:
             best_model = llm_res["selected_model"]
             if llm_res.get("region") in resource_regions:
@@ -295,8 +338,19 @@ class FoundryVoiceCopilot:
             best_score = float(llm_res.get("confidence", 0.94))
             reason_zh = str(llm_res.get("reason_zh") or "")
             engine_used = "azure_foundry_brain_llm"
+            engine_tier = "L1_llm"
             if best_model not in alternatives:
                 alternatives.insert(0, best_model)
+
+        elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
+        self.db.log_system_trace(
+            trace_id=f"vc-{secrets.token_hex(4)}",
+            endpoint="/api/v1/voice/command",
+            method="POST",
+            status_code=200,
+            latency_ms=elapsed_ms,
+            engine_tier=engine_tier,
+        )
 
         clean_raw = raw_phrase.strip()
         was_corrected = bool(clean_raw) and (clean_raw.lower().replace(" ", "-") != best_model.lower())
@@ -308,7 +362,7 @@ class FoundryVoiceCopilot:
         elif not reason_zh:
             reason_zh = f"已匹配目录模型「{best_model}」，可在下方菜单核对参数后确认创建。"
 
-        return {
+        result_payload = {
             "raw_model_mention": clean_raw or best_model,
             "selected_model": best_model,
             "detected_region": detected_region,
@@ -319,6 +373,10 @@ class FoundryVoiceCopilot:
             "alternatives": alternatives,
             "catalog_context": ctx,
         }
+        if len(self._disambig_cache) >= 256:
+            self._disambig_cache.clear()
+        self._disambig_cache[cache_key] = {k: v for k, v in result_payload.items() if k != "catalog_context"}
+        return result_payload
 
     def _extract_capacity_k(self, text: str) -> int:
         m = re.search(r"(\d+)\s*[kK千]", text)
@@ -546,14 +604,20 @@ class FoundryVoiceCopilot:
         params: dict[str, Any],
         steps: list[str],
     ) -> None:
+        clean_transcript = redact_sensitive_text(transcript)
         with self.db.connect() as conn:
             conn.execute(
-                "INSERT INTO execution_blueprints VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                """
+                INSERT INTO execution_blueprints (
+                    id, risk_tier, intent, transcript, actor_email, summary,
+                    params_json, steps_json, status, result_json, created_at, executed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
                 (
                     bp_id,
                     risk_tier,
                     intent,
-                    transcript,
+                    clean_transcript,
                     actor_email,
                     summary,
                     json.dumps(params, ensure_ascii=False),
@@ -564,6 +628,7 @@ class FoundryVoiceCopilot:
                     None,
                 ),
             )
+        self.db.log_business_event("voice_blueprint_created", actor_id=actor_email, entity_id=bp_id, detail=intent)
 
     def execute_blueprint(
         self,
@@ -635,4 +700,6 @@ class FoundryVoiceCopilot:
                 "UPDATE execution_blueprints SET status = 'executed', result_json = ?, executed_at = ? WHERE id = ?",
                 (json.dumps(outcome, ensure_ascii=False), utc_now_iso(), blueprint_id),
             )
+        self.db.log_business_event("voice_blueprint_executed", actor_id=confirmed_by, entity_id=blueprint_id, detail=params["action"])
+        self.db.log_ops_reach(channel="voice_copilot", template_key=params["action"], saved_seconds_est=180, acted=True)
         return outcome

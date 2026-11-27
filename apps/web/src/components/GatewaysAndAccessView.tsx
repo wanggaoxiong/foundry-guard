@@ -1,7 +1,10 @@
 import React, { useState } from "react";
 import {
+  Activity,
   ArrowRight,
   Check,
+  Copy,
+  Eye,
   KeyRound,
   Lock,
   RefreshCw,
@@ -11,10 +14,11 @@ import {
   ShieldCheck,
   Unlock,
   UserPlus,
+  X,
 } from "lucide-react";
-import { apiFetch, formatUsd } from "../lib/api";
+import { apiFetch, copyTextSafely, formatUsd } from "../lib/api";
 import type { FoundryResource, Principal, SecurityMode } from "../types/api";
-import { ActionButton, HelpTip, ModuleGuideBanner } from "./ActionPrimitives";
+import { ActionButton, HelpTip, MaskedSecretInput, ModuleGuideBanner, UndoToastBar } from "./ActionPrimitives";
 
 interface GatewayNode {
   id: string;
@@ -48,27 +52,49 @@ export const GatewaysBootstrapView: React.FC<{
   const [adminKey, setAdminKey] = useState("");
   const [callbackBase, setCallbackBase] = useState("");
   const [engine, setEngine] = useState<"litellm" | "newapi">("litellm");
+  const [upstreamMode, setUpstreamMode] = useState<"fg_bridge" | "azure_direct">("fg_bridge");
+  const [imageRegistry, setImageRegistry] = useState("");
   const [mode, setMode] = useState<"auto" | "check-only" | "provision">("auto");
   const [port, setPort] = useState(4000);
   const [dryRun, setDryRun] = useState(true);
+  const [previewData, setPreviewData] = useState<{
+    discovered_models: string[];
+    litellm_config_yaml: string;
+    docker_compose_yaml: string;
+    newapi_channel_json: Record<string, unknown>;
+  } | null>(null);
+  const [previewTab, setPreviewTab] = useState<"config" | "compose">("config");
+  const [probeMsg, setProbeMsg] = useState<string | null>(null);
   const [lastReport, setLastReport] = useState<Record<string, unknown> | null>(null);
+
+  const buildPayload = () => ({
+    target_type: targetType,
+    ssh_host: targetType === "ssh" ? sshHost : null,
+    ssh_port: sshPort,
+    external_endpoint: targetType === "external_url" ? externalUrl : null,
+    admin_key: adminKey,
+    callback_base_url: callbackBase,
+    engine,
+    mode,
+    port,
+    dry_run: dryRun,
+    wire_foundry_channels: true,
+    upstream_mode: upstreamMode,
+    image_registry: imageRegistry,
+  });
+
+  const runPreviewManifests = async () => {
+    const res = await apiFetch<NonNullable<typeof previewData>>("/api/v1/gateways/preview", {
+      method: "POST",
+      body: JSON.stringify(buildPayload()),
+    });
+    setPreviewData(res);
+  };
 
   const runBootstrap = async () => {
     const res = await apiFetch<Record<string, unknown>>("/api/v1/gateways/bootstrap", {
       method: "POST",
-      body: JSON.stringify({
-        target_type: targetType,
-        ssh_host: targetType === "ssh" ? sshHost : null,
-        ssh_port: sshPort,
-        external_endpoint: targetType === "external_url" ? externalUrl : null,
-        admin_key: adminKey,
-        callback_base_url: callbackBase,
-        engine,
-        mode,
-        port,
-        dry_run: dryRun,
-        wire_foundry_channels: true,
-      }),
+      body: JSON.stringify(buildPayload()),
     });
     setLastReport(res);
     await onRefreshGateways();
@@ -211,22 +237,52 @@ export const GatewaysBootstrapView: React.FC<{
           <div className="space-y-2.5 text-[12px]">
             <div>
               <label className="block text-[11px] text-[#86868B] mb-1">
-                网关 Admin / Master Key（选填 · 用于主动轮询拉取远端调用日志）
+                上游模型接通模式（解决 Entra 禁用明文 Key 后 60m 令牌过期断流）
               </label>
-              <input
-                type="password"
+              <select
+                value={upstreamMode}
+                onChange={(e) => setUpstreamMode(e.target.value as "fg_bridge" | "azure_direct")}
+                className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 text-[12px]"
+              >
+                <option value="fg_bridge">Foundry Guard 免密长效桥接 (:8787/v1 · 推荐 · 零 60m 断流)</option>
+                <option value="azure_direct">直连 Azure Foundry 资源 (后台 40m 自动热推令牌)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] text-[#86868B] mb-1">
+                网关 Admin / Master Key（信封加密存储 · 用于同步渠道与轮询日志）
+              </label>
+              <MaskedSecretInput
                 value={adminKey}
-                onChange={(e) => setAdminKey(e.target.value)}
+                onChange={setAdminKey}
                 placeholder="sk-litellm-master-... 或 NewAPI Root Token"
-                className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 font-mono-tabular text-[12px]"
+                ariaLabel="Gateway Admin Key"
+                className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 text-[12px]"
               />
             </div>
+            {targetType !== "external_url" && (
+              <div>
+                <label className="block text-[11px] text-[#86868B] mb-1">
+                  企业内网私有镜像源前缀（选填 · 受限内网免连 Docker Hub/GHCR）
+                </label>
+                <input
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={imageRegistry}
+                  onChange={(e) => setImageRegistry(e.target.value)}
+                  placeholder="例如 registry.corp.internal/ai-mirrors (公网环境留空)"
+                  className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 font-mono-tabular text-[11px]"
+                />
+              </div>
+            )}
             {engine === "litellm" && targetType !== "external_url" && (
               <div>
                 <label className="block text-[11px] text-[#86868B] mb-1">
                   Foundry Guard 可达回调地址（选填 · 同网段服务器可开启实时 Webhook 推送）
                 </label>
                 <input
+                  autoComplete="off"
+                  spellCheck={false}
                   value={callbackBase}
                   onChange={(e) => setCallbackBase(e.target.value)}
                   placeholder="例如 http://10.0.1.5:8787 (本机在内网可留空，自动走 Pull 拉取)"
@@ -239,18 +295,28 @@ export const GatewaysBootstrapView: React.FC<{
           {targetType !== "external_url" && (
             <label className="flex items-center gap-2 text-[12px] text-[#515154]">
               <input type="checkbox" checked={dryRun} onChange={(e) => setDryRun(e.target.checked)} />
-              安全预演模式（仅生成 Compose 与渠道配置，不拉取大镜像）
+              安全预演模式（仅生成 Compose 与真实渠道清单，不拉起容器）
             </label>
           )}
 
-          <ActionButton
-            size="full"
-            label={`一键探测并幂等装配 ${engine.toUpperCase()}`}
-            busyLabel="正在探测主机并执行流水线..."
-            doneLabel="网关探测/装配完成"
-            actionHint="自动嗅探端口与容器，已存在则跳过安装直接纳管；不存在则生成生产编排清单"
-            onClick={runBootstrap}
-          />
+          <div className="grid grid-cols-2 gap-2">
+            <ActionButton
+              variant="secondary"
+              size="full"
+              label="1. 预览真实配置"
+              busyLabel="生成预览..."
+              doneLabel="已生成预览"
+              icon={<Eye className="h-3.5 w-3.5" />}
+              onClick={runPreviewManifests}
+            />
+            <ActionButton
+              size="full"
+              label={`2. 装配 ${engine.toUpperCase()}`}
+              busyLabel="装配中..."
+              doneLabel="装配完成"
+              onClick={runBootstrap}
+            />
+          </div>
         </div>
 
         <div className="apple-card p-6 lg:col-span-3 flex flex-col justify-between space-y-4">
@@ -268,6 +334,46 @@ export const GatewaysBootstrapView: React.FC<{
                 onClick={pollRemoteLogs}
               />
             </div>
+
+            {probeMsg && (
+              <div className="mt-3 rounded-xl bg-emerald-50 border border-emerald-500/20 px-3.5 py-2 text-[12px] font-mono-tabular text-emerald-900">
+                {probeMsg}
+              </div>
+            )}
+
+            {/* Pure Read-Only WYSIWYG Config & Channel Mapping Previewer */}
+            {previewData && (
+              <div className="mt-4 rounded-2xl border border-black/10 bg-[#1D1D1F] p-4 text-white space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span className="font-semibold text-emerald-400">
+                    所见即所得配置预演（零落库副作用 · 已自动注入 {previewData.discovered_models.length} 个 Foundry 模型）
+                  </span>
+                  <div className="inline-flex rounded-lg bg-white/10 p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setPreviewTab("config")}
+                      className={`rounded-md px-2.5 py-0.5 ${previewTab === "config" ? "bg-white text-[#1D1D1F] font-semibold" : "text-white/80"}`}
+                    >
+                      {engine === "litellm" ? "litellm_config.yaml" : "NewAPI Channel JSON"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewTab("compose")}
+                      className={`rounded-md px-2.5 py-0.5 ${previewTab === "compose" ? "bg-white text-[#1D1D1F] font-semibold" : "text-white/80"}`}
+                    >
+                      docker-compose.yml
+                    </button>
+                  </div>
+                </div>
+                <pre className="max-h-56 overflow-auto text-[11px] font-mono-tabular text-white/90">
+                  {previewTab === "compose"
+                    ? previewData.docker_compose_yaml
+                    : engine === "litellm"
+                    ? previewData.litellm_config_yaml
+                    : JSON.stringify(previewData.newapi_channel_json, null, 2)}
+                </pre>
+              </div>
+            )}
 
             {lastReport && (
               <div className="mt-4 rounded-xl bg-[#1D1D1F] p-4 text-[12px] text-white font-mono-tabular overflow-x-auto">
@@ -298,12 +404,41 @@ export const GatewaysBootstrapView: React.FC<{
                         OS: {gw.os_family} · Endpoint: {gw.endpoint} · Responses API: {gw.responses_api_ready ? "Ready" : "Legacy"}
                       </div>
                     </div>
-                    <div className="text-right text-[12px]">
+                    <div className="text-right text-[12px] space-y-1.5">
                       <div className="font-semibold text-[#1D1D1F]">
                         已绑定 {gw.synced_models_count} 个模型 · 归集 {gw.ingested_count ?? 0} 条日志
                       </div>
-                      <div className="text-[11px] text-[#86868B] font-mono-tabular">
-                        {gw.detected_version} {gw.last_polled_at ? `· 轮询 ${gw.last_polled_at.slice(11, 19)}` : ""}
+                      <div className="flex items-center justify-end gap-1.5">
+                        <ActionButton
+                          size="sm"
+                          variant="secondary"
+                          label="连通拨测"
+                          busyLabel="探测中..."
+                          doneLabel="已探测"
+                          icon={<Activity className="h-3 w-3" />}
+                          onClick={async () => {
+                            const pr = await apiFetch<{ healthy: boolean; latency_ms: number; detail: string }>(
+                              `/api/v1/gateways/${gw.id}/probe`,
+                              { method: "POST" }
+                            );
+                            setProbeMsg(`${gw.name}: ${pr.healthy ? "✓ 在线健康" : "⚠ 未就绪"} (${pr.detail} · ${pr.latency_ms}ms)`);
+                          }}
+                        />
+                        <ActionButton
+                          size="sm"
+                          variant="secondary"
+                          label="同步模型渠道"
+                          busyLabel="推送中..."
+                          doneLabel="已推送"
+                          onClick={async () => {
+                            const sr = await apiFetch<{ status: string; pushed_models: number }>(
+                              `/api/v1/gateways/${gw.id}/sync-channels`,
+                              { method: "POST" }
+                            );
+                            setProbeMsg(`${gw.name} 渠道同步结果: ${sr.status} (${sr.pushed_models} models)`);
+                            await onRefreshGateways();
+                          }}
+                        />
                       </div>
                     </div>
                   </div>
@@ -339,9 +474,13 @@ export const AccessAndKeysView: React.FC<{
   const [newEmail, setNewEmail] = useState("");
   const [newName, setNewName] = useState("");
   const [newTeam, setNewTeam] = useState("AI Product");
+  const [emailInvalid, setEmailInvalid] = useState(false);
+  const [copiedBannerKey, setCopiedBannerKey] = useState(false);
   const [oneTimeKeyBanner, setOneTimeKeyBanner] = useState<{ email: string; key: string } | null>(null);
+  const [undoInfo, setUndoInfo] = useState<{ msg: string; restore: () => Promise<void> } | null>(null);
 
   const switchSecurityMode = async (resourceId: string, mode: SecurityMode) => {
+    const prev = resources.find((r) => r.id === resourceId)?.security_mode;
     await apiFetch(`/api/v1/foundry/resources/${resourceId}/security-mode`, {
       method: "PATCH",
       body: JSON.stringify({
@@ -352,6 +491,23 @@ export const AccessAndKeysView: React.FC<{
       }),
     });
     await onRefreshInventory();
+    if (prev && prev !== mode) {
+      setUndoInfo({
+        msg: `已将上游鉴权切换为 ${mode}`,
+        restore: async () => {
+          await apiFetch(`/api/v1/foundry/resources/${resourceId}/security-mode`, {
+            method: "PATCH",
+            body: JSON.stringify({
+              security_mode: prev,
+              disable_local_auth: prev === "entra_rbac",
+              token_renewal_minutes: 45,
+              rotation_interval_days: 14,
+            }),
+          });
+          await onRefreshInventory();
+        },
+      });
+    }
   };
 
   const triggerKeyRotation = async (resourceId: string) => {
@@ -392,15 +548,32 @@ export const AccessAndKeysView: React.FC<{
   };
 
   const toggleFreeze = async (p: Principal) => {
+    const prevStatus = p.status;
+    const nextStatus = prevStatus === "active" ? "frozen" : "active";
     await apiFetch(`/api/v1/principals/${p.id}`, {
       method: "PATCH",
-      body: JSON.stringify({ status: p.status === "active" ? "frozen" : "active" }),
+      body: JSON.stringify({ status: nextStatus }),
     });
     await onRefreshPrincipals();
+    if (nextStatus === "frozen") {
+      setUndoInfo({
+        msg: `已冻结 ${p.email}`,
+        restore: async () => {
+          await apiFetch(`/api/v1/principals/${p.id}`, {
+            method: "PATCH",
+            body: JSON.stringify({ status: "active" }),
+          });
+          await onRefreshPrincipals();
+        },
+      });
+    }
   };
 
   const addPrincipal = async () => {
-    if (!newEmail.trim()) return;
+    if (!newEmail.trim() || !newEmail.includes("@")) {
+      setEmailInvalid(true);
+      return false;
+    }
     const created = await apiFetch<{ email: string; virtual_key: string }>("/api/v1/principals", {
       method: "POST",
       body: JSON.stringify({
@@ -415,10 +588,12 @@ export const AccessAndKeysView: React.FC<{
         daily_budget_usd: 20.0,
       }),
     });
+    setCopiedBannerKey(false);
     setOneTimeKeyBanner({ email: created.email, key: created.virtual_key });
     setNewEmail("");
     setNewName("");
     await onRefreshPrincipals();
+    return true;
   };
 
   const rotatePrincipalVirtualKey = async (p: Principal) => {
@@ -641,22 +816,33 @@ export const AccessAndKeysView: React.FC<{
           <div className="rounded-xl border border-emerald-500/30 bg-emerald-50/70 p-4 flex flex-wrap items-center justify-between gap-3 text-[12px]">
             <div>
               <div className="font-semibold text-emerald-900">
-                ✓ 已为 {oneTimeKeyBanner.email} 签发新受控 Virtual Key（仅展示一次 · 数据库仅持久化 SHA-256 哈希）
+                ✓ 已为 {oneTimeKeyBanner.email} 签发新受控 Virtual Key（支持 24h 双 Key 平滑过渡 · 不会踢掉旧设备）
               </div>
-              <code className="mt-1 inline-block rounded bg-white px-2.5 py-1 font-mono-tabular text-[#1D1D1F] border border-black/10">
+              <code className="mt-1 inline-block select-all rounded bg-white px-2.5 py-1 font-mono-tabular text-[#1D1D1F] border border-black/10">
                 {oneTimeKeyBanner.key}
               </code>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                void navigator.clipboard?.writeText(oneTimeKeyBanner.key);
-                setOneTimeKeyBanner(null);
-              }}
-              className="rounded-full bg-[#1D1D1F] px-3.5 py-1.5 text-[11px] font-medium text-white"
-            >
-              复制密钥并关闭
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  const ok = await copyTextSafely(oneTimeKeyBanner.key);
+                  if (ok) setCopiedBannerKey(true);
+                }}
+                className="inline-flex items-center gap-1 rounded-full bg-[#1D1D1F] px-3.5 py-1.5 text-[11px] font-medium text-white hover:bg-black"
+              >
+                {copiedBannerKey ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                {copiedBannerKey ? "已复制密钥" : "复制密钥"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setOneTimeKeyBanner(null)}
+                aria-label="关闭密钥提示"
+                className="rounded-full p-1.5 text-[#515154] hover:bg-black/5"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
           </div>
         )}
 
@@ -675,10 +861,15 @@ export const AccessAndKeysView: React.FC<{
 
           <div className="flex flex-wrap items-center gap-2">
             <input
-              placeholder="邮箱 (如 dev@contoso.com)"
+              placeholder="邮箱 (必填, 如 dev@contoso.com)"
               value={newEmail}
-              onChange={(e) => setNewEmail(e.target.value)}
-              className="rounded-full border border-black/10 bg-[#F5F5F7] px-3 py-1.5 text-[12px]"
+              onChange={(e) => {
+                setNewEmail(e.target.value);
+                if (emailInvalid) setEmailInvalid(false);
+              }}
+              className={`rounded-full border px-3 py-1.5 text-[12px] ${
+                emailInvalid ? "border-amber-500 ring-2 ring-amber-500/30 bg-amber-50/40" : "border-black/10 bg-[#F5F5F7]"
+              }`}
             />
             <input
               placeholder="姓名"
@@ -694,7 +885,7 @@ export const AccessAndKeysView: React.FC<{
             />
             <ActionButton
               variant="blue"
-              label="签发最小权限凭证"
+              label="签发凭证"
               busyLabel="签发中..."
               doneLabel="已签发"
               icon={<UserPlus className="h-3.5 w-3.5" />}
@@ -710,16 +901,21 @@ export const AccessAndKeysView: React.FC<{
               <div
                 key={p.id}
                 className={`rounded-2xl border p-4 transition ${
-                  p.status === "frozen" ? "border-red-500/30 bg-red-50/30" : "border-black/[0.06] bg-white"
+                  p.status === "frozen" ? "border-slate-200 bg-slate-50/80 opacity-80" : "border-black/[0.06] bg-white"
                 }`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <div className="flex items-center gap-2">
-                      <span className={`h-2 w-2 rounded-full ${p.status === "active" ? "bg-emerald-500" : "bg-red-500"}`} />
-                      <span className="text-[14px] font-semibold text-[#1D1D1F]">{p.display_name}</span>
+                      <span className={`h-2 w-2 rounded-full ${p.status === "active" ? "bg-emerald-500" : "bg-slate-400"}`} />
+                      <span className={`text-[14px] ${p.status === "active" ? "font-semibold text-[#1D1D1F]" : "font-normal text-slate-600"}`}>
+                        {p.display_name}
+                      </span>
                       <span className="font-mono-tabular text-[12px] text-[#86868B]">{p.email}</span>
                       <span className="rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[11px] text-[#515154]">{p.team}</span>
+                      {p.status === "frozen" && (
+                        <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-[10px] text-slate-600">已冻结归档</span>
+                      )}
                     </div>
                     <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] font-mono-tabular text-[#515154]">
                       <span>Regions: {p.allowed_regions.join(", ")}</span>
@@ -793,6 +989,14 @@ export const AccessAndKeysView: React.FC<{
           })}
         </div>
       </div>
+
+      <UndoToastBar
+        message={undoInfo?.msg || null}
+        onUndo={async () => {
+          if (undoInfo) await undoInfo.restore();
+        }}
+        onDismiss={() => setUndoInfo(null)}
+      />
     </div>
   );
 };

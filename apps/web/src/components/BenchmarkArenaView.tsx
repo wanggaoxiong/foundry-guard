@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Calculator, Gauge, Play, Sparkles, Zap } from "lucide-react";
 import { apiFetch, formatNumber, formatUsd } from "../lib/api";
 import { ActionButton, HelpTip, ModuleGuideBanner } from "./ActionPrimitives";
@@ -112,10 +112,16 @@ export const BenchmarkArenaView: React.FC<{
     setCostRows(res.comparisons);
   };
 
+  const hasMountedSim = useRef(false);
+
   useEffect(() => {
+    if (!hasMountedSim.current) {
+      hasMountedSim.current = true;
+      return;
+    }
     const timer = window.setTimeout(() => {
       void runCostSim();
-    }, 180);
+    }, 220);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dailyReqs, avgInputTok, cacheHitPct, avgOutputTok]);

@@ -102,7 +102,8 @@ class OmniTelemetryCollector:
             now_utc = datetime.now(timezone.utc)
             next_q = ((now_utc.minute // 15) + 1) * 15
             aligned_end = now_utc.replace(minute=0, second=0, microsecond=0) + timedelta(minutes=next_q)
-            start_utc = aligned_end - timedelta(hours=target_hours)
+            is_incremental = not force and self._synced_lookback_hours >= target_hours
+            start_utc = (aligned_end - timedelta(minutes=45)) if is_incremental else (aligned_end - timedelta(hours=target_hours))
             start_iso_clean = start_utc.isoformat()
             timespan = f"{start_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}/{aligned_end.strftime('%Y-%m-%dT%H:%M:%SZ')}"
             synced_iso = now_utc.replace(microsecond=0).isoformat()
@@ -220,16 +221,32 @@ class OmniTelemetryCollector:
 
             if queried_resources or upserted_rows:
                 with self.db.connect() as conn:
-                    for r_clean in queried_resources:
-                        conn.execute(
-                            "DELETE FROM cloud_direct_metrics WHERE resource_name = ? AND bucket_timestamp >= ?",
-                            (r_clean, start_iso_clean),
-                        )
+                    if not is_incremental:
+                        for r_clean in queried_resources:
+                            conn.execute(
+                                "DELETE FROM cloud_direct_metrics WHERE resource_name = ? AND bucket_timestamp >= ?",
+                                (r_clean, start_iso_clean),
+                            )
                     if upserted_rows:
                         conn.executemany(
-                            "INSERT OR REPLACE INTO cloud_direct_metrics VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            """
+                            INSERT OR REPLACE INTO cloud_direct_metrics (
+                                bucket_id, bucket_timestamp, region, resource_name, deployment_name,
+                                model_name, requests_count, prompt_tokens, cache_read_tokens,
+                                output_tokens, total_tokens, estimated_cost_usd, synced_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
                             upserted_rows,
                         )
+            if queried_resources:
+                self.db.log_meta_cost(
+                    feature_key="azure_monitor_metrics_sync",
+                    provider="azure_monitor",
+                    model_or_sku="PT15M_metrics_api",
+                    usage_qty=len(queried_resources),
+                    unit_type="api_calls",
+                    estimated_cost_usd=len(queried_resources) * 0.00001,
+                )
 
             self._last_monitor_sync_mono = time.monotonic()
             self._synced_lookback_hours = max(self._synced_lookback_hours, target_hours)
@@ -315,7 +332,11 @@ class OmniTelemetryCollector:
             )
             with self.db.connect() as conn:
                 conn.execute(
-                    "INSERT OR IGNORE INTO ingested_external_logs VALUES (?,?,?,?)",
+                    """
+                    INSERT OR IGNORE INTO ingested_external_logs (
+                        external_uid, node_id, ledger_id, ingested_at
+                    ) VALUES (?, ?, ?, ?)
+                    """,
                     (ext_uid, node_id, rec["id"], utc_now_iso()),
                 )
             ingested.append(rec["id"])
@@ -323,7 +344,7 @@ class OmniTelemetryCollector:
 
         return {"ingested_count": len(ingested), "skipped_duplicates": skipped_dup, "alerts_triggered": alerts_triggered}
 
-    # --- Path 3B: Active Pull Poller for Remote LiteLLM (/spend/logs) & NewAPI (/api/log) ---
+    # --- Path 3B: Active Pull Poller for Remote LiteLLM (/spend/logs) & NewAPI (/api/log) with Cursor Pagination ---
     def poll_external_gateways(self, target_node_id: str | None = None) -> dict[str, Any]:
         with self.db.connect() as conn:
             sql = """
@@ -348,7 +369,8 @@ class OmniTelemetryCollector:
             for node in nodes:
                 nid = node["id"]
                 endpoint = str(node["endpoint"]).rstrip("/")
-                admin_key = str(node.get("admin_key") or "").strip()
+                raw_enc_key = str(node.get("admin_key") or "").strip()
+                admin_key = self.db.decrypt_secret(raw_enc_key) if raw_enc_key else ""
                 headers = {"Accept": "application/json"}
                 if admin_key:
                     headers["Authorization"] = f"Bearer {admin_key}"
@@ -361,26 +383,37 @@ class OmniTelemetryCollector:
                         if resp.status_code == 200:
                             logs_payload = resp.json()
                             items = logs_payload if isinstance(logs_payload, list) else logs_payload.get("data", [])
-                            res = self.ingest_litellm_webhook(items[:80], node_id=nid)
+                            res = self.ingest_litellm_webhook(items[:250], node_id=nid)
                             node_ingested = int(res["ingested_count"])
                         else:
                             status_note = f"http_{resp.status_code}"
                     else:
-                        # NewAPI consumption log endpoint (type=2 = token consumption logs)
                         headers["New-Api-User"] = "1"
-                        resp = http.get(f"{endpoint}/api/log/?p=0&size=50&type=2", headers=headers)
-                        if resp.status_code == 200:
+                        for page_idx in range(5):
+                            resp = http.get(f"{endpoint}/api/log/?p={page_idx}&size=100&type=2", headers=headers)
+                            if resp.status_code != 200:
+                                status_note = f"http_{resp.status_code}"
+                                break
                             body = resp.json()
                             data_obj = body.get("data")
                             items = data_obj.get("items", []) if isinstance(data_obj, dict) else (data_obj if isinstance(data_obj, list) else [])
-                            node_ingested = self._ingest_newapi_log_items(items, nid)
-                        else:
-                            status_note = f"http_{resp.status_code}"
+                            if not items:
+                                break
+                            page_added, hit_existing = self._ingest_newapi_log_items(
+                                items,
+                                nid,
+                                upstream_res=str(node.get("upstream_resource_name") or ""),
+                                upstream_reg=str(node.get("upstream_region") or ""),
+                            )
+                            node_ingested += page_added
+                            if hit_existing or len(items) < 100:
+                                break
                 except httpx.HTTPError as exc:
                     status_note = f"unreachable:{exc.__class__.__name__}"
                 except Exception as exc:
                     status_note = f"parse_err:{exc.__class__.__name__}"
 
+                enc_to_keep = self.db.encrypt_secret(admin_key) if admin_key else raw_enc_key
                 with self.db.connect() as conn:
                     conn.execute(
                         """
@@ -390,7 +423,7 @@ class OmniTelemetryCollector:
                             last_polled_at = excluded.last_polled_at,
                             ingested_count = gateway_node_credentials.ingested_count + ?
                         """,
-                        (nid, admin_key, now_iso, node_ingested, node_ingested),
+                        (nid, enc_to_keep, now_iso, node_ingested, node_ingested),
                     )
                 total_ingested += node_ingested
                 details.append({"node_id": nid, "engine": node["engine"], "status": status_note, "ingested": node_ingested})
@@ -398,8 +431,21 @@ class OmniTelemetryCollector:
         self.last_gateway_poll_iso = now_iso
         return {"polled_nodes": len(nodes), "total_ingested": total_ingested, "polled_at": now_iso, "details": details}
 
-    def _ingest_newapi_log_items(self, items: list[dict[str, Any]], node_id: str) -> int:
+    def _ingest_newapi_log_items(
+        self,
+        items: list[dict[str, Any]],
+        node_id: str,
+        upstream_res: str = "",
+        upstream_reg: str = "",
+    ) -> tuple[int, bool]:
         count = 0
+        hit_existing = False
+        with self.db.connect() as conn:
+            dep_lookup = {
+                r["deployment_name"]: (r["resource_name"], r["region"])
+                for r in conn.execute("SELECT deployment_name, resource_name, region FROM foundry_deployments").fetchall()
+            }
+
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -409,6 +455,7 @@ class OmniTelemetryCollector:
             ext_uid = f"newapi:{node_id}:{log_id}"
             with self.db.connect() as conn:
                 if conn.execute("SELECT 1 FROM ingested_external_logs WHERE external_uid = ?", (ext_uid,)).fetchone():
+                    hit_existing = True
                     continue
 
             username = str(item.get("username") or item.get("token_name") or "newapi-user")
@@ -417,6 +464,21 @@ class OmniTelemetryCollector:
             model_name = str(item.get("model_name") or "gpt-5.4")
             prompt_toks = int(item.get("prompt_tokens") or 0)
             comp_toks = int(item.get("completion_tokens") or 0)
+            cache_read = 0
+            other_raw = item.get("other")
+            if isinstance(other_raw, str) and other_raw.strip().startswith("{"):
+                try:
+                    other_obj = json.loads(other_raw)
+                    cache_read = int(other_obj.get("cache_tokens") or other_obj.get("prompt_cache_hit_tokens") or 0)
+                except Exception:
+                    cache_read = 0
+            elif isinstance(other_raw, dict):
+                cache_read = int(other_raw.get("cache_tokens") or other_raw.get("prompt_cache_hit_tokens") or 0)
+
+            mapped_res, mapped_reg = dep_lookup.get(model_name, ("", ""))
+            final_res = upstream_res or mapped_res or f"newapi:{node_id}"
+            final_reg = upstream_reg or mapped_reg or "eastus2"
+
             use_time_s = float(item.get("use_time") or 1.0)
             latency_ms = max(60, int(use_time_s * 1000))
             created_unix = item.get("created_at")
@@ -433,23 +495,53 @@ class OmniTelemetryCollector:
                 geo_location=None,
                 user_agent="newapi-gateway",
                 auth_mode="key_vault",
-                region="eastus2",
-                resource_name=f"newapi:{node_id}",
+                region=final_reg,
+                resource_name=final_res,
                 deployment_name=model_name,
                 model_name=model_name,
                 wire_api="chat",
                 status_code=200,
                 ttft_ms=int(latency_ms * 0.3),
                 latency_ms=latency_ms,
-                usage={"prompt_tokens": prompt_toks, "completion_tokens": comp_toks},
-                prompt_preview=f"[Synced from Remote NewAPI · Token: {item.get('token_name', 'default')}]",
+                usage={
+                    "prompt_tokens": prompt_toks,
+                    "prompt_tokens_details": {"cached_tokens": cache_read},
+                    "completion_tokens": comp_toks,
+                },
+                prompt_preview=f"[Synced from Remote NewAPI · {node_id}]",
                 override_timestamp=override_ts,
             )
             with self.db.connect() as conn:
-                conn.execute("INSERT OR IGNORE INTO ingested_external_logs VALUES (?,?,?,?)", (ext_uid, node_id, rec["id"], utc_now_iso()))
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO ingested_external_logs (
+                        external_uid, node_id, ledger_id, ingested_at
+                    ) VALUES (?, ?, ?, ?)
+                    """,
+                    (ext_uid, node_id, rec["id"], utc_now_iso()),
+                )
             self.alerts.evaluate_post_invocation(rec)
             count += 1
-        return count
+        return count, hit_existing
+
+    def reconcile_entra_tokens_and_gateways(self) -> None:
+        """Supervised 40-minute Entra ID STS auto-renewal & hot-push to azure_direct LiteLLM nodes."""
+        try:
+            with self.db.connect() as conn:
+                entra_res = [
+                    dict(r)
+                    for r in conn.execute("SELECT id, name FROM foundry_resources WHERE security_mode = 'entra_rbac'").fetchall()
+                ]
+                direct_nodes = [
+                    dict(r)
+                    for r in conn.execute("SELECT id FROM gateway_nodes WHERE engine = 'litellm' AND upstream_mode = 'azure_direct'").fetchall()
+                ]
+            for r in entra_res:
+                self.azure_ctl.refresh_entra_sts_token(r["id"])
+            for dn in direct_nodes:
+                self.azure_ctl.sync_channels_to_gateway(dn["id"])
+        except Exception as exc:
+            logger.debug("Entra token reconciliation warning: %s", exc)
 
     # --- Long-Running Background Daemon Loop ---
     def start_background_loop(self, interval_seconds: int = 120) -> None:
@@ -461,18 +553,26 @@ class OmniTelemetryCollector:
         self._stop_evt.clear()
 
         def _loop() -> None:
-            # Initial non-blocking warm-up 1.5s after boot so direct Codex calls appear immediately!
+            cycle_count = 0
             if not self._stop_evt.wait(1.5):
                 try:
                     self.sync_azure_monitor_metrics(force=False)
                     self.poll_external_gateways()
+                    self.reconcile_entra_tokens_and_gateways()
                 except Exception as exc:
                     logger.warning("Initial collector cycle warning: %s", exc)
 
             while not self._stop_evt.wait(interval_seconds):
+                cycle_count += 1
                 try:
                     self.sync_azure_monitor_metrics(force=False)
                     self.poll_external_gateways()
+                    # Every ~36 minutes (18 cycles * 120s), renew Entra STS tokens & hot-push to gateways
+                    if cycle_count % 18 == 0:
+                        self.reconcile_entra_tokens_and_gateways()
+                    if cycle_count % 720 == 0:
+                        retention_days = int(os.environ.get("FG_LEDGER_RETENTION_DAYS", "90"))
+                        self.db.prune_retention(retention_days=retention_days)
                 except Exception as exc:
                     logger.warning("Background collector cycle warning: %s", exc)
 

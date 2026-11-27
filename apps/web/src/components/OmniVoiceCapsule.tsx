@@ -74,9 +74,6 @@ export const OmniVoiceCapsule: React.FC<Props> = ({ onNavigateTab, onRefreshAll 
       return;
     }
 
-    // Negotiate Foundry Realtime / Transcribe session metadata first
-    await apiFetch("/api/v1/voice/realtime-session", { method: "POST" }).catch(() => null);
-
     const SpeechCtor =
       (window as unknown as { SpeechRecognition?: new () => SpeechRecognitionInstance; webkitSpeechRecognition?: new () => SpeechRecognitionInstance })
         .SpeechRecognition ||
@@ -232,6 +229,9 @@ export const OmniVoiceCapsule: React.FC<Props> = ({ onNavigateTab, onRefreshAll 
 
         <input
           ref={inputRef}
+          type="search"
+          autoComplete="off"
+          spellCheck={false}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {

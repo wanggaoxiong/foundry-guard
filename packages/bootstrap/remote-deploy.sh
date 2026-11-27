@@ -37,4 +37,14 @@ if [[ -n "$SSH_KEY" ]]; then
   SSH_OPTS+=(-i "$SSH_KEY")
 fi
 
-ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "bash -s -- ${BOOTSTRAP_ARGS[*]}" < "${SCRIPT_DIR}/bootstrap-gateway.sh"
+# Safely escape non-secret CLI arguments and pass sensitive env vars via stdin stream so zero secrets appear in remote `ps aux`!
+SAFE_ARGS_STR=""
+for arg in "${BOOTSTRAP_ARGS[@]}"; do
+  SAFE_ARGS_STR+=" $(printf '%q' "$arg")"
+done
+
+{
+  printf 'export FG_BOOTSTRAP_ADMIN_KEY=%q\n' "${FG_BOOTSTRAP_ADMIN_KEY:-}"
+  printf 'export FG_BOOTSTRAP_AZURE_API_KEY=%q\n' "${FG_BOOTSTRAP_AZURE_API_KEY:-}"
+  cat "${SCRIPT_DIR}/bootstrap-gateway.sh"
+} | ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "bash -s --${SAFE_ARGS_STR}"

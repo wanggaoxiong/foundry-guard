@@ -98,9 +98,12 @@ ensure_built() {
 wait_for_health() {
   local check_host="$1"
   [[ "$check_host" == "0.0.0.0" ]] && check_host="127.0.0.1"
-  for _ in $(seq 1 25); do
-    if curl -sf "http://${check_host}:${PORT}/api/v1/health" >/dev/null 2>&1; then
-      return 0
+  for _ in $(seq 1 30); do
+    local body
+    if body="$(curl -sf "http://${check_host}:${PORT}/api/v1/health" 2>/dev/null)"; then
+      if [[ "$body" == *'"status":"ok"'* ]]; then
+        return 0
+      fi
     fi
     sleep 0.25
   done
@@ -314,15 +317,24 @@ WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo mult
       launchctl bootstrap "gui/$(id -u)" "$MAC_PLIST" >/dev/null 2>&1 || true
       launchctl enable "gui/$(id -u)/com.foundryguard.server" >/dev/null 2>&1 || true
       launchctl kickstart -k "gui/$(id -u)/com.foundryguard.server"
-      wait_for_health "$HOST" || true
+      if ! wait_for_health "$HOST"; then
+        echo "[foundry-guard] ERROR: Health probe failed after macOS launchd start. Check ${LOG_FILE}" >&2
+        exit 1
+      fi
       echo "[foundry-guard] Started via macOS launchd -> http://${HOST}:${PORT}"
     elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_SYS_UNIT" ]]; then
       sudo systemctl start foundry-guard.service
-      wait_for_health "$HOST" || true
+      if ! wait_for_health "$HOST"; then
+        echo "[foundry-guard] ERROR: Health probe failed after systemd (system) start. Check ${LOG_FILE}" >&2
+        exit 1
+      fi
       echo "[foundry-guard] Started via Linux systemd (system) -> http://${HOST}:${PORT}"
     elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_USER_UNIT" ]]; then
       systemctl --user start foundry-guard.service
-      wait_for_health "$HOST" || true
+      if ! wait_for_health "$HOST"; then
+        echo "[foundry-guard] ERROR: Health probe failed after systemd (user) start. Check ${LOG_FILE}" >&2
+        exit 1
+      fi
       echo "[foundry-guard] Started via Linux systemd (user) -> http://${HOST}:${PORT}"
     else
       start_detached_pid
@@ -354,10 +366,32 @@ WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo mult
     ;;
 
   upgrade)
+    QUARANTINE_SHAS="${DATA_DIR}/quarantine-shas.txt"
+    touch "$QUARANTINE_SHAS"
+    PREV_SHA="$(git -C "$REPO_DIR" rev-parse HEAD)"
+    echo "[foundry-guard] Recording rollback checkpoint SHA ${PREV_SHA} & atomic SQLite backup..."
+    if [[ -f "${DATA_DIR}/foundry_guard_live.db" ]] && [[ -x "${REPO_DIR}/.venv/bin/python" ]]; then
+      "${REPO_DIR}/.venv/bin/python" -c "import sqlite3; s=sqlite3.connect('${DATA_DIR}/foundry_guard_live.db'); d=sqlite3.connect('${DATA_DIR}/foundry_guard_live.db.pre-upgrade'); s.backup(d); d.close(); s.close()" || true
+    fi
     echo "[foundry-guard] Pulling latest updates from git remote..."
     git -C "$REPO_DIR" pull --ff-only
-    ensure_built
-    "$0" restart --host "$HOST" --port "$PORT"
+    NEW_SHA="$(git -C "$REPO_DIR" rev-parse HEAD)"
+    if [[ "$NEW_SHA" != "$PREV_SHA" ]] && grep -qF "$NEW_SHA" "$QUARANTINE_SHAS" 2>/dev/null; then
+      echo "[foundry-guard] Target commit ${NEW_SHA} is in quarantine blacklist! Reverting to ${PREV_SHA}..." >&2
+      git -C "$REPO_DIR" reset --hard "$PREV_SHA"
+      exit 1
+    fi
+    if ! ensure_built || ! "$0" restart --host "$HOST" --port "$PORT"; then
+      echo "[foundry-guard] CRITICAL: Upgrade to ${NEW_SHA} failed build or 3-point health probe! Auto-rolling back to ${PREV_SHA}..." >&2
+      [[ "$NEW_SHA" != "$PREV_SHA" ]] && echo "$NEW_SHA" >> "$QUARANTINE_SHAS"
+      git -C "$REPO_DIR" reset --hard "$PREV_SHA"
+      [[ -f "${DATA_DIR}/foundry_guard_live.db.pre-upgrade" ]] && cp -p "${DATA_DIR}/foundry_guard_live.db.pre-upgrade" "${DATA_DIR}/foundry_guard_live.db" || true
+      ensure_built
+      "$0" restart --host "$HOST" --port "$PORT"
+      echo "[foundry-guard] Auto-rollback to healthy ${PREV_SHA} succeeded." >&2
+      exit 1
+    fi
+    echo "[foundry-guard] Upgraded cleanly to ${NEW_SHA} and verified healthy!"
     ;;
 
   enable)

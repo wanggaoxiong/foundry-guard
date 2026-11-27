@@ -1,6 +1,6 @@
 import React, { useState } from "react";
-import { AlertTriangle, Bell, Copy, Check, Play, ShieldBan, Sliders, X } from "lucide-react";
-import { apiFetch, formatNumber, formatUsd } from "../lib/api";
+import { AlertTriangle, Bell, Copy, Check, Eye, Play, ShieldBan, Sliders, Wrench, X } from "lucide-react";
+import { apiFetch, copyTextSafely, formatNumber, formatUsd } from "../lib/api";
 import type { DirectLedgerBucket, LedgerEntry, Principal } from "../types/api";
 import { ActionButton, HelpTip, ModuleGuideBanner } from "./ActionPrimitives";
 import { formatBucketClock } from "./AnalyticsCharts";
@@ -17,9 +17,14 @@ export const LiveLedgerView: React.FC<{
     directBuckets.length > 0 && entries.length === 0 ? "direct" : "gateway"
   );
   const [filterRegion, setFilterRegion] = useState("");
+  const [showDrills, setShowDrills] = useState(false);
+  const [page, setPage] = useState(1);
+  const pageSize = 15;
 
   const filtered = entries.filter((e) => !filterRegion || e.region === filterRegion);
   const filteredDirect = directBuckets.filter((b) => !filterRegion || b.region === filterRegion);
+  const totalPages = Math.max(1, Math.ceil((ledgerSource === "gateway" ? filtered.length : filteredDirect.length) / pageSize));
+  const pagedGateway = filtered.slice((page - 1) * pageSize, page * pageSize);
 
   const simulateNormalCall = async () => {
     await apiFetch("/api/v1/ledger/simulate?scenario=normal", { method: "POST" });
@@ -91,25 +96,40 @@ export const LiveLedgerView: React.FC<{
           </select>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <ActionButton
-            variant="secondary"
-            label="发起受控探测调用 (/v1/responses)"
-            busyLabel="调用写入中..."
-            doneLabel="已记录至账本"
-            actionHint="生成一笔带 80% Prompt 缓存命中的标准调用记录并实时核算费用"
-            icon={<Play className="h-3.5 w-3.5 text-[#0071E3]" />}
-            onClick={simulateNormalCall}
-          />
-          <ActionButton
-            variant="danger"
-            label="模拟跨国多 IP 盗刷（验证秒级熔断）"
-            busyLabel="模拟盗刷攻击..."
-            doneLabel="已触发自动冻结与告警"
-            actionHint="模拟同一密钥 1 分钟内从新加坡、法兰克福、圣保罗三地并发调用，触发自动冻结账号并推送告警"
-            icon={<AlertTriangle className="h-3.5 w-3.5" />}
-            onClick={simulateTheftAttack}
-          />
+        <div className="relative flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowDrills((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded-full border border-black/12 bg-white px-3.5 py-1.5 text-[12px] font-medium text-[#1D1D1F] hover:bg-[#F5F5F7]"
+          >
+            <Wrench className="h-3.5 w-3.5 text-[#0071E3]" /> 攻防与探测演练
+          </button>
+
+          {showDrills && (
+            <div className="absolute right-0 top-full z-30 mt-2 w-72 rounded-2xl border border-black/10 bg-white p-3 shadow-xl space-y-2">
+              <div className="text-[11px] text-[#86868B]">
+                使用隔离虚拟身份 `canary-sim@sandbox.local` 演练，绝不污染或冻结真实员工账号
+              </div>
+              <ActionButton
+                size="full"
+                variant="secondary"
+                label="发起标准缓存探测 (/v1/responses)"
+                busyLabel="调用写入中..."
+                doneLabel="已记录至账本"
+                icon={<Play className="h-3.5 w-3.5 text-[#0071E3]" />}
+                onClick={simulateNormalCall}
+              />
+              <ActionButton
+                size="full"
+                variant="amber"
+                label="模拟跨国多 IP 盗刷告警"
+                busyLabel="演练触发中..."
+                doneLabel="已写入演练告警"
+                icon={<AlertTriangle className="h-3.5 w-3.5" />}
+                onClick={simulateTheftAttack}
+              />
+            </div>
+          )}
         </div>
       </div>
 
@@ -194,7 +214,14 @@ export const LiveLedgerView: React.FC<{
               </tr>
             </thead>
             <tbody className="divide-y divide-black/[0.05]">
-              {filtered.map((item) => (
+              {pagedGateway.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="px-4 py-10 text-center text-[#86868B]">
+                    当前筛选范围内暂无受控网关逐笔流水。可将客户端 `base_url` 指向 `http://127.0.0.1:8787/v1`，或切换上方「云端直连 15m 聚合桶」查看旁路流量。
+                  </td>
+                </tr>
+              ) : (
+              pagedGateway.map((item) => (
                 <tr
                   key={item.id}
                   onClick={() => setSelected(item)}
@@ -245,10 +272,33 @@ export const LiveLedgerView: React.FC<{
                     </span>
                   </td>
                 </tr>
-              ))}
+              )))}
             </tbody>
           </table>
         </div>
+        {totalPages > 1 && (
+          <div className="flex items-center justify-between border-t border-black/[0.06] px-4 py-2.5 text-[11px] text-[#515154]">
+            <span>共 {filtered.length} 条记录 · 第 {page}/{totalPages} 页</span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={page <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="rounded-lg border border-black/10 px-2.5 py-1 disabled:opacity-40"
+              >
+                上一页
+              </button>
+              <button
+                type="button"
+                disabled={page >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                className="rounded-lg border border-black/10 px-2.5 py-1 disabled:opacity-40"
+              >
+                下一页
+              </button>
+            </div>
+          </div>
+        )}
       </div>
       )}
 
@@ -434,6 +484,29 @@ export const FleetAndGuardrailsView: React.FC<{
   const syncCommand = `python3 packages/codex-sync/foundry-codex-sync.py --sandbox --server http://127.0.0.1:8787 --email alice@contoso.com`;
   const rollbackCommand = `python3 packages/codex-sync/foundry-codex-sync.py --rollback`;
   const [sandboxStatus, setSandboxStatus] = useState<string | null>(null);
+  const [simDiffPreview, setSimDiffPreview] = useState<string | null>(null);
+  const [rolloutStage, setRolloutStage] = useState<string>(
+    String((alertsData as { governance_stage?: { rollout_stage?: string } }).governance_stage?.rollout_stage || "stage_2_guardrail")
+  );
+
+  const previewCodexLosslessDiff = async () => {
+    const res = await apiFetch<{ rendered_toml: string; unified_diff: string; shell_export_preview: string }>(
+      "/api/v1/codex/profile?preview_only=true"
+    );
+    setSimDiffPreview(
+      `${res.rendered_toml}\n# --- Shell Export Block ---\n${res.shell_export_preview}`
+    );
+  };
+
+  const changeRolloutStage = async (nextStage: string) => {
+    setRolloutStage(nextStage);
+    await apiFetch("/api/v1/governance/stage", {
+      method: "PUT",
+      body: JSON.stringify({ rollout_stage: nextStage, display_currency: "USD", usd_to_cny_rate: 7.25, ptu_hourly_rate_usd: 2.0 }),
+    });
+    setSavedMsg(`已切换安全治理阶段为 ${nextStage === "stage_1_observe" ? "Stage 1 观察免封模式（VPN 切网零误杀）" : nextStage === "stage_3_enforce" ? "Stage 3 严格硬熔断模式" : "Stage 2 智能护栏模式"}`);
+    await onRefresh();
+  };
 
   const runSandboxSync = async () => {
     const res = await apiFetch<{ snapshot_id: string; config_file: string }>("/api/v1/codex/sandbox-sync", { method: "POST" });
@@ -547,23 +620,37 @@ wire_api = "${wireApi}"`;
             </div>
           </div>
 
-          <pre className="rounded-xl bg-[#1D1D1F] p-3.5 text-[11px] text-white/90 font-mono-tabular overflow-x-auto">
-            {tomlPreview}
-          </pre>
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="text-[#86868B]">无损段落合并预览（自动保留开发者私有 `[mcp_servers]`）</span>
+              <button
+                type="button"
+                onClick={() => void previewCodexLosslessDiff()}
+                className="inline-flex items-center gap-1 text-[#0071E3] font-medium hover:underline"
+              >
+                <Eye className="h-3 w-3" /> 预览完整无损合并结果
+              </button>
+            </div>
+            <pre className="rounded-xl bg-[#1D1D1F] p-3.5 text-[11px] text-white/90 font-mono-tabular overflow-x-auto max-h-48">
+              {simDiffPreview || tomlPreview}
+            </pre>
+          </div>
 
           <div className="space-y-2 rounded-xl bg-[#F5F5F7] p-3 text-[11px] font-mono-tabular">
             <div className="flex items-center justify-between gap-2">
               <span className="truncate" title={syncCommand}>沙箱测试: {syncCommand}</span>
               <button
                 type="button"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(syncCommand);
-                  setCopied(true);
-                  setTimeout(() => setCopied(false), 1500);
+                onClick={async () => {
+                  const ok = await copyTextSafely(syncCommand);
+                  if (ok) {
+                    setCopied(true);
+                    setTimeout(() => setCopied(false), 1500);
+                  }
                 }}
                 className="shrink-0 inline-flex items-center gap-1 text-[#0071E3]"
               >
-                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />} 复制沙箱命令
+                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />} 复制命令
               </button>
             </div>
             <div className="text-[#515154]">正式环境一键回滚: {rollbackCommand}</div>
@@ -606,12 +693,23 @@ wire_api = "${wireApi}"`;
 
         {/* 2. Multi-Channel Alerting & Guardrail Rules */}
         <div className="apple-card p-6 space-y-4">
-          <div className="flex items-center gap-2">
-            <Bell className="h-4 w-4 text-[#0071E3]" />
-            <div>
-              <h3 className="text-[15px] font-semibold text-[#1D1D1F]">多通道安全告警与自动熔断策略</h3>
-              <p className="text-[12px] text-[#86868B]">支持 Microsoft Teams Adaptive Card · 短信网关 · 邮件实时联动</p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Bell className="h-4 w-4 text-[#0071E3]" />
+              <div>
+                <h3 className="text-[15px] font-semibold text-[#1D1D1F]">多通道安全告警与分阶段熔断策略</h3>
+                <p className="text-[12px] text-[#86868B]">支持 Stage 1 观察免封（防 VPN 切网误杀）→ Stage 2/3 自动熔断</p>
+              </div>
             </div>
+            <select
+              value={rolloutStage}
+              onChange={(e) => void changeRolloutStage(e.target.value)}
+              className="rounded-full border border-black/10 bg-[#F5F5F7] px-3 py-1 text-[11px] font-medium text-[#1D1D1F]"
+            >
+              <option value="stage_1_observe">Stage 1 · 仅告警免封号 (推荐初期)</option>
+              <option value="stage_2_guardrail">Stage 2 · 智能护栏 (白名单免误杀)</option>
+              <option value="stage_3_enforce">Stage 3 · 严格硬熔断</option>
+            </select>
           </div>
 
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 text-[12px]">
@@ -692,9 +790,19 @@ wire_api = "${wireApi}"`;
                   </div>
                   <div className="mt-1 text-[12px] text-[#515154]">{ev.detail}</div>
                 </div>
-                <div className="text-right font-mono-tabular text-[11px] text-[#86868B]">
+                <div className="text-right font-mono-tabular text-[11px] text-[#86868B] space-y-1">
                   <div className="text-[#1D1D1F] font-medium">{ev.auto_action_taken}</div>
                   <div>已投递: {ev.channels_dispatched.join(", ")} · {ev.created_at.slice(11, 19)}</div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await apiFetch(`/api/v1/alerts/${ev.id}/ack`, { method: "POST" });
+                      await onRefresh();
+                    }}
+                    className="rounded-full bg-white border border-black/10 px-2.5 py-0.5 text-[10px] font-sans font-medium text-[#1D1D1F] hover:bg-emerald-50"
+                  >
+                    {(ev as { acted_at?: string }).acted_at ? "✓ 已确认处置" : "确认处置"}
+                  </button>
                 </div>
               </div>
             ))

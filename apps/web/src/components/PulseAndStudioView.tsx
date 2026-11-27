@@ -35,6 +35,8 @@ export const PulseView: React.FC<{
   pulse: PulseSummary;
   pathFilter: PathFilter;
   windowHours: TimeWindowHours;
+  gatewaysCount?: number;
+  isRevalidating?: boolean;
   onChangePathFilter: (pf: PathFilter) => void;
   onChangeWindowHours: (wh: TimeWindowHours) => void;
   onRefreshPulse: () => Promise<void>;
@@ -44,6 +46,8 @@ export const PulseView: React.FC<{
   pulse,
   pathFilter,
   windowHours,
+  gatewaysCount = 0,
+  isRevalidating = false,
   onChangePathFilter,
   onChangeWindowHours,
   onRefreshPulse,
@@ -164,9 +168,9 @@ export const PulseView: React.FC<{
     },
     {
       id: "external",
-      badge: "Pull + Webhook",
+      badge: gatewaysCount > 0 ? "Pull + Webhook" : "选配未挂载",
       title: "路径 3 · 远端独立网关",
-      subtitle: "LiteLLM / NewAPI 跨机集群归集",
+      subtitle: gatewaysCount > 0 ? `已纳管 ${gatewaysCount} 个 LiteLLM / NewAPI 节点` : "选配 · 尚未挂载 LiteLLM / NewAPI",
       calls: s?.external_gateways.calls || 0,
       tokens: s?.external_gateways.tokens || 0,
       cost: s?.external_gateways.cost_usd || 0,
@@ -358,24 +362,74 @@ export const PulseView: React.FC<{
             })}
           </div>
 
-          {/* LAYER 2: Calibrated Time-Series Chart + Reference Summary Strip */}
-          {pulse.timeseries_24h && pulse.timeseries_24h.length > 0 && (
-            <TrendTimeSeriesCard
-              buckets={pulse.timeseries_24h}
-              meta={pulse.timeseries_meta}
-              window24h={w}
-              pathFilter={pathFilter}
-              useLocalTz={useLocalTz}
-            />
-          )}
+          {/* Smart Day-0 Onboarding Guide when total traffic is 0 */}
+          {allCombined.calls === 0 ? (
+            <div className="apple-card p-7 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-[16px] font-semibold text-[#1D1D1F]">当前时间窗内暂无模型调用流量 · 3 步快速点亮全链路可观测</h3>
+                  <p className="text-[12px] text-[#86868B] mt-0.5">
+                    无需先安装 LiteLLM 或 NewAPI！只要你的 Azure 账号下有直连调用，Azure Monitor 旁路会自动在 5~15 分钟内捕获。
+                  </p>
+                </div>
+                <ActionButton
+                  size="sm"
+                  variant="blue"
+                  label="立即拉取云端直连指标"
+                  busyLabel="拉取中..."
+                  doneLabel="已完成同步"
+                  onClick={syncAllCloudAndMonitor}
+                />
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 text-[12px]">
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab("settings")}
+                  className="rounded-2xl border border-black/[0.06] bg-[#F5F5F7]/70 p-4 text-left hover:bg-white transition"
+                >
+                  <div className="font-semibold text-[#1D1D1F]">① 核验 Azure 账号与订阅 →</div>
+                  <div className="mt-1 text-[#515154]">前往「连接与授权」确认已登录 Azure CLI 或配置 SP，支持多租户与世纪互联。</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab("access")}
+                  className="rounded-2xl border border-black/[0.06] bg-[#F5F5F7]/70 p-4 text-left hover:bg-white transition"
+                >
+                  <div className="font-semibold text-[#1D1D1F]">② 签发受控 Virtual Key 或挂载网关 →</div>
+                  <div className="mt-1 text-[#515154]">前往「权限与网关」签发员工最小权限凭证，或一键装配 LiteLLM / NewAPI。</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab("ledger")}
+                  className="rounded-2xl border border-black/[0.06] bg-[#F5F5F7]/70 p-4 text-left hover:bg-white transition"
+                >
+                  <div className="font-semibold text-[#1D1D1F]">③ 发送首笔验证请求 →</div>
+                  <div className="mt-1 text-[#515154]">前往「全链路账本」点击右上角「攻防与探测演练」，秒级验证四维缓存计费。</div>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className={`space-y-5 transition-opacity duration-150 ${isRevalidating ? "opacity-75" : "opacity-100"}`}>
+              {/* LAYER 2: Calibrated Time-Series Chart + Reference Summary Strip */}
+              {pulse.timeseries_24h && pulse.timeseries_24h.length > 0 && (
+                <TrendTimeSeriesCard
+                  buckets={pulse.timeseries_24h}
+                  meta={pulse.timeseries_meta}
+                  window24h={w}
+                  pathFilter={pathFilter}
+                  useLocalTz={useLocalTz}
+                />
+              )}
 
-          {/* LAYER 3: Transparent 4D Model Billing & Unit-Price Calibration Matrix */}
-          <Model4DBreakdownCard
-            window24h={w}
-            byModel={pulse.by_model || []}
-            pathFilter={pathFilter}
-            onRefreshPulse={onRefreshPulse}
-          />
+              {/* LAYER 3: Transparent 4D Model Billing & Unit-Price Calibration Matrix */}
+              <Model4DBreakdownCard
+                window24h={w}
+                byModel={pulse.by_model || []}
+                pathFilter={pathFilter}
+                onRefreshPulse={onRefreshPulse}
+              />
+            </div>
+          )}
 
           {/* LAYER 4: Dual-Column Attribution Donut/Bar + Active-First TPM/RPM Quota Watermarks */}
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">

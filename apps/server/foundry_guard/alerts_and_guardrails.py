@@ -156,21 +156,36 @@ class AlertAndGuardrailEngine:
 
         if "email" in channels:
             smtp_host = notif_cfg.get("smtp_host", "").strip()
-            email_to = notif_cfg.get("email_to", "secops@contoso.com")
+            smtp_port = int(notif_cfg.get("smtp_port") or 587)
+            smtp_user = notif_cfg.get("smtp_user", "").strip()
+            smtp_pass = notif_cfg.get("smtp_password", "").strip()
+            smtp_use_tls = bool(notif_cfg.get("smtp_use_tls", True))
+            email_to = notif_cfg.get("email_to", "secops@contoso.com").strip()
+            smtp_from = (notif_cfg.get("smtp_from") or smtp_user or "noreply@foundry-guard.local").strip()
             if smtp_host:
                 try:
                     msg = EmailMessage()
                     msg["Subject"] = f"[Foundry Guard] {title}"
-                    msg["From"] = "noreply@foundry-guard.local"
+                    msg["From"] = smtp_from
                     msg["To"] = email_to
                     msg.set_content(f"{clean_detail}\n\nAuto-Mitigation: {auto_action_taken}")
-                    with smtplib.SMTP(smtp_host, 25, timeout=4) as smtp:
-                        smtp.send_message(msg)
+                    if smtp_port == 465:
+                        with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=6) as smtp_ssl:
+                            if smtp_user and smtp_pass:
+                                smtp_ssl.login(smtp_user, smtp_pass)
+                            smtp_ssl.send_message(msg)
+                    else:
+                        with smtplib.SMTP(smtp_host, smtp_port, timeout=6) as smtp:
+                            if smtp_use_tls:
+                                smtp.starttls()
+                            if smtp_user and smtp_pass:
+                                smtp.login(smtp_user, smtp_pass)
+                            smtp.send_message(msg)
                     delivery_results["email"] = f"sent_to_{email_to}"
                 except Exception as exc:
                     delivery_results["email"] = f"smtp_error:{exc.__class__.__name__}"
             else:
-                delivery_results["email"] = f"logged_for_{email_to}"
+                delivery_results["email"] = f"staged_local_unconfigured_smtp:{email_to}"
 
         evt_id = f"alt-{secrets.token_hex(5)}"
         now_iso = utc_now_iso()

@@ -37,9 +37,12 @@ PRESET_PROMPTS = {
 
 # Realistic architectural baseline profiles (TTFT ms, Output TPS) when running calibrated non-billing probes
 CALIBRATED_PROFILES: dict[str, tuple[int, float]] = {
+    "gpt-6.2-terra": (220, 108.0),
     "gpt-6.2-sol": (245, 96.0),
     "gpt-6.2-astra": (260, 92.0),
+    "gpt-6.1-terra": (230, 102.0),
     "gpt-6.1-sol": (255, 88.0),
+    "gpt-6.1-luna": (195, 124.0),
     "gpt-6-astra": (275, 84.0),
     "gpt-5.6-sol": (240, 94.0),
     "gpt-5.4-pro": (420, 58.0),
@@ -53,6 +56,45 @@ CALIBRATED_PROFILES: dict[str, tuple[int, float]] = {
     "deepseek-r1": (480, 62.0),
     "gpt-realtime-2.1": (95, 140.0),
 }
+
+FINOPS_SCENARIO_PRESETS = [
+    {
+        "id": "codex_team_dev",
+        "label": "👨‍💻 研发团队 Codex / IDE 编程",
+        "subtitle": "50 人研发团队多文件重构与代码评审（高 Prompt 缓存命中）",
+        "daily_requests": 4500,
+        "avg_input_tokens": 18000,
+        "cache_hit_pct": 78,
+        "avg_output_tokens": 1100,
+    },
+    {
+        "id": "enterprise_rag_kb",
+        "label": "📚 企业知识库 RAG 智能问答",
+        "subtitle": "内网制度与技术文档检索回答（中等上下文 · 中等缓存复用）",
+        "daily_requests": 12000,
+        "avg_input_tokens": 8500,
+        "cache_hit_pct": 55,
+        "avg_output_tokens": 650,
+    },
+    {
+        "id": "multi_agent_reasoning",
+        "label": "🤖 多步 Agent 深度规划与工具调用",
+        "subtitle": "长链路自主工具编排与思考推理（超长上下文 + 高缓存复用）",
+        "daily_requests": 2000,
+        "avg_input_tokens": 36000,
+        "cache_hit_pct": 85,
+        "avg_output_tokens": 2400,
+    },
+    {
+        "id": "batch_doc_extraction",
+        "label": "📄 批量合同 / 单据结构化提取",
+        "subtitle": "非交互高吞吐单据解析流水线（低缓存命中 · 输出精炼 JSON）",
+        "daily_requests": 25000,
+        "avg_input_tokens": 5200,
+        "cache_hit_pct": 15,
+        "avg_output_tokens": 420,
+    },
+]
 
 
 class BenchmarkAndFinOpsEngine:
@@ -157,6 +199,10 @@ class BenchmarkAndFinOpsEngine:
                 r["id"]: dict(r)
                 for r in conn.execute("SELECT * FROM foundry_resources").fetchall()
             }
+            sub_map = {
+                r["subscription_id"]: r["subscription_name"]
+                for r in conn.execute("SELECT subscription_id, subscription_name FROM subscription_registry").fetchall()
+            }
 
         bearer = self.token_provider() if req.live_probe else None
         actual_probe_modes: list[str] = []
@@ -164,9 +210,11 @@ class BenchmarkAndFinOpsEngine:
         def _probe_single(model_id: str) -> dict[str, Any]:
             dep = deps.get(model_id)
             res = resources.get(dep["resource_id"]) if dep else None
+            sub_name = sub_map.get(res["subscription_id"], res["subscription_id"][:12]) if res and res.get("subscription_id") else ""
+            res_name = res["name"] if res else ("本机端侧引擎" if model_id.startswith("local:") else "目录基准参考")
             allocated_tpm = int(dep["capacity_tpm_k"]) * 1000 if dep else 200_000
             allocated_rpm = int(dep["rpm_limit"]) if dep else 1200
-            region = dep["region"] if dep else ("local-device" if model_id.startswith("local:") else "eastus")
+            region = dep["region"] if dep else ("local-device" if model_id.startswith("local:") else "catalog-ref")
 
             ttft_ms: int | None = None
             e2e_ms: int | None = None
@@ -259,6 +307,9 @@ class BenchmarkAndFinOpsEngine:
             return {
                 "model_name": model_id,
                 "region": region,
+                "resource_name": res_name,
+                "subscription_name": sub_name,
+                "is_deployed": bool(dep),
                 "ttft_ms": ttft_ms,
                 "e2e_latency_ms": e2e_ms,
                 "output_tps": output_tps,
@@ -339,13 +390,18 @@ class BenchmarkAndFinOpsEngine:
                 }
             )
 
-        # Add Local Edge zero-API-cost reference row
-        flagship_monthly = next((c["monthly_cost_usd"] for c in comparisons if c["model_name"] == "gpt-6.2-sol"), 500.0)
+        # Add Local Edge zero-API-cost reference row (HONEST detection: only mark is_deployed=True if Ollama/Foundry Local is actually running!)
+        local_ai_state = self.local_vault.discover_local_models()
+        has_local_runtime = len(local_ai_state.get("running_services", [])) > 0
+        flagship_monthly = next(
+            (c["monthly_cost_usd"] for c in comparisons if c["model_name"] in ("gpt-6.2-terra", "gpt-6.2-sol")),
+            500.0,
+        )
         comparisons.append(
             {
-                "model_name": "Foundry Local / Ollama (本机算力)",
+                "model_name": "Foundry Local / Ollama (本机端侧算力)",
                 "tier": "local_edge",
-                "is_deployed": True,
+                "is_deployed": has_local_runtime,
                 "per_1k_calls_usd": 0.0,
                 "daily_cost_usd": 0.0,
                 "monthly_cost_usd": 0.0,
@@ -360,6 +416,8 @@ class BenchmarkAndFinOpsEngine:
         comparisons.sort(key=lambda x: (not x["is_deployed"], x["monthly_cost_usd"]))
         return {
             "assumptions": req.model_dump(),
+            "presets": FINOPS_SCENARIO_PRESETS,
+            "local_runtime_detected": has_local_runtime,
             "comparisons": comparisons,
         }
 
@@ -403,12 +461,13 @@ class BenchmarkAndFinOpsEngine:
         local_ai = self.local_vault.discover_local_models()
         sandbox_scan = self.local_vault.run_security_scan(scope="sandbox")
 
+        # Strict separation: ONLY count requests explicitly routed to local edge models, NEVER cloud Foundry requests called from localhost!
         with self.db.connect() as conn:
             local_calls = conn.execute(
                 """
                 SELECT COUNT(*) AS cnt, COALESCE(SUM(total_tokens), 0) AS toks
                 FROM request_ledger
-                WHERE region LIKE 'local%' OR client_ip IN ('127.0.0.1', '::1')
+                WHERE region LIKE 'local%' OR resource_name LIKE 'local%' OR deployment_name LIKE 'local:%'
                 """
             ).fetchone()
 

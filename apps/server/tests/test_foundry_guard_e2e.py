@@ -778,6 +778,97 @@ def test_unified_3path_attribution_timeseries_multi_account_and_consent(client: 
     assert client.delete(f"/api/v1/accounts/{created_acct['id']}").status_code == 200
 
 
+def test_v45_5d_unified_4d_ledger_topology_copilot_acr_smtp_and_local_isolation(client: TestClient) -> None:
+    # 1. Verify Live Topology endpoint returns 3-path flow + active resources
+    topo = client.get("/api/v1/topology/live?window_hours=24").json()
+    assert len(topo["paths"]) == 3
+    assert len(topo["foundry_targets"]) >= 1
+    assert "github_copilot_track" in topo
+
+    # 2. Simulate normal & theft canary drills, verify 5D Unified Ledger Analytics (including 4D Cache Write & Key Usage Time)
+    client.post("/api/v1/ledger/simulate?scenario=normal")
+    client.post("/api/v1/ledger/simulate?scenario=theft")
+
+    analytics_with_drills = client.get(
+        "/api/v1/ledger/analytics?window_hours=24&include_simulated=true"
+    ).json()
+    assert analytics_with_drills["simulated_rows_detected"] >= 2
+    assert "cache_write_tokens" in analytics_with_drills["totals"]
+    assert len(analytics_with_drills["by_key_lifecycle"]) >= 1
+    assert len(analytics_with_drills["by_model_4d"]) >= 1
+    assert len(analytics_with_drills["by_time_shift"]) >= 1
+    assert len(analytics_with_drills["by_org_sub"]) >= 1
+
+    # Verify 127.0.0.1 cloud proxy calls are NEVER miscounted as Local Edge compute
+    local_edge = client.get("/api/v1/pulse/local-edge").json()
+    assert local_edge["telemetry"]["local_requests_24h"] == 0
+
+    # 3. Verify 1-click cleanup purges simulated drills cleanly
+    purge = client.delete("/api/v1/ledger/cleanup-simulated").json()
+    assert purge["deleted_simulated_ledger_rows"] >= 2
+    analytics_after_purge = client.get(
+        "/api/v1/ledger/analytics?window_hours=24&include_simulated=true"
+    ).json()
+    assert analytics_after_purge["simulated_rows_detected"] == 0
+
+    # 4. Verify GitHub Copilot Enterprise (EMEU) + Azure ACR Dual-Track Governance
+    cp_put = client.put(
+        "/api/v1/github-copilot",
+        json={
+            "enabled": True,
+            "plan_tier": "enterprise",
+            "scope_type": "enterprise",
+            "org_or_enterprise": "contoso-emeu",
+            "auth_mode": "pat_token",
+            "github_token": "ghp_secret_emeu_readonly_pat",
+            "monthly_overage_cap_usd": 300.0,
+            "assigned_seats_override": 25,
+            "azure_acr_subscription_id": "",
+        },
+    )
+    assert cp_put.status_code == 200
+    cp_summary = cp_put.json()
+    assert cp_summary["enabled"] is True
+    assert cp_summary["plan_tier"] == "enterprise"
+    assert cp_summary["total_seats"] >= 3
+    assert cp_summary["overage_acr_usd"] > 0
+    assert cp_summary["total_azure_acr_impact_usd"] > 100.0
+    assert cp_summary["config"]["github_token"] == "••••••••"
+
+    # Grand total in Unified Ledger now reconciles Foundry + Copilot SaaS + ACR overage
+    reconciled = client.get("/api/v1/ledger/analytics?window_hours=24").json()
+    assert reconciled["totals"]["github_copilot_acr_usd"] == cp_summary["total_azure_acr_impact_usd"]
+    assert reconciled["totals"]["combined_enterprise_ai_usd"] >= cp_summary["total_azure_acr_impact_usd"]
+
+    # 5. Verify Benchmark Arena defaults to gpt-6.2-terra & exposes Azure Evaluate Scenario Presets
+    bench_ov = client.get("/api/v1/benchmark/overview").json()
+    assert len(bench_ov["scenario_presets"]) >= 4
+    bench_run = client.post("/api/v1/benchmark/run", json={}).json()
+    assert any(r["model_name"] == "gpt-6.2-terra" for r in bench_run["results"])
+
+    # 6. Verify Enterprise SMTP Password Envelope Encryption & Masking + Per-Channel Test
+    ch_put = client.put(
+        "/api/v1/alerts/channels",
+        json={
+            "email_to": "secops@contoso.com",
+            "smtp_host": "smtp.office365.com",
+            "smtp_port": 587,
+            "smtp_user": "bot@contoso.com",
+            "smtp_password": "super-secret-smtp-app-pw",
+            "smtp_from": "foundry-guard@contoso.com",
+            "smtp_use_tls": True,
+            "sms_to": "+8613800138000",
+            "sms_webhook_url": "",
+            "teams_webhook_url": "",
+        },
+    )
+    assert ch_put.status_code == 200
+    alerts_get = client.get("/api/v1/alerts").json()
+    assert alerts_get["channels_config"]["smtp_password"] == "••••••••"
+    test_teams = client.post("/api/v1/alerts/test?channel=teams")
+    assert test_teams.status_code == 200
+
+
 def test_v36_strict_path_scope_4d_unit_rates_calibration_and_direct_ledger(client: TestClient) -> None:
     from foundry_guard.database import utc_now_iso
 

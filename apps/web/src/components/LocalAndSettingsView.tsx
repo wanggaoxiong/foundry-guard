@@ -402,6 +402,15 @@ export const SettingsAndOnboardingView: React.FC<{
   const [azActionMsg, setAzActionMsg] = useState<string | null>(null);
   const [deviceLoginInfo, setDeviceLoginInfo] = useState<{ user_code?: string; verification_url?: string; message?: string } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [settingsSubTab, setSettingsSubTab] = useState<"cloud_auth" | "voice_brain" | "multi_tenant" | "daemon_logs">("cloud_auth");
+  const [voiceEngineStrategy, setVoiceEngineStrategy] = useState<"local_first" | "cloud_hybrid">("local_first");
+  const [daemonLogFilter, setDaemonLogFilter] = useState<"important" | "all">("important");
+
+  useEffect(() => {
+    if (!azActionMsg) return;
+    const tid = window.setTimeout(() => setAzActionMsg(null), 6000);
+    return () => window.clearTimeout(tid);
+  }, [azActionMsg]);
 
   const loadSettings = async () => {
     const [conn, subs, dm, accts] = await Promise.all([
@@ -484,11 +493,39 @@ export const SettingsAndOnboardingView: React.FC<{
     await loadSettings();
   };
 
+  const handleBrowserLogin = async () => {
+    const res = await apiFetch<{ status: string; message: string }>("/api/v1/settings/az-cli/browser-login", {
+      method: "POST",
+    });
+    setAzActionMsg(res.message);
+    window.setTimeout(() => {
+      void loadSettings();
+    }, 3500);
+  };
+
   const handleDeviceCodeLogin = async () => {
     const res = await apiFetch<{ user_code?: string; verification_url?: string; message?: string }>("/api/v1/settings/az-cli/device-login", {
       method: "POST",
     });
     setDeviceLoginInfo(res);
+  };
+
+  // Strict Resource -> Deployed Models cascade for Self-Hosting Brain
+  const brainScopedModels = (() => {
+    const matched = deployments
+      .filter((d) => !brainResource || d.resource_name === brainResource)
+      .map((d) => d.deployment_name);
+    const unique = Array.from(new Set(matched));
+    return unique.length > 0 ? unique : ["gpt-6.2-terra", "gpt-6.2-sol", "gpt-5.4-mini"];
+  })();
+
+  const handleBrainResourceChange = (nextRes: string) => {
+    setBrainResource(nextRes);
+    const scoped = deployments.filter((d) => d.resource_name === nextRes).map((d) => d.deployment_name);
+    if (scoped.length > 0 && !scoped.includes(brainDeployment)) {
+      const preferred = scoped.find((m) => m.includes("6.2") || m.includes("6.1") || m.includes("5.4")) || scoped[0];
+      setBrainDeployment(preferred);
+    }
   };
 
   const toggleSub = (id: string) => {
@@ -500,276 +537,408 @@ export const SettingsAndOnboardingView: React.FC<{
   );
 
   return (
-    <div className="space-y-6">
-      {/* 1. Workspace Physical Isolation Switcher */}
-      <div className="apple-card p-6 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <Cloud className="h-5 w-5 text-[#0071E3]" />
-          <div>
-            <h3 className="text-[15px] font-semibold text-[#1D1D1F]">环境连接与自举大脑设置中心 (Onboarding & Settings)</h3>
-            <p className="text-[12px] text-[#86868B]">
-              真实云资产 (`foundry_guard_live.db`) 与演示沙箱 (`foundry_guard_demo.db`) 100% 物理分库隔离，绝不混显假数据
-            </p>
+    <div className="space-y-5">
+      {/* 1. Workspace Physical Isolation Header + Anti-Waterfall Horizontal Sub-Navigation */}
+      <div className="apple-card p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <Cloud className="h-5 w-5 text-[#0071E3]" />
+            <div>
+              <h3 className="text-[15px] font-semibold text-[#1D1D1F]">环境连接与自举大脑设置中心 (Onboarding & Settings)</h3>
+              <p className="text-[12px] text-[#86868B]">
+                真实云资产 (`foundry_guard_live.db`) 与演示沙箱 (`foundry_guard_demo.db`) 100% 物理分库隔离，告别冗长瀑布流单页堆砌
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 rounded-xl bg-[#F5F5F7] p-1 text-[12px]">
+            <button
+              type="button"
+              onClick={() => void saveAndSync("azure_live")}
+              className={`rounded-lg px-3.5 py-1.5 font-medium transition ${
+                workspaceMode === "azure_live" ? "bg-[#1D1D1F] text-white shadow-xs" : "text-[#515154]"
+              }`}
+            >
+              ● Azure Live 真实环境
+            </button>
+            <button
+              type="button"
+              onClick={() => void saveAndSync("demo_sandbox")}
+              className={`rounded-lg px-3.5 py-1.5 font-medium transition ${
+                workspaceMode === "demo_sandbox" ? "bg-[#1D1D1F] text-white shadow-xs" : "text-[#515154]"
+              }`}
+            >
+              Demo 独立演示沙箱
+            </button>
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 rounded-xl bg-[#F5F5F7] p-1 text-[12px]">
-          <button
-            type="button"
-            onClick={() => void saveAndSync("azure_live")}
-            className={`rounded-lg px-3.5 py-1.5 font-medium transition ${
-              workspaceMode === "azure_live" ? "bg-[#1D1D1F] text-white shadow-xs" : "text-[#515154]"
-            }`}
-          >
-            ● Azure Live 真实环境
-          </button>
-          <button
-            type="button"
-            onClick={() => void saveAndSync("demo_sandbox")}
-            className={`rounded-lg px-3.5 py-1.5 font-medium transition ${
-              workspaceMode === "demo_sandbox" ? "bg-[#1D1D1F] text-white shadow-xs" : "text-[#515154]"
-            }`}
-          >
-            Demo 独立演示沙箱
-          </button>
+        {/* Clean 4-Tab Horizontal Bar eliminating vertical waterfall */}
+        <div className="grid grid-cols-2 gap-1.5 rounded-2xl bg-[#F5F5F7] p-1.5 text-[12px] sm:grid-cols-4">
+          {(
+            [
+              ["cloud_auth", `① Azure 授权与订阅 (${subsList.length})`],
+              ["voice_brain", "② 语音模式与自举大脑"],
+              ["multi_tenant", `③ 多租户连接池 (${accounts.length})`],
+              ["daemon_logs", "④ 守护进程与日志"],
+            ] as const
+          ).map(([tabKey, tabLabel]) => (
+            <button
+              key={tabKey}
+              type="button"
+              onClick={() => setSettingsSubTab(tabKey)}
+              className={`rounded-xl py-2 px-3 font-medium transition ${
+                settingsSubTab === tabKey ? "bg-white text-[#1D1D1F] shadow-xs" : "text-[#515154] hover:text-[#1D1D1F]"
+              }`}
+            >
+              {tabLabel}
+            </button>
+          ))}
         </div>
       </div>
 
       {azActionMsg && (
-        <div className="apple-card p-3.5 text-[12px] font-mono-tabular text-emerald-800 bg-emerald-50/70 border-emerald-500/20">
-          ✓ {azActionMsg}
+        <div className="apple-card p-3.5 text-[12px] font-mono-tabular text-emerald-800 bg-emerald-50/70 border-emerald-500/20 flex items-center justify-between gap-3">
+          <span>✓ {azActionMsg}</span>
+          <button
+            type="button"
+            onClick={() => setAzActionMsg(null)}
+            className="shrink-0 rounded-full px-2 py-0.5 text-[11px] text-emerald-900 hover:bg-emerald-500/15"
+          >
+            关闭 ×
+          </button>
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        {/* 2. Optional Azure CLI One-Click Installer & Hybrid Credential Setup */}
-        <div className="apple-card p-6 space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Terminal className="h-4 w-4 text-[#0071E3]" />
-              <h4 className="text-[14px] font-semibold text-[#1D1D1F]">自适应连接通道 & 可选一键安装 Azure CLI</h4>
+      {/* SUB-TAB 1: Cloud Credential & Subscription Scope */}
+      {settingsSubTab === "cloud_auth" && (
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          <div className="apple-card p-6 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Terminal className="h-4 w-4 text-[#0071E3]" />
+                <h4 className="text-[14px] font-semibold text-[#1D1D1F]">自适应连接通道 & Conditional Access 兼容登录</h4>
+              </div>
+              <span className="rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[11px] font-mono-tabular">
+                {azProbe?.az_installed ? `az v${String(azProbe.az_version)}` : "未安装 az (裸机免依赖可用)"}
+              </span>
             </div>
-            <span className="rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[11px] font-mono-tabular">
-              {azProbe?.az_installed ? `az v${String(azProbe.az_version)}` : "未安装 az (裸机免依赖可用)"}
-            </span>
-          </div>
 
-          <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[#F5F5F7] p-1 text-[12px]">
-            {(
-              [
-                ["az_cli", "本机 az 混合加速 (推荐)"],
-                ["service_principal", "纯 HTTPS SP 免 CLI"],
-                ["bearer_token", "直传 Bearer Token"],
-              ] as const
-            ).map(([m, label]) => (
-              <button
-                key={m}
-                type="button"
-                onClick={() => setAuthMethod(m)}
-                className={`rounded-lg py-1.5 font-medium transition ${
-                  authMethod === m ? "bg-white text-[#1D1D1F] shadow-xs" : "text-[#515154]"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+            <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[#F5F5F7] p-1 text-[12px]">
+              {(
+                [
+                  ["az_cli", "本机 az 混合加速"],
+                  ["service_principal", "纯 HTTPS SP 免 CLI"],
+                  ["bearer_token", "直传 Bearer Token"],
+                ] as const
+              ).map(([m, label]) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setAuthMethod(m)}
+                  className={`rounded-lg py-1.5 font-medium transition ${
+                    authMethod === m ? "bg-white text-[#1D1D1F] shadow-xs" : "text-[#515154]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
 
-          {authMethod === "az_cli" ? (
-            <div className="rounded-xl bg-[#F5F5F7]/70 p-4 space-y-3 text-[12px]">
-              <div className="font-mono-tabular text-[11px] text-[#515154]">
-                检测系统: {String(azProbe?.distro || "macos")} ({String(azProbe?.arch || "arm64")}) · 路径: {String(azProbe?.az_binary_path || "未安装")}
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleAzInstall(true)}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-black/15 bg-white px-3 py-1.5 text-[11px] font-medium hover:bg-black/5"
-                >
-                  预演安装命令 ({String(azProbe?.recommended_install_method || "auto")})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleAzInstall(false)}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[#1D1D1F] px-3.5 py-1.5 text-[11px] font-medium text-white hover:bg-black"
-                >
-                  <Download className="h-3 w-3" /> {azProbe?.az_installed ? "检测校验 az (已存在自动跳过)" : "一键自动安装 Azure CLI"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleDeviceCodeLogin()}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[#0071E3] px-3.5 py-1.5 text-[11px] font-medium text-white hover:bg-[#0062C4]"
-                >
-                  网页设备码授权登录 (az login)
-                </button>
-              </div>
-
-              {deviceLoginInfo?.user_code && (
-                <div className="rounded-xl border border-[#0071E3]/30 bg-white p-3 space-y-1">
-                  <div className="text-[12px] font-semibold text-[#1D1D1F]">
-                    设备授权码：<span className="font-mono-tabular text-[15px] text-[#0071E3]">{deviceLoginInfo.user_code}</span>
+            {authMethod === "az_cli" ? (
+              <div className="rounded-xl bg-[#F5F5F7]/70 p-4 space-y-3 text-[12px]">
+                {Boolean(azProbe?.az_logged_in) ? (
+                  <div className="rounded-xl border border-emerald-500/25 bg-emerald-50/80 p-3 text-[11.5px] text-emerald-950 space-y-1">
+                    <div className="font-semibold flex items-center gap-1.5">
+                      <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                      本机 Azure CLI 已处于有效登录态（无需重复扫码授权）
+                    </div>
+                    <div className="font-mono-tabular text-[11px] text-emerald-800">
+                      当前身份: {String(azProbe?.user_name || "Active Entra Session")} · 默认订阅: {String(azProbe?.subscription_name || "已就绪")}
+                    </div>
                   </div>
-                  <a
-                    href={deviceLoginInfo.verification_url || "https://microsoft.com/devicelogin"}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-[11px] text-[#0071E3] hover:underline"
+                ) : (
+                  <div className="rounded-xl border border-amber-500/25 bg-amber-50/75 p-3 text-[11.5px] text-amber-950">
+                    尚未检测到 `az` 登录会话，请优先点击下方「唤起本机浏览器登录」。
+                  </div>
+                )}
+
+                <div className="rounded-xl bg-white/80 border border-black/[0.06] p-3 text-[11px] text-[#515154] space-y-1">
+                  <div className="font-semibold text-[#1D1D1F]">💡 为什么“设备码登录”在企业账号（如 `@microsoft.com`）会提示“无权访问此”？</div>
+                  <div>
+                    企业租户普遍开启了 Entra ID 条件访问策略（要求校验受管设备证书与 PKCE 浏览器上下文），会主动拦截用于无界面 SSH 服务器的 `--use-device-code` 流程。本机使用请直接点<strong>「唤起本机浏览器登录」</strong>即可一键通过。
+                  </div>
+                </div>
+
+                {/* Clean Non-Stacking 2x2 Action Grid */}
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleBrowserLogin()}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0071E3] px-3.5 py-2 text-[11.5px] font-medium text-white hover:bg-[#0062C4]"
                   >
-                    点击打开 {deviceLoginInfo.verification_url} 输入上方验证码完成登录 <ExternalLink className="h-3 w-3" />
-                  </a>
+                    唤起本机浏览器登录 (推荐·兼容企业条件访问)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeviceCodeLogin()}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-black/15 bg-white px-3.5 py-2 text-[11.5px] font-medium text-[#1D1D1F] hover:bg-black/5"
+                  >
+                    无头 Linux 服务器设备码登录
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleAzInstall(false)}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#1D1D1F] px-3.5 py-2 text-[11.5px] font-medium text-white hover:bg-black"
+                  >
+                    <Download className="h-3.5 w-3.5" /> {azProbe?.az_installed ? "校验 az CLI (已装自动跳过)" : "一键安装 Azure CLI"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleAzInstall(true)}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-black/15 bg-white px-3.5 py-2 text-[11.5px] font-medium text-[#515154] hover:bg-black/5"
+                  >
+                    预演安装脚本 ({String(azProbe?.recommended_install_method || "auto")})
+                  </button>
                 </div>
-              )}
 
-              <label className="flex items-center gap-2 text-[11px] text-[#515154]">
-                <input type="checkbox" checked={preferAzCli} onChange={(e) => setPreferAzCli(e.target.checked)} />
-                写操作优先调用本机原生 `az` CLI 并生成等效审计命令
-              </label>
-            </div>
-          ) : authMethod === "bearer_token" ? (
-            <div className="space-y-2 text-[12px]">
-              <label className="block text-[11px] text-[#86868B]">
-                短期 Entra ID / ARM Bearer Token（信封加密存储 · 适合临时诊断与免装 CLI 接入）
-              </label>
-              <MaskedSecretInput
-                placeholder="粘贴 eyJ0eXAiOiJKV1Qi... 访问令牌"
-                value={bearerToken}
-                onChange={setBearerToken}
-                ariaLabel="Bearer Token"
-                className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 text-[12px]"
-              />
-            </div>
-          ) : (
-            <div className="space-y-2.5 text-[12px]">
-              <input
-                placeholder="Microsoft Entra Tenant ID"
-                autoComplete="off"
-                spellCheck={false}
-                value={tenantId}
-                onChange={(e) => setTenantId(e.target.value)}
-                className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 font-mono-tabular"
-              />
-              <input
-                placeholder="App Registration Client ID"
-                autoComplete="off"
-                spellCheck={false}
-                value={clientId}
-                onChange={(e) => setClientId(e.target.value)}
-                className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 font-mono-tabular"
-              />
-              <MaskedSecretInput
-                placeholder="Client Secret (纯 HTTPS 免 CLI 直连 Azure ARM)"
-                value={clientSecret}
-                onChange={setClientSecret}
-                ariaLabel="Client Secret"
-                className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 text-[12px]"
-              />
-            </div>
-          )}
-
-          {/* Self-Hosting AI Brain Selector */}
-          <div className="border-t border-black/[0.06] pt-4 space-y-3">
-            <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[#1D1D1F]">
-              <Sparkles className="h-4 w-4 text-[#0071E3]" /> 绑定平台自举“AI 纠偏与语音大脑”
-            </div>
-            <div className="grid grid-cols-2 gap-2.5 text-[12px]">
-              <div>
-                <label className="block text-[11px] text-[#86868B] mb-1">语义纠偏所属资源</label>
-                <select
-                  value={brainResource}
-                  onChange={(e) => setBrainResource(e.target.value)}
-                  className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-2.5 py-2 font-mono-tabular"
-                >
-                  {resources.map((r) => (
-                    <option key={r.id} value={r.name}>{r.name} ({r.region})</option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-[11px] text-[#86868B] mb-1">纠偏推理部署 (如 gpt-6.2-sol)</label>
-                <select
-                  value={brainDeployment}
-                  onChange={(e) => setBrainDeployment(e.target.value)}
-                  className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-2.5 py-2 font-mono-tabular"
-                >
-                  {Array.from(new Set(["gpt-6.2-sol", "gpt-5.4-mini", "gpt-5.4", ...deployments.map((d) => d.deployment_name)])).map((m) => (
-                    <option key={m} value={m}>{m}</option>
-                  ))}
-                </select>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* 3. Multi-Subscription Picker & Discovered Foundry Projects */}
-        <div className="apple-card p-6 flex flex-col justify-between space-y-4">
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <div>
-                <h4 className="text-[14px] font-semibold text-[#1D1D1F]">订阅纳管范围选择 ({subsList.length} 个可用订阅)</h4>
-                <p className="text-[11px] text-[#86868B]">不勾选时默认同步当前激活订阅；支持搜索并勾选多个订阅并发拉取</p>
-              </div>
-            </div>
-
-            <input
-              type="search"
-              autoComplete="off"
-              spellCheck={false}
-              placeholder="搜索订阅名称或 Subscription ID (如 MCAPS)..."
-              value={subFilter}
-              onChange={(e) => setSubFilter(e.target.value)}
-              className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 text-[12px]"
-            />
-
-            <div className="max-h-48 overflow-y-auto divide-y divide-black/[0.05] rounded-xl border border-black/[0.06] bg-[#F5F5F7]/40 px-3">
-              {filteredSubs.length === 0 ? (
-                <div className="py-6 text-center text-[12px] text-[#86868B]">未读取到订阅列表（请确认已登录 Azure CLI 或配置 SP）</div>
-              ) : (
-                filteredSubs.slice(0, 40).map((s) => (
-                  <label key={s.id} className="flex items-center justify-between py-2 text-[12px] cursor-pointer">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <input
-                        type="checkbox"
-                        checked={selectedSubs.includes(s.id) || (selectedSubs.length === 0 && s.is_default)}
-                        onChange={() => toggleSub(s.id)}
-                      />
-                      <span className="truncate font-medium text-[#1D1D1F]">{s.name}</span>
+                {deviceLoginInfo?.user_code && (
+                  <div className="rounded-xl border border-[#0071E3]/30 bg-white p-3 space-y-1">
+                    <div className="text-[12px] font-semibold text-[#1D1D1F]">
+                      无头服务器设备码：<span className="font-mono-tabular text-[15px] text-[#0071E3]">{deviceLoginInfo.user_code}</span>
                     </div>
-                    <span className="shrink-0 font-mono-tabular text-[10px] text-[#86868B]">
-                      {s.is_default ? "Default · " : ""}{s.id.slice(0, 8)}...
-                    </span>
-                  </label>
-                ))
-              )}
-            </div>
+                    {deviceLoginInfo.message && (
+                      <div className="text-[10.5px] text-[#86868B]">{deviceLoginInfo.message}</div>
+                    )}
+                    <a
+                      href={deviceLoginInfo.verification_url || "https://microsoft.com/devicelogin"}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-[11px] text-[#0071E3] hover:underline"
+                    >
+                      点击打开 {deviceLoginInfo.verification_url} 输入上方验证码 <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
+                )}
 
-            {projects.length > 0 && (
-              <div className="pt-1">
-                <div className="text-[11px] font-medium text-[#86868B] mb-1.5">已同步发现的 Foundry v2 子项目 (Projects)</div>
-                <div className="space-y-1.5">
-                  {projects.map((p) => (
-                    <div key={p.id} className="rounded-lg bg-[#F5F5F7] px-3 py-1.5 text-[11px] font-mono-tabular flex justify-between">
-                      <span className="font-semibold text-[#1D1D1F]">{p.resource_name} / {p.project_name}</span>
-                      <span className="text-[#86868B]">{p.region} · RG: {p.resource_group}</span>
-                    </div>
-                  ))}
-                </div>
+                <label className="flex items-center gap-2 text-[11px] text-[#515154]">
+                  <input type="checkbox" checked={preferAzCli} onChange={(e) => setPreferAzCli(e.target.checked)} />
+                  写操作优先调用本机原生 `az` CLI 并生成等效审计命令
+                </label>
+              </div>
+            ) : authMethod === "bearer_token" ? (
+              <div className="space-y-2 text-[12px]">
+                <label className="block text-[11px] text-[#86868B]">
+                  短期 Entra ID / ARM Bearer Token（信封加密存储 · 适合临时诊断与免装 CLI 接入）
+                </label>
+                <MaskedSecretInput
+                  placeholder="粘贴 eyJ0eXAiOiJKV1Qi... 访问令牌"
+                  value={bearerToken}
+                  onChange={setBearerToken}
+                  ariaLabel="Bearer Token"
+                  className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 text-[12px]"
+                />
+              </div>
+            ) : (
+              <div className="space-y-2.5 text-[12px]">
+                <input
+                  placeholder="Microsoft Entra Tenant ID"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={tenantId}
+                  onChange={(e) => setTenantId(e.target.value)}
+                  className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 font-mono-tabular"
+                />
+                <input
+                  placeholder="App Registration Client ID"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={clientId}
+                  onChange={(e) => setClientId(e.target.value)}
+                  className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 font-mono-tabular"
+                />
+                <MaskedSecretInput
+                  placeholder="Client Secret (纯 HTTPS 免 CLI 直连 Azure ARM)"
+                  value={clientSecret}
+                  onChange={setClientSecret}
+                  ariaLabel="Client Secret"
+                  className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 text-[12px]"
+                />
               </div>
             )}
           </div>
 
+          {/* Right Column of Sub-Tab 1: Multi-Subscription Picker */}
+          <div className="apple-card p-6 flex flex-col justify-between space-y-4">
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h4 className="text-[14px] font-semibold text-[#1D1D1F]">订阅纳管范围选择 ({subsList.length} 个可用订阅)</h4>
+                  <p className="text-[11px] text-[#86868B]">支持本机 `az` 离线缓存兜底，瞬时网络抖动绝不闪空为 0 订阅</p>
+                </div>
+              </div>
+
+              <input
+                type="search"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="搜索订阅名称或 Subscription ID (如 MCAPS)..."
+                value={subFilter}
+                onChange={(e) => setSubFilter(e.target.value)}
+                className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 text-[12px]"
+              />
+
+              <div className="max-h-52 overflow-y-auto divide-y divide-black/[0.05] rounded-xl border border-black/[0.06] bg-[#F5F5F7]/40 px-3">
+                {filteredSubs.length === 0 ? (
+                  <div className="py-6 text-center text-[12px] text-[#86868B]">未读取到订阅列表（请确认已登录 Azure CLI 或配置 SP）</div>
+                ) : (
+                  filteredSubs.slice(0, 40).map((s) => (
+                    <label key={s.id} className="flex items-center justify-between py-2 text-[12px] cursor-pointer">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={selectedSubs.includes(s.id) || (selectedSubs.length === 0 && s.is_default)}
+                          onChange={() => toggleSub(s.id)}
+                        />
+                        <span className="truncate font-medium text-[#1D1D1F]">{s.name}</span>
+                      </div>
+                      <span className="shrink-0 font-mono-tabular text-[10px] text-[#86868B]">
+                        {s.is_default ? "Default · " : ""}{s.id.slice(0, 8)}...
+                      </span>
+                    </label>
+                  ))
+                )}
+              </div>
+
+              {projects.length > 0 && (
+                <div className="pt-1">
+                  <div className="text-[11px] font-medium text-[#86868B] mb-1.5">已同步发现的 Foundry v2 子项目 (Projects)</div>
+                  <div className="space-y-1.5 max-h-28 overflow-y-auto">
+                    {projects.map((p) => (
+                      <div key={p.id} className="rounded-lg bg-[#F5F5F7] px-3 py-1.5 text-[11px] font-mono-tabular flex justify-between">
+                        <span className="font-semibold text-[#1D1D1F]">{p.resource_name} / {p.project_name}</span>
+                        <span className="text-[#86868B]">{p.region} · RG: {p.resource_group}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <ActionButton
+              size="full"
+              disabled={saving}
+              label="保存连接设置并只读刷新 Azure Foundry 资产"
+              busyLabel="正在并发读取订阅资产与模型目录..."
+              doneLabel="云端资产同步完成"
+              actionHint="保存订阅范围设置，并以纯只读方式拉取最新 Foundry 资源、Project、模型部署与区域配额"
+              onClick={() => saveAndSync()}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* SUB-TAB 2: Voice Engine Strategy & Resource-Scoped Self-Hosting Brain */}
+      {settingsSubTab === "voice_brain" && (
+        <div className="apple-card p-6 space-y-5">
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-5 w-5 text-[#0071E3]" />
+            <div>
+              <h4 className="text-[15px] font-semibold text-[#1D1D1F]">顶部语音/自然语言指令架构 & 严格级联自举大脑</h4>
+              <p className="text-[12px] text-[#86868B]">
+                先选择语音转写策略（推荐本机零成本优先 + 云端模糊纠偏辅助），再按「Foundry 资源 ──▶ 该资源实际已部署模型」严格联动绑定
+              </p>
+            </div>
+          </div>
+
+          {/* Local-First vs Cloud-Hybrid Voice Architecture Choice */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 text-[12px]">
+            <button
+              type="button"
+              onClick={() => setVoiceEngineStrategy("local_first")}
+              className={`rounded-2xl border p-4 text-left transition ${
+                voiceEngineStrategy === "local_first"
+                  ? "border-emerald-600 bg-emerald-50/50 ring-1 ring-emerald-500/25"
+                  : "border-black/10 bg-white hover:bg-[#F5F5F7]/60"
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-[#1D1D1F]">方案 A · 本机浏览器语音优先 + 确定性规则 ($0 推荐)</span>
+                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">默认免消耗</span>
+              </div>
+              <p className="mt-1.5 text-[11px] text-[#515154]">
+                顶部语音按钮直接调用 macOS/Chrome 原生 Web Speech API 在本机完成听写，90% 常见指令（查账单、切模式、冻结账号）由本地正则引擎 $0 毫秒级执行；仅当口音模糊（如“gpt 6.242”）时才调用下方云端小模型做语义纠偏。
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setVoiceEngineStrategy("cloud_hybrid")}
+              className={`rounded-2xl border p-4 text-left transition ${
+                voiceEngineStrategy === "cloud_hybrid"
+                  ? "border-[#0071E3] bg-[#0071E3]/[0.05] ring-1 ring-[#0071E3]/25"
+                  : "border-black/10 bg-white hover:bg-[#F5F5F7]/60"
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-[#1D1D1F]">方案 B · 云端 Foundry 语音模型增强 (`gpt-realtime` / `transcribe`)</span>
+                <span className="rounded-full bg-[#0071E3]/12 px-2 py-0.5 text-[10px] font-semibold text-[#0071E3]">中英混说高精度</span>
+              </div>
+              <p className="mt-1.5 text-[11px] text-[#515154]">
+                适合嘈杂环境或大量中英文专业模型代号混说（如 `eastus2`、`entra rbac`、`terra`）。优先使用云端语音部署转写，若无语音部署则平滑回退本机语音。
+              </p>
+            </button>
+          </div>
+
+          {/* Strict Resource -> Model Cascade */}
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 rounded-2xl bg-[#F5F5F7]/70 p-4 text-[12px]">
+            <div>
+              <label className="block text-[11px] font-medium text-[#515154] mb-1">
+                1. 选择语义纠偏所属 Foundry 资源
+              </label>
+              <select
+                value={brainResource}
+                onChange={(e) => handleBrainResourceChange(e.target.value)}
+                className="w-full rounded-xl border border-black/10 bg-white px-3 py-2 font-mono-tabular"
+              >
+                {resources.map((r) => (
+                  <option key={r.id} value={r.name}>
+                    {r.name} ({r.region}{r.subscription_name ? ` · ${r.subscription_name}` : ""})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-[#515154] mb-1">
+                2. 选择「{brainResource || "当前资源"}」内实际已部署的模型（严格联动过滤）
+              </label>
+              <select
+                value={brainDeployment}
+                onChange={(e) => setBrainDeployment(e.target.value)}
+                className="w-full rounded-xl border border-black/10 bg-white px-3 py-2 font-mono-tabular"
+              >
+                {brainScopedModels.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
           <ActionButton
-            size="full"
+            variant="primary"
             disabled={saving}
-            label="保存连接设置并全树同步 Azure Foundry"
-            busyLabel="正在并发同步订阅资产与模型目录..."
-            doneLabel="云端资产同步完成"
-            actionHint="保存订阅与自举大脑设置，并立即拉取最新 Foundry 资源、Project、模型部署与区域配额"
+            label="保存语音策略与自举大脑绑定"
+            busyLabel="正在保存..."
+            doneLabel="已绑定生效"
             onClick={() => saveAndSync()}
           />
         </div>
-      </div>
+      )}
 
-      {/* 4. Multi-Account / Multi-Tenant Connector Pool (Isolated AZURE_CONFIG_DIR + SP) */}
+      {/* SUB-TAB 3: Multi-Account / Multi-Tenant Connector Pool */}
+      {settingsSubTab === "multi_tenant" && (
       <div className="apple-card p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -944,6 +1113,7 @@ export const SettingsAndOnboardingView: React.FC<{
           </div>
         </div>
       </div>
+      )}
 
       <UndoToastBar
         message={pendingDeleteAcct ? `即将移除账号「${pendingDeleteAcct.acct.alias}」` : null}
@@ -957,8 +1127,8 @@ export const SettingsAndOnboardingView: React.FC<{
         onDismiss={() => setPendingDeleteAcct(null)}
       />
 
-      {/* 5. Production Long-Running Service Daemon Card (Full Lifecycle + Online Log Viewer) */}
-      {daemonInfo && (
+      {/* SUB-TAB 4: Production Long-Running Service Daemon Card (Full Lifecycle + Filtered Log Viewer) */}
+      {settingsSubTab === "daemon_logs" && daemonInfo && (
         <div className="apple-card p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
@@ -973,7 +1143,7 @@ export const SettingsAndOnboardingView: React.FC<{
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="rounded-full bg-emerald-500/12 px-3 py-1 text-[11px] font-mono-tabular font-semibold text-emerald-800">
                 ● PID {String(daemonInfo.pid)} · {String(daemonInfo.supervisor_mode)} · 运行 {String(daemonInfo.uptime_seconds)}s
               </span>
@@ -984,7 +1154,7 @@ export const SettingsAndOnboardingView: React.FC<{
                 busyLabel="读取中..."
                 doneLabel="日志已更新"
                 onClick={async () => {
-                  const lg = await apiFetch<{ lines: string[] }>("/api/v1/system/logs?lines=60");
+                  const lg = await apiFetch<{ lines: string[] }>("/api/v1/system/logs?lines=80");
                   setDaemonLogs(lg.lines);
                 }}
               />
@@ -1013,9 +1183,42 @@ export const SettingsAndOnboardingView: React.FC<{
           </div>
 
           {daemonLogs && (
-            <pre className="rounded-xl bg-[#1D1D1F] p-3.5 text-[10px] text-emerald-300 font-mono-tabular overflow-x-auto max-h-48">
-              {daemonLogs.join("\n")}
-            </pre>
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-[#86868B]">日志视图过滤（默认隐藏高频 200 OK 轮询噪音）</span>
+                <div className="inline-flex rounded-lg bg-[#F5F5F7] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setDaemonLogFilter("important")}
+                    className={`rounded-md px-2.5 py-1 font-medium ${
+                      daemonLogFilter === "important" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"
+                    }`}
+                  >
+                    仅看关键事件/异常
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDaemonLogFilter("all")}
+                    className={`rounded-md px-2.5 py-1 font-medium ${
+                      daemonLogFilter === "all" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"
+                    }`}
+                  >
+                    全部 HTTP 访问流
+                  </button>
+                </div>
+              </div>
+              <pre className="rounded-xl bg-[#1D1D1F] p-3.5 text-[10px] text-emerald-300 font-mono-tabular overflow-x-auto max-h-48">
+                {(() => {
+                  const rows =
+                    daemonLogFilter === "all"
+                      ? daemonLogs
+                      : daemonLogs.filter(
+                          (ln) => !ln.includes('" 200 OK') || ln.includes("POST") || ln.includes("PUT") || ln.includes("DELETE")
+                        );
+                  return rows.length > 0 ? rows.join("\n") : "当前运行平稳，无 WARN/ERROR 异常或写操作审计行（切换「全部 HTTP 访问流」可看健康探针）。";
+                })()}
+              </pre>
+            </div>
           )}
 
           <pre className="rounded-xl bg-[#1D1D1F] p-4 text-[11px] text-white/90 font-mono-tabular overflow-x-auto">

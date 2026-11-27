@@ -43,6 +43,9 @@ export interface Watermark {
   avg_ttft_ms: number;
   window_calls?: number;
   window_tokens?: number;
+  subscription_id?: string;
+  subscription_name?: string;
+  endpoint?: string;
 }
 
 export interface ThreePathSources {
@@ -280,6 +283,7 @@ export interface FoundryResource {
   security_mode: SecurityMode;
   disable_local_auth: number;
   diagnostic_logging: number;
+  active_client_tools?: string[];
   key_vault_name: string;
   active_key_slot: string;
   key1_masked: string;
@@ -453,3 +457,224 @@ export interface PricingItem {
   cache_write_per_1m: number;
   output_per_1m: number;
 }
+
+export interface LiveTopologyData {
+  window_hours: number;
+  clients: Array<{ id: string; name: string; desc: string }>;
+  paths: Array<{
+    id: string;
+    title: string;
+    role_tag: string;
+    how_it_works: string;
+    calls: number;
+    tokens: number;
+    cost_usd: number;
+    active: boolean;
+  }>;
+  foundry_targets: Array<{
+    id: string;
+    name: string;
+    region: string;
+    subscription_name: string;
+    security_mode: SecurityMode;
+    disable_local_auth: number;
+    active_client_tools?: string[];
+    deployments_count: number;
+  }>;
+  github_copilot_track: {
+    enabled: boolean;
+    title: string;
+    desc: string;
+    total_seats: number;
+    zombie_seats_30d: number;
+    total_azure_acr_impact_usd: number;
+  };
+}
+
+export interface GitHubCopilotSeat {
+  login: string;
+  plan: "business" | "enterprise";
+  editor: string;
+  last_activity_at: string;
+  idle_days: number;
+  included_pru: number;
+  used_pru: number;
+  overage_pru: number;
+  overage_acr_usd: number;
+  status: string;
+}
+
+export interface GitHubCopilotSummary {
+  enabled: boolean;
+  data_source: string;
+  detected_github_user?: string;
+  api_status_note?: string;
+  boundary_explanation: string;
+  plan_tier: "business" | "enterprise";
+  org_or_enterprise: string;
+  total_seats: number;
+  active_seats_30d: number;
+  zombie_seats_30d: number;
+  reclaimable_monthly_usd: number;
+  base_seat_commitment_usd: number;
+  total_included_pru: number;
+  total_used_pru: number;
+  total_overage_pru: number;
+  overage_acr_usd: number;
+  total_azure_acr_impact_usd: number;
+  monthly_overage_cap_usd: number;
+  seats: GitHubCopilotSeat[];
+  config: {
+    enabled?: boolean;
+    org_or_enterprise?: string;
+    scope_type?: "org" | "enterprise";
+    auth_mode?: "gh_cli" | "pat_token";
+    github_token?: string;
+    has_github_token?: boolean;
+    plan_tier?: "business" | "enterprise";
+    assigned_seats_override?: number;
+    azure_acr_subscription_id?: string;
+    monthly_overage_cap_usd?: number;
+  };
+}
+
+export interface UnifiedStreamRow {
+  id: string;
+  timestamp: string;
+  channel: "builtin_gateway" | "external_gateway" | "azure_monitor_direct";
+  actor_label: string;
+  team_or_source: string;
+  client_ip: string;
+  geo_location: string;
+  auth_mode: string;
+  region: string;
+  resource_name: string;
+  deployment_name: string;
+  model_name: string;
+  calls: number;
+  status_code: number;
+  ttft_ms: number;
+  latency_ms: number;
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  input_rate_per_1m: number;
+  cache_read_rate_per_1m: number;
+  cache_write_rate_per_1m: number;
+  output_rate_per_1m: number;
+  cost_usd: number;
+  cache_savings_usd: number;
+  is_simulated: boolean;
+  note: string;
+}
+
+export interface UnifiedLedgerAnalytics {
+  window_hours: number;
+  include_simulated: boolean;
+  simulated_rows_detected: number;
+  totals: {
+    calls: number;
+    uncached_input_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+    foundry_cost_usd: number;
+    foundry_cache_savings_usd: number;
+    github_copilot_acr_usd: number;
+    combined_enterprise_ai_usd: number;
+    work_hours_calls: number;
+    work_hours_cost_usd: number;
+    off_hours_calls: number;
+    off_hours_cost_usd: number;
+  };
+  by_key_lifecycle: Array<{
+    principal_id: string | null;
+    key_label: string;
+    principal_email: string;
+    display_name: string;
+    origin_desc: string;
+    key_type: string;
+    auth_mode: string;
+    created_at: string;
+    key_age_days: number;
+    first_used_at: string;
+    last_used_at: string;
+    idle_days: number;
+    distinct_ips: number;
+    health: string;
+    health_label: string;
+    calls: number;
+    off_hours_calls: number;
+    uncached_input_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+    cost_usd: number;
+    cache_savings_usd: number;
+    spent_today_usd: number;
+    daily_budget_usd: number;
+    spent_month_usd: number;
+    monthly_budget_usd: number;
+  }>;
+  by_model_4d: Array<{
+    model_name: string;
+    resources: string[];
+    calls: number;
+    p50_ttft_ms: number;
+    uncached_input_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+    cache_hit_pct: number;
+    cost_usd: number;
+    cache_savings_usd: number;
+    rates: ModelRateMeta;
+  }>;
+  by_time_shift: Array<{
+    period_label: string;
+    shift_tag: string;
+    calls: number;
+    uncached_input_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+    cost_usd: number;
+    cache_savings_usd: number;
+  }>;
+  by_org_sub: Array<{
+    scope_label: string;
+    subscription_name: string;
+    resource_name: string;
+    region: string;
+    direct_calls: number;
+    governed_calls: number;
+    calls: number;
+    uncached_input_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+    cost_usd: number;
+    cache_savings_usd: number;
+  }>;
+  unified_stream: UnifiedStreamRow[];
+  github_copilot: GitHubCopilotSummary;
+}
+
+export interface FinopsScenarioPreset {
+  id: string;
+  label: string;
+  subtitle: string;
+  daily_requests: number;
+  avg_input_tokens: number;
+  cache_hit_ratio: number;
+  avg_output_tokens: number;
+}
+

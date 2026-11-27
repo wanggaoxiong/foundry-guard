@@ -3,11 +3,11 @@ import {
   Activity,
   Cpu,
   KeyRound,
-  Laptop,
   ListOrdered,
   Loader2,
   Lock,
   Monitor,
+  Server,
   Settings,
   Shield,
   Smartphone,
@@ -18,9 +18,11 @@ import { OmniVoiceCapsule } from "./components/OmniVoiceCapsule";
 import { FoundryStudioView, PulseView } from "./components/PulseAndStudioView";
 import { BenchmarkArenaView } from "./components/BenchmarkArenaView";
 import { AccessAndKeysView, GatewaysBootstrapView } from "./components/GatewaysAndAccessView";
-import { FleetAndGuardrailsView, LiveLedgerView } from "./components/LedgerAndGuardrailsView";
+import { FleetAndGuardrailsView } from "./components/LedgerAndGuardrailsView";
 import { LocalRadarAndVaultView, SettingsAndOnboardingView } from "./components/LocalAndSettingsView";
 import { ArchitectureAndConsentView } from "./components/ArchitectureAndConsentView";
+import { CapabilityCompassStrip } from "./components/LiveTopologyDiagram";
+import { UnifiedLedgerHubView } from "./components/UnifiedLedgerHubView";
 import { MaskedSecretInput } from "./components/ActionPrimitives";
 import type {
   CacheMeta,
@@ -38,40 +40,38 @@ import type {
   WorkspaceMode,
 } from "./types/api";
 
-type PrimaryModuleId = "pulse" | "ledger" | "models" | "access_gw" | "local_ops" | "settings_arch";
+type PrimaryModuleId =
+  | "security_posture"
+  | "gateway_bootstrap"
+  | "models_quota"
+  | "access_keys"
+  | "unified_ledger"
+  | "settings_arch";
 
 const PRIMARY_NAV: Array<{
   group: string;
   items: Array<{ id: PrimaryModuleId; label: string; icon: React.ComponentType<{ className?: string }> }>;
 }> = [
   {
-    group: "态势与对账",
+    group: "五大核心能力板块",
     items: [
-      { id: "pulse", label: "态势总览", icon: Activity },
-      { id: "ledger", label: "全链路账本", icon: ListOrdered },
+      { id: "security_posture", label: "安全与实时态势", icon: Activity },
+      { id: "gateway_bootstrap", label: "网关代理部署", icon: Server },
+      { id: "models_quota", label: "模型与配额测算", icon: Cpu },
+      { id: "access_keys", label: "权限与密钥设计", icon: KeyRound },
+      { id: "unified_ledger", label: "全链路一本账", icon: ListOrdered },
     ],
   },
   {
-    group: "模型与网关",
-    items: [
-      { id: "models", label: "模型与测速", icon: Cpu },
-      { id: "access_gw", label: "权限与网关", icon: KeyRound },
-    ],
-  },
-  {
-    group: "防线与底座",
-    items: [
-      { id: "local_ops", label: "本机与告警", icon: Laptop },
-      { id: "settings_arch", label: "连接与授权", icon: Settings },
-    ],
+    group: "底座与连接",
+    items: [{ id: "settings_arch", label: "连接与架构授权", icon: Settings }],
   },
 ];
 
 export const App: React.FC = () => {
-  const [primaryMod, setPrimaryMod] = useState<PrimaryModuleId>("pulse");
+  const [primaryMod, setPrimaryMod] = useState<PrimaryModuleId>("security_posture");
+  const [securitySubTab, setSecuritySubTab] = useState<"pulse" | "guardrails" | "local">("pulse");
   const [modelsSubTab, setModelsSubTab] = useState<"studio" | "benchmark">("studio");
-  const [accessSubTab, setAccessSubTab] = useState<"access" | "gateways">("access");
-  const [localSubTab, setLocalSubTab] = useState<"local" | "guardrails">("local");
   const [settingsSubTab, setSettingsSubTab] = useState<"settings" | "architecture">("settings");
 
   const [pathFilter, setPathFilter] = useState<PathFilter>("all");
@@ -130,26 +130,27 @@ export const App: React.FC = () => {
   });
 
   const handleNavigateTab = useCallback((tab: TabId) => {
-    if (tab === "pulse") setPrimaryMod("pulse");
-    else if (tab === "ledger") setPrimaryMod("ledger");
-    else if (tab === "studio") {
-      setPrimaryMod("models");
+    if (tab === "pulse") {
+      setPrimaryMod("security_posture");
+      setSecuritySubTab("pulse");
+    } else if (tab === "guardrails") {
+      setPrimaryMod("security_posture");
+      setSecuritySubTab("guardrails");
+    } else if (tab === "local") {
+      setPrimaryMod("security_posture");
+      setSecuritySubTab("local");
+    } else if (tab === "gateways") {
+      setPrimaryMod("gateway_bootstrap");
+    } else if (tab === "studio") {
+      setPrimaryMod("models_quota");
       setModelsSubTab("studio");
     } else if (tab === "benchmark") {
-      setPrimaryMod("models");
+      setPrimaryMod("models_quota");
       setModelsSubTab("benchmark");
     } else if (tab === "access") {
-      setPrimaryMod("access_gw");
-      setAccessSubTab("access");
-    } else if (tab === "gateways") {
-      setPrimaryMod("access_gw");
-      setAccessSubTab("gateways");
-    } else if (tab === "local") {
-      setPrimaryMod("local_ops");
-      setLocalSubTab("local");
-    } else if (tab === "guardrails") {
-      setPrimaryMod("local_ops");
-      setLocalSubTab("guardrails");
+      setPrimaryMod("access_keys");
+    } else if (tab === "ledger") {
+      setPrimaryMod("unified_ledger");
     } else if (tab === "architecture") {
       setPrimaryMod("settings_arch");
       setSettingsSubTab("architecture");
@@ -356,8 +357,10 @@ export const App: React.FC = () => {
 
   const availableModels = Array.from(
     new Set([
+      "gpt-6.2-terra",
       "gpt-6.2-sol",
       "gpt-6.2-astra",
+      "gpt-6.1-luna",
       "gpt-5.4",
       "gpt-5.4-mini",
       "gpt-4.1-mini",
@@ -386,7 +389,7 @@ export const App: React.FC = () => {
             </div>
             <div>
               <div className="text-[14px] font-semibold tracking-tight text-[#1D1D1F]">Foundry Guard</div>
-              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry Governance · v4.0</div>
+              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance · v4.5</div>
             </div>
           </div>
 
@@ -440,6 +443,42 @@ export const App: React.FC = () => {
               />
               {inventory?.workspace_mode === "demo_sandbox" ? "Demo" : "Azure Live"}
             </button>
+
+            {/* Non-overlapping Header Dev Viewport Switcher (Replaces bottom-right floating pill!) */}
+            {isLocalDevHost && (
+              <div className="hidden md:inline-flex items-center gap-0.5 rounded-full border border-black/10 bg-[#F5F5F7] p-0.5 text-[10.5px]">
+                <button
+                  type="button"
+                  onClick={() => setDevViewport("desktop")}
+                  title="桌面全宽视图"
+                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 ${
+                    devViewport === "desktop" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"
+                  }`}
+                >
+                  <Monitor className="h-3 w-3" /> Mac
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDevViewport("ipad")}
+                  title="iPad 820px 视图预览"
+                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 ${
+                    devViewport === "ipad" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"
+                  }`}
+                >
+                  <Tablet className="h-3 w-3" /> iPad
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDevViewport("mobile")}
+                  title="手机 390px 视图预览"
+                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 ${
+                    devViewport === "mobile" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"
+                  }`}
+                >
+                  <Smartphone className="h-3 w-3" /> 手机
+                </button>
+              </div>
+            )}
 
             <button
               type="button"
@@ -534,33 +573,78 @@ export const App: React.FC = () => {
               <div className="apple-card h-48 bg-white/80" />
             </div>
           ) : (
-            <>
-              {primaryMod === "pulse" && (
-                <PulseView
-                  pulse={pulse}
-                  pathFilter={pathFilter}
-                  windowHours={windowHours}
-                  gatewaysCount={gateways.length}
-                  isRevalidating={pulseRevalidating}
-                  onChangePathFilter={setPathFilter}
-                  onChangeWindowHours={setWindowHours}
-                  onRefreshPulse={refreshPulseOnly}
-                  onForceCloudSync={() => refreshInventoryOnly(true)}
-                  onNavigateTab={handleNavigateTab}
-                />
+            <div className="space-y-5">
+              {/* 5-Pillar Capability Compass Strip — Instant Orientation Across All Operations */}
+              <CapabilityCompassStrip onNavigateTab={handleNavigateTab} />
+
+              {/* PILLAR 1: Security & Real-Time Posture (Non-Waterfall Segmented Sub-Views) */}
+              {primaryMod === "security_posture" && (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center gap-1.5 rounded-2xl bg-white p-1 border border-black/[0.06] shadow-2xs text-[12px] w-fit">
+                    <button
+                      type="button"
+                      onClick={() => setSecuritySubTab("pulse")}
+                      className={`rounded-xl px-4 py-1.5 font-medium transition ${
+                        securitySubTab === "pulse" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
+                      }`}
+                    >
+                      全景动态拓扑与实时态势
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSecuritySubTab("guardrails")}
+                      className={`rounded-xl px-4 py-1.5 font-medium transition ${
+                        securitySubTab === "guardrails" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
+                      }`}
+                    >
+                      防盗刷熔断告警与 Codex 管控
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSecuritySubTab("local")}
+                      className={`rounded-xl px-4 py-1.5 font-medium transition ${
+                        securitySubTab === "local" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
+                      }`}
+                    >
+                      本机安全体检与配置时间机器
+                    </button>
+                  </div>
+
+                  {securitySubTab === "pulse" && (
+                    <PulseView
+                      pulse={pulse}
+                      pathFilter={pathFilter}
+                      windowHours={windowHours}
+                      gatewaysCount={gateways.length}
+                      isRevalidating={pulseRevalidating}
+                      onChangePathFilter={setPathFilter}
+                      onChangeWindowHours={setWindowHours}
+                      onRefreshPulse={refreshPulseOnly}
+                      onForceCloudSync={() => refreshInventoryOnly(true)}
+                      onNavigateTab={handleNavigateTab}
+                    />
+                  )}
+
+                  {securitySubTab === "guardrails" && (
+                    <FleetAndGuardrailsView
+                      codexFleet={codexFleet}
+                      alertsData={alertsData}
+                      availableModels={availableModels}
+                      onRefresh={refreshCodexAndAlertsOnly}
+                    />
+                  )}
+
+                  {securitySubTab === "local" && <LocalRadarAndVaultView />}
+                </div>
               )}
 
-              {primaryMod === "ledger" && (
-                <LiveLedgerView
-                  entries={ledger.items}
-                  directBuckets={ledger.direct_buckets || []}
-                  pricing={ledger.pricing}
-                  principals={principals}
-                  onRefreshLedger={refreshLedgerAndAlerts}
-                />
+              {/* PILLAR 2: Idempotent LiteLLM / NewAPI Gateway Bootstrapper */}
+              {primaryMod === "gateway_bootstrap" && (
+                <GatewaysBootstrapView gateways={gateways} onRefreshGateways={refreshGatewaysOnly} />
               )}
 
-              {primaryMod === "models" && (
+              {/* PILLAR 3: Models, Quotas & Benchmark / What-If FinOps Arena */}
+              {primaryMod === "models_quota" && (
                 <div className="space-y-4">
                   <div className="inline-flex rounded-2xl bg-white p-1 border border-black/[0.06] shadow-2xs text-[12px]">
                     <button
@@ -570,7 +654,7 @@ export const App: React.FC = () => {
                         modelsSubTab === "studio" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
                       }`}
                     >
-                      模型目录与区域配额
+                      Azure 模型目录与区域配额
                     </button>
                     <button
                       type="button"
@@ -579,7 +663,7 @@ export const App: React.FC = () => {
                         modelsSubTab === "benchmark" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
                       }`}
                     >
-                      TTFT 测速与月费比价
+                      TTFT 测速与 Evaluate 月费沙盘
                     </button>
                   </div>
                   {modelsSubTab === "studio" ? (
@@ -592,83 +676,36 @@ export const App: React.FC = () => {
                       onRefreshInventory={refreshInventoryOnly}
                     />
                   ) : (
-                    <BenchmarkArenaView availableModels={availableModels} />
+                    <BenchmarkArenaView availableModels={availableModels} deployments={pulse.watermarks} />
                   )}
                 </div>
               )}
 
-              {primaryMod === "access_gw" && (
-                <div className="space-y-4">
-                  <div className="inline-flex rounded-2xl bg-white p-1 border border-black/[0.06] shadow-2xs text-[12px]">
-                    <button
-                      type="button"
-                      onClick={() => setAccessSubTab("access")}
-                      className={`rounded-xl px-4 py-1.5 font-medium transition ${
-                        accessSubTab === "access" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
-                      }`}
-                    >
-                      两层权限与密钥治理
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAccessSubTab("gateways")}
-                      className={`rounded-xl px-4 py-1.5 font-medium transition ${
-                        accessSubTab === "gateways" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
-                      }`}
-                    >
-                      LiteLLM / NewAPI 幂等部署舱 ({gateways.length})
-                    </button>
-                  </div>
-                  {accessSubTab === "access" ? (
-                    <AccessAndKeysView
-                      resources={inventory.resources}
-                      principals={principals}
-                      rotations={inventory.recent_rotations}
-                      availableModels={availableModels}
-                      onRefreshInventory={() => refreshInventoryOnly(false)}
-                      onRefreshPrincipals={refreshPrincipalsOnly}
-                    />
-                  ) : (
-                    <GatewaysBootstrapView gateways={gateways} onRefreshGateways={refreshGatewaysOnly} />
-                  )}
-                </div>
+              {/* PILLAR 4: Fine-Grained RBAC, Key Rotation & Subscription-Grouped Model Whitelists */}
+              {primaryMod === "access_keys" && (
+                <AccessAndKeysView
+                  resources={inventory.resources}
+                  principals={principals}
+                  rotations={inventory.recent_rotations}
+                  availableModels={availableModels}
+                  deployments={pulse.watermarks}
+                  onRefreshInventory={() => refreshInventoryOnly(false)}
+                  onRefreshPrincipals={refreshPrincipalsOnly}
+                />
               )}
 
-              {primaryMod === "local_ops" && (
-                <div className="space-y-4">
-                  <div className="inline-flex rounded-2xl bg-white p-1 border border-black/[0.06] shadow-2xs text-[12px]">
-                    <button
-                      type="button"
-                      onClick={() => setLocalSubTab("local")}
-                      className={`rounded-xl px-4 py-1.5 font-medium transition ${
-                        localSubTab === "local" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
-                      }`}
-                    >
-                      本机安全体检与快照回滚
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setLocalSubTab("guardrails")}
-                      className={`rounded-xl px-4 py-1.5 font-medium transition ${
-                        localSubTab === "guardrails" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
-                      }`}
-                    >
-                      Codex 终端无损同步与告警策略
-                    </button>
-                  </div>
-                  {localSubTab === "local" ? (
-                    <LocalRadarAndVaultView />
-                  ) : (
-                    <FleetAndGuardrailsView
-                      codexFleet={codexFleet}
-                      alertsData={alertsData}
-                      availableModels={availableModels}
-                      onRefresh={refreshCodexAndAlertsOnly}
-                    />
-                  )}
-                </div>
+              {/* PILLAR 5: 5D All-in-One 4D Ledger + Key Lifecycle + GitHub Copilot EMEU/ACR Hub */}
+              {primaryMod === "unified_ledger" && (
+                <UnifiedLedgerHubView
+                  principals={principals}
+                  availableSubscriptions={
+                    inventory.accounts?.flatMap((a) => a.discovered_subscriptions) || []
+                  }
+                  onRefreshGlobal={refreshLedgerAndAlerts}
+                />
               )}
 
+              {/* SETTINGS & ARCHITECTURE TRANSPARENCY */}
               {primaryMod === "settings_arch" && (
                 <div className="space-y-4">
                   <div className="inline-flex rounded-2xl bg-white p-1 border border-black/[0.06] shadow-2xs text-[12px]">
@@ -679,7 +716,7 @@ export const App: React.FC = () => {
                         settingsSubTab === "settings" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
                       }`}
                     >
-                      多账号连接池与守护进程
+                      云账号、语音大脑与守护进程
                     </button>
                     <button
                       type="button"
@@ -703,46 +740,10 @@ export const App: React.FC = () => {
                   )}
                 </div>
               )}
-            </>
+            </div>
           )}
         </main>
       </div>
-
-      {/* HITL Dev Viewport Switcher Floating Pill (Only on localhost / ?dev=1) */}
-      {isLocalDevHost && (
-        <div className="fixed bottom-4 right-4 z-40 inline-flex items-center gap-1 rounded-full border border-black/10 bg-white/95 p-1 shadow-lg text-[11px]">
-          <button
-            type="button"
-            onClick={() => setDevViewport("desktop")}
-            title="桌面全宽视图"
-            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 ${
-              devViewport === "desktop" ? "bg-[#1D1D1F] text-white" : "text-[#515154]"
-            }`}
-          >
-            <Monitor className="h-3 w-3" /> Mac
-          </button>
-          <button
-            type="button"
-            onClick={() => setDevViewport("ipad")}
-            title="iPad 820px 视图预览"
-            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 ${
-              devViewport === "ipad" ? "bg-[#1D1D1F] text-white" : "text-[#515154]"
-            }`}
-          >
-            <Tablet className="h-3 w-3" /> iPad
-          </button>
-          <button
-            type="button"
-            onClick={() => setDevViewport("mobile")}
-            title="手机 390px 视图预览"
-            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 ${
-              devViewport === "mobile" ? "bg-[#1D1D1F] text-white" : "text-[#515154]"
-            }`}
-          >
-            <Smartphone className="h-3 w-3" /> 手机
-          </button>
-        </div>
-      )}
     </div>
   );
 };

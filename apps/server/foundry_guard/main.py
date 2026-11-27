@@ -26,6 +26,8 @@ from .az_cli_manager import AzCliManager
 from .benchmark_and_arena import BenchmarkAndFinOpsEngine
 from .crypto_and_redaction import mask_webhook_url, redact_sensitive_text
 from .database import Database, hash_virtual_key, utc_now_iso
+from .github_copilot_governance import GitHubCopilotGovernanceEngine
+from .ledger_and_topology import UnifiedLedgerAndTopologyEngine
 from .local_radar_and_vault import LocalRadarAndConfigVault
 from .multi_account_and_consent import MultiAccountAndConsentEngine
 from .omni_collectors import OmniTelemetryCollector
@@ -46,6 +48,7 @@ from .schemas import (
     DeploymentCreateRequest,
     DeploymentScaleRequest,
     GatewayBootstrapRequest,
+    GitHubCopilotConfigUpdate,
     GovernanceStageUpdateRequest,
     LocalHardenRequest,
     LocalScanRequest,
@@ -74,6 +77,8 @@ class WorkspaceBundle:
     proxy: GovernedInferenceProxy
     benchmark: BenchmarkAndFinOpsEngine
     collector: OmniTelemetryCollector
+    gh_copilot: GitHubCopilotGovernanceEngine
+    ledger_hub: UnifiedLedgerAndTopologyEngine
 
 
 def _build_bundle(db: Database, az_mgr: AzCliManager, local_vault: LocalRadarAndConfigVault, state_dir: Path) -> WorkspaceBundle:
@@ -91,6 +96,8 @@ def _build_bundle(db: Database, az_mgr: AzCliManager, local_vault: LocalRadarAnd
     )
     benchmark = BenchmarkAndFinOpsEngine(db, telemetry, local_vault, token_provider=azure_ctl.get_cognitive_bearer_token)
     collector = OmniTelemetryCollector(db, azure_ctl, telemetry, alerts)
+    gh_copilot = GitHubCopilotGovernanceEngine(db, azure_ctl)
+    ledger_hub = UnifiedLedgerAndTopologyEngine(db, telemetry, azure_ctl, gh_copilot)
     return WorkspaceBundle(
         db=db,
         telemetry=telemetry,
@@ -101,6 +108,8 @@ def _build_bundle(db: Database, az_mgr: AzCliManager, local_vault: LocalRadarAnd
         proxy=proxy,
         benchmark=benchmark,
         collector=collector,
+        gh_copilot=gh_copilot,
+        ledger_hub=ledger_hub,
     )
 
 
@@ -358,6 +367,26 @@ def create_app(db_path: str | None = None) -> FastAPI:
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/v1/settings/az-cli/browser-login")
+    def start_az_browser_login(tenant_id: str = "") -> dict[str, Any]:
+        try:
+            return az_mgr.start_interactive_browser_login(tenant_id=tenant_id)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/github-copilot")
+    def get_github_copilot_governance() -> dict[str, Any]:
+        return ctx().gh_copilot.get_summary(workspace_mode=active_mode["mode"])
+
+    @app.put("/api/v1/github-copilot")
+    def update_github_copilot_governance(req: GitHubCopilotConfigUpdate) -> dict[str, Any]:
+        ctx().gh_copilot.update_config(req)
+        return ctx().gh_copilot.get_summary(workspace_mode=active_mode["mode"])
+
+    @app.get("/api/v1/topology/live")
+    def get_live_architecture_topology(window_hours: int = Query(default=24, ge=1, le=720)) -> dict[str, Any]:
+        return ctx().ledger_hub.get_live_topology(workspace_mode=active_mode["mode"], window_hours=window_hours)
+
     @app.get("/api/v1/system/daemon")
     def get_system_daemon_status() -> dict[str, Any]:
         return ctx().collector.get_daemon_status()
@@ -505,6 +534,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "passive_live_metrics": b.benchmark.get_passive_performance_summary(),
             "recent_runs": runs,
             "default_cost_simulation": default_sim,
+            "scenario_presets": default_sim.get("presets", []),
         }
 
     @app.post("/api/v1/benchmark/run")
@@ -649,8 +679,28 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     "output_tokens": int(dr["output_tokens"]),
                 },
             )
-            direct_buckets.append({**dr, "uncached_input_tokens": u_in, **c_calc})
+            direct_buckets.append({**dr, "uncached_input_tokens": u_in, "cache_write_tokens": 0, **c_calc})
         return {"items": items, "direct_buckets": direct_buckets, "pricing": pricing}
+
+    @app.get("/api/v1/ledger/analytics")
+    def get_ledger_five_dim_analytics(
+        window_hours: int = Query(default=168, ge=1, le=720),
+        include_simulated: bool = True,
+        region: str = "",
+        model_name: str = "",
+    ) -> dict[str, Any]:
+        return ctx().ledger_hub.get_unified_ledger_analytics(
+            window_hours=window_hours,
+            include_simulated=include_simulated,
+            region_filter=region,
+            model_filter=model_name,
+            workspace_mode=active_mode["mode"],
+        )
+
+    @app.post("/api/v1/ledger/cleanup-simulated")
+    @app.delete("/api/v1/ledger/cleanup-simulated")
+    def cleanup_simulated_drill_records() -> dict[str, Any]:
+        return ctx().ledger_hub.cleanup_simulated_drills()
 
     @app.post("/api/v1/telemetry/ingest")
     def ingest_telemetry(req: TelemetryIngestRequest) -> dict[str, Any]:
@@ -1185,8 +1235,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
             **raw_ch,
             "has_teams_webhook": bool(raw_ch.get("teams_webhook_url")),
             "has_sms_webhook": bool(raw_ch.get("sms_webhook_url")),
+            "has_smtp_password": bool(raw_ch.get("smtp_password")),
             "teams_webhook_url": mask_webhook_url(str(raw_ch.get("teams_webhook_url") or "")),
             "sms_webhook_url": mask_webhook_url(str(raw_ch.get("sms_webhook_url") or "")),
+            "smtp_password": "••••••••" if raw_ch.get("smtp_password") else "",
         }
         return {
             "rules": rules,
@@ -1203,9 +1255,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
             merged["teams_webhook_url"] = prev["teams_webhook_url"]
         if "••••" in merged["sms_webhook_url"] and prev.get("sms_webhook_url"):
             merged["sms_webhook_url"] = prev["sms_webhook_url"]
+        if merged["smtp_password"] in ("", "••••••••") and prev.get("smtp_password"):
+            merged["smtp_password"] = prev["smtp_password"]
         ctx().db.set_setting("notification_channels", merged)
         return {
             **merged,
+            "has_smtp_password": bool(merged.get("smtp_password")),
+            "smtp_password": "••••••••" if merged.get("smtp_password") else "",
             "teams_webhook_url": mask_webhook_url(merged["teams_webhook_url"]),
             "sms_webhook_url": mask_webhook_url(merged["sms_webhook_url"]),
         }
@@ -1252,14 +1308,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return {"id": rule_id, **req.model_dump()}
 
     @app.post("/api/v1/alerts/test")
-    def send_test_alert() -> dict[str, Any]:
+    def send_test_alert(channel: str = Query(default="all", pattern="^(all|teams|email|sms)$")) -> dict[str, Any]:
+        selected_channels = ["teams", "sms", "email"] if channel == "all" else [channel]
         return ctx().alerts.dispatch_alert(
             rule_name="Connectivity Verification",
             severity="warning",
-            title="Foundry Guard 多通道告警连通性测试",
-            detail="验证 Microsoft Teams Adaptive Card、短信网关与邮件通道投递状态正常。",
-            principal_email="admin@contoso.com",
-            channels=["teams", "sms", "email"],
+            title=f"Foundry Guard 告警通道连通性测试 ({channel.upper()})",
+            detail="验证 Microsoft Teams Adaptive Card、SMTP 邮件服务与短信网关投递状态。",
+            principal_email="canary-sim@sandbox.local",
+            channels=selected_channels,
             auto_action_taken="connectivity_probe_ok",
             dedup_window_minutes=0,
         )

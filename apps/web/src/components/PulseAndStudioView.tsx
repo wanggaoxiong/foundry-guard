@@ -30,6 +30,7 @@ import type {
 } from "../types/api";
 import { ActionButton, FreshnessBadge, HelpTip, ModuleGuideBanner } from "./ActionPrimitives";
 import { Model4DBreakdownCard, MultiDimensionBreakdownCard, TrendTimeSeriesCard } from "./AnalyticsCharts";
+import { LiveTopologyDiagram } from "./LiveTopologyDiagram";
 
 export const PulseView: React.FC<{
   pulse: PulseSummary;
@@ -318,6 +319,41 @@ export const PulseView: React.FC<{
             </div>
           )}
 
+          {/* Interactive Live End-to-End Architecture & Traffic Topology Diagram */}
+          <LiveTopologyDiagram
+            windowHours={windowHours}
+            activePathFilter={pathFilter}
+            onSelectPath={onChangePathFilter}
+            onNavigateTab={onNavigateTab}
+          />
+
+          {/* Explainable Drill / Local Admin Attribution Notice with 1-Click Purge */}
+          {(pulse.top_callers || []).some(
+            (bp) => bp.principal_email === "canary-sim@sandbox.local" || bp.principal_email === "admin@local.foundry"
+          ) && (
+            <div className="rounded-2xl border border-amber-500/25 bg-amber-50/75 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[12px]">
+              <div className="text-amber-950 space-y-0.5">
+                <div className="font-semibold">
+                  💡 身份来源说明：为何下方归因中会出现 `canary-sim@sandbox.local` 或 `admin@local.foundry`？
+                </div>
+                <div className="text-[11px] text-amber-900/90">
+                  `canary-sim@sandbox.local` 是点击「攻防与探测演练」生成的模拟金丝雀流水；`admin@local.foundry` 是本机默认管理员受控密钥通过 `:8787/v1` 代理转发至云端东美模型的调用身份（并非本机运行模型）。可随时一键清除模拟记录。
+                </div>
+              </div>
+              <ActionButton
+                size="sm"
+                variant="amber"
+                label="一键清理演练流水"
+                busyLabel="清理中..."
+                doneLabel="已清理干净"
+                onClick={async () => {
+                  await apiFetch("/api/v1/ledger/cleanup-simulated", { method: "DELETE" });
+                  await onRefreshPulse();
+                }}
+              />
+            </div>
+          )}
+
           {/* LAYER 1: Interactive 3-Path Command Selector Cards (Single Source of Truth for Path Switching!) */}
           <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
             {pathCards.map((pc) => {
@@ -450,7 +486,7 @@ export const PulseView: React.FC<{
                       />
                     </h3>
                     <p className="text-[12px] text-[#86868B] mt-0.5">
-                      当前窗口活跃部署 <span className="font-mono-tabular font-semibold text-[#1D1D1F]">{activeWatermarks.length}</span> 个 · 共纳管 {pulse.watermarks.length} 个
+                      当前窗口活跃部署 <span className="font-mono-tabular font-semibold text-[#1D1D1F]">{activeWatermarks.length}</span> 个 · 共纳管 {pulse.watermarks.length} 个（分母读取自 Azure 配额上限，分子源自真实流量，零主动压测）
                     </p>
                   </div>
 

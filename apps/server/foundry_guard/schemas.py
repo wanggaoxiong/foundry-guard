@@ -147,7 +147,7 @@ class GatewayBootstrapRequest(BaseModel):
 class CodexFleetConfigUpdate(BaseModel):
     provider_id: str = "foundry-guard"
     provider_name: str = "Azure Foundry (Guard Managed)"
-    model: str = "gpt-5.4"
+    model: str = "gpt-6.2-terra"
     reasoning_effort: Literal["low", "medium", "high"] = "medium"
     base_url: str = "http://127.0.0.1:8787/v1"
     wire_api: Literal["responses", "chat"] = "responses"
@@ -170,6 +170,11 @@ class AlertRuleUpdateRequest(BaseModel):
 class NotificationChannelConfig(BaseModel):
     email_to: str = "secops@contoso.com"
     smtp_host: str = ""
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    smtp_use_tls: bool = True
     sms_to: str = "+8613800138000"
     sms_webhook_url: str = ""
     teams_webhook_url: str = ""
@@ -206,7 +211,7 @@ class VaultRollbackRequest(BaseModel):
 
 
 class BenchmarkRunRequest(BaseModel):
-    target_models: list[str] = Field(default_factory=lambda: ["gpt-6.2-sol", "gpt-5.4", "DeepSeek-V4-Pro"])
+    target_models: list[str] = Field(default_factory=lambda: ["gpt-6.2-terra", "gpt-6.2-sol", "gpt-6.1-luna", "DeepSeek-V4-Pro"])
     prompt_preset: Literal["coding_refactor", "rag_synthesis", "agent_tool_call", "custom"] = "coding_refactor"
     custom_prompt: str = ""
     expected_output_tokens: int = Field(default=320, ge=32, le=4096)
@@ -275,6 +280,19 @@ class TelemetryBusinessEventRequest(BaseModel):
     actor_role: str = "admin"
     entity_id: str = ""
     detail: str = ""
+
+
+class GitHubCopilotConfigUpdate(BaseModel):
+    enabled: bool = False
+    org_or_enterprise: str = ""
+    scope_type: Literal["org", "enterprise"] = "org"
+    auth_mode: Literal["gh_cli", "pat_token"] = "gh_cli"
+    github_token: str = ""
+    plan_tier: Literal["business", "enterprise"] = "enterprise"
+    assigned_seats_override: int = Field(default=0, ge=0, le=100000)
+    azure_acr_subscription_id: str = ""
+    monthly_overage_cap_usd: float = Field(default=500.0, ge=0.0, le=1000000.0)
+
 
 
 

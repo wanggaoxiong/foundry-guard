@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { AlertTriangle, Bell, Copy, Check, Eye, Play, ShieldBan, Sliders, Wrench, X } from "lucide-react";
 import { apiFetch, copyTextSafely, formatNumber, formatUsd } from "../lib/api";
 import type { DirectLedgerBucket, LedgerEntry, Principal } from "../types/api";
-import { ActionButton, HelpTip, ModuleGuideBanner } from "./ActionPrimitives";
+import { ActionButton, HelpTip, MaskedSecretInput, ModuleGuideBanner } from "./ActionPrimitives";
 import { formatBucketClock } from "./AnalyticsCharts";
 
 export const LiveLedgerView: React.FC<{
@@ -428,6 +428,11 @@ export const FleetAndGuardrailsView: React.FC<{
     channels_config: {
       email_to: string;
       smtp_host: string;
+      smtp_port?: number;
+      smtp_user?: string;
+      smtp_password?: string;
+      smtp_from?: string;
+      smtp_use_tls?: boolean;
       sms_to: string;
       sms_webhook_url: string;
       teams_webhook_url: string;
@@ -436,15 +441,33 @@ export const FleetAndGuardrailsView: React.FC<{
   availableModels: string[];
   onRefresh: () => Promise<void>;
 }> = ({ codexFleet, alertsData, availableModels, onRefresh }) => {
-  const [model, setModel] = useState(String(codexFleet.model || "gpt-5.4"));
+  const codexCandidateModels = Array.from(
+    new Set([
+      "gpt-6.2-terra",
+      "gpt-6.2-sol",
+      "gpt-6.2-astra",
+      "gpt-6.1-luna",
+      ...availableModels,
+    ])
+  );
+  const [model, setModel] = useState(
+    String(codexFleet.model && codexFleet.model !== "gpt-5.4" ? codexFleet.model : "gpt-6.2-terra")
+  );
   const [effort, setEffort] = useState(String(codexFleet.reasoning_effort || "medium"));
   const [baseUrl, setBaseUrl] = useState(String(codexFleet.base_url || "http://127.0.0.1:8787/v1"));
   const [wireApi, setWireApi] = useState(String(codexFleet.wire_api || "responses"));
   const [copied, setCopied] = useState(false);
 
   const [emailTo, setEmailTo] = useState(alertsData.channels_config.email_to || "secops@contoso.com");
+  const [smtpHost, setSmtpHost] = useState(alertsData.channels_config.smtp_host || "");
+  const [smtpPort, setSmtpPort] = useState(Number(alertsData.channels_config.smtp_port || 587));
+  const [smtpUser, setSmtpUser] = useState(alertsData.channels_config.smtp_user || "");
+  const [smtpPassword, setSmtpPassword] = useState(alertsData.channels_config.smtp_password || "");
+  const [smtpFrom, setSmtpFrom] = useState(alertsData.channels_config.smtp_from || "");
+  const [smtpUseTls, setSmtpUseTls] = useState(alertsData.channels_config.smtp_use_tls !== false);
   const [smsTo, setSmsTo] = useState(alertsData.channels_config.sms_to || "+8613800138000");
   const [teamsUrl, setTeamsUrl] = useState(alertsData.channels_config.teams_webhook_url || "");
+  const [showSmtpPanel, setShowSmtpPanel] = useState(Boolean(alertsData.channels_config.smtp_host));
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
 
   const saveCodexFleet = async () => {
@@ -465,19 +488,40 @@ export const FleetAndGuardrailsView: React.FC<{
     await onRefresh();
   };
 
-  const saveChannelsAndTest = async () => {
+  const persistAlertChannels = async () => {
     await apiFetch("/api/v1/alerts/channels", {
       method: "PUT",
       body: JSON.stringify({
         email_to: emailTo,
-        smtp_host: alertsData.channels_config.smtp_host || "",
+        smtp_host: smtpHost,
+        smtp_port: smtpPort,
+        smtp_user: smtpUser,
+        smtp_password: smtpPassword,
+        smtp_from: smtpFrom || smtpUser || "foundry-guard@contoso.com",
+        smtp_use_tls: smtpUseTls,
         sms_to: smsTo,
         sms_webhook_url: alertsData.channels_config.sms_webhook_url || "",
         teams_webhook_url: teamsUrl,
       }),
     });
-    await apiFetch("/api/v1/alerts/test", { method: "POST" });
-    setSavedMsg("已保存通知通道并成功触发 Email + 短信 + Teams 连通性测试告警！");
+  };
+
+  const saveChannelsOnly = async () => {
+    await persistAlertChannels();
+    setSavedMsg("告警通知通道（Teams Webhook / SMTP 加密凭据 / 短信）已加密保存至信封保险库！");
+    await onRefresh();
+  };
+
+  const testChannelDelivery = async (channel: "all" | "teams" | "email") => {
+    await persistAlertChannels();
+    await apiFetch(`/api/v1/alerts/test?channel=${channel}`, { method: "POST" });
+    setSavedMsg(
+      channel === "teams"
+        ? "已保存并向 Microsoft Teams Webhook 投递 Adaptive Card 测试卡片！"
+        : channel === "email"
+        ? "已保存并通过 SMTP 通道发送测试告警邮件（未填 SMTP Host 时记入本地审计流水）！"
+        : "已保存并触发 Teams + 邮件 + 短信全通道连通性测试告警！"
+    );
     await onRefresh();
   };
 
@@ -574,15 +618,26 @@ wire_api = "${wireApi}"`;
             </span>
           </div>
 
+          {/* Explicit Plain-Chinese Explainer: Direct Mode vs :8787 Managed Gateway */}
+          <div className="rounded-2xl border border-[#0071E3]/15 bg-[#0071E3]/[0.04] p-3.5 text-[11.5px] text-[#515154] space-y-1.5">
+            <div className="font-semibold text-[#1D1D1F]">💡 什么时候需要修改 Codex 配置？`:8787/v1` 是什么？</div>
+            <div>
+              • <strong>个人单兵开发（无需改配置）</strong>：如果你本机 Codex 已直连 Azure Foundry，保持原样即可，平台会通过<strong>路径 1（Azure Monitor 旁路）</strong>自动统计消耗，绝不改动你的 `~/.codex/config.toml`。
+            </div>
+            <div>
+              • <strong>团队多成员受控分发（推荐走网关）</strong>：`http://127.0.0.1:8787/v1` 是本平台内置的<strong>受控反向代理入口</strong>（并非本机运行的大模型，底层转发至你授权的东美/东美2 Azure Foundry）。当部署在团队服务器时，将 `127.0.0.1` 换为内网服务器 IP 下发，即可实现<strong>员工零真 Key、逐人日限额与异常 IP 10ms 断流</strong>。
+            </div>
+          </div>
+
           <div className="grid grid-cols-2 gap-3 text-[13px]">
             <div>
-              <label className="block text-[11px] text-[#86868B] mb-1">默认模型部署</label>
+              <label className="block text-[11px] text-[#86868B] mb-1">默认模型部署（优先新一代 6.2 系列）</label>
               <select
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
                 className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2"
               >
-                {availableModels.map((m) => (
+                {codexCandidateModels.map((m) => (
                   <option key={m} value={m}>{m}</option>
                 ))}
               </select>
@@ -729,26 +784,133 @@ wire_api = "${wireApi}"`;
                 className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 font-mono-tabular"
               />
             </div>
-            <div className="sm:col-span-2">
-              <label className="block text-[11px] text-[#86868B] mb-1">Microsoft Teams Incoming Webhook URL (选填)</label>
+            <div className="sm:col-span-2 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <label className="block text-[11px] text-[#86868B]">
+                  Microsoft Teams Incoming Webhook URL（填入后即刻真实推送 Adaptive Card）
+                </label>
+                <HelpTip
+                  term="如何获取 Teams Webhook？"
+                  what="在 Microsoft Teams 目标频道右上角点击「... → Workflows / 连接器 → 当收到 Webhook 请求时发布到频道」，复制生成的 HTTPS URL 粘贴至此处即可，无需额外装插件。"
+                />
+              </div>
               <input
-                placeholder="https://contoso.webhook.office.com/webhookb2/..."
+                placeholder="https://contoso.webhook.office.com/webhookb2/... 或 Power Automate Webhook URL"
                 value={teamsUrl}
                 onChange={(e) => setTeamsUrl(e.target.value)}
                 className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 font-mono-tabular"
               />
             </div>
+
+            {/* Expandable Full Enterprise SMTP Server Config */}
+            <div className="sm:col-span-2 rounded-2xl border border-black/[0.07] bg-[#F5F5F7]/55 p-3.5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="text-[12px] font-semibold text-[#1D1D1F]">
+                    企业邮件发信服务器配置 (SMTP / Office 365 / SendGrid)
+                  </div>
+                  <div className="text-[10.5px] text-[#86868B]">
+                    密码使用 AES-GCM 派生的 EnvelopeCipher 信封加密落盘，未配置时邮件告警仅写入下方本地审计流水
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowSmtpPanel((v) => !v)}
+                  className="rounded-full bg-white border border-black/10 px-3 py-1 text-[11px] font-medium text-[#0071E3]"
+                >
+                  {showSmtpPanel ? "收起 SMTP 参数" : "展开配置 SMTP"}
+                </button>
+              </div>
+
+              {showSmtpPanel && (
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 pt-1 text-[12px]">
+                  <div>
+                    <label className="block text-[10.5px] text-[#86868B] mb-1">SMTP 服务器主机 (Host)</label>
+                    <input
+                      placeholder="smtp.office365.com"
+                      value={smtpHost}
+                      onChange={(e) => setSmtpHost(e.target.value)}
+                      className="w-full rounded-xl border border-black/10 bg-white px-3 py-1.5 font-mono-tabular"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[10.5px] text-[#86868B] mb-1">端口 (Port)</label>
+                      <input
+                        type="number"
+                        value={smtpPort}
+                        onChange={(e) => setSmtpPort(Number(e.target.value) || 587)}
+                        className="w-full rounded-xl border border-black/10 bg-white px-3 py-1.5 font-mono-tabular"
+                      />
+                    </div>
+                    <div className="flex items-end pb-1.5">
+                      <label className="flex items-center gap-1.5 text-[11px] text-[#515154] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={smtpUseTls}
+                          onChange={(e) => setSmtpUseTls(e.target.checked)}
+                        />
+                        <span>启用 STARTTLS</span>
+                      </label>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[10.5px] text-[#86868B] mb-1">SMTP 登录账号 (Username)</label>
+                    <input
+                      placeholder="secops-bot@contoso.com"
+                      value={smtpUser}
+                      onChange={(e) => setSmtpUser(e.target.value)}
+                      className="w-full rounded-xl border border-black/10 bg-white px-3 py-1.5 font-mono-tabular"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10.5px] text-[#86868B] mb-1">发件人显示邮箱 (From)</label>
+                    <input
+                      placeholder="foundry-guard@contoso.com"
+                      value={smtpFrom}
+                      onChange={(e) => setSmtpFrom(e.target.value)}
+                      className="w-full rounded-xl border border-black/10 bg-white px-3 py-1.5 font-mono-tabular"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-[10.5px] text-[#86868B] mb-1">SMTP 应用专用密码 / API Key（信封加密保存）</label>
+                    <MaskedSecretInput
+                      value={smtpPassword}
+                      onChange={setSmtpPassword}
+                      placeholder="输入 SMTP 授权码或留空保持已存密文"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
 
-          <ActionButton
-            size="full"
-            variant="blue"
-            label="保存告警通道并发送全渠道测试通知"
-            busyLabel="正在投递测试卡片..."
-            doneLabel="测试告警已投递"
-            actionHint="保存接收人配置，并立即生成一条 Teams Adaptive Card + 短信 + 邮件测试流水"
-            onClick={saveChannelsAndTest}
-          />
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <ActionButton
+              size="full"
+              variant="secondary"
+              label="保存通道配置"
+              busyLabel="加密保存中..."
+              doneLabel="配置已保存"
+              onClick={saveChannelsOnly}
+            />
+            <ActionButton
+              size="full"
+              variant="blue"
+              label="试投 Teams 卡片"
+              busyLabel="推送 Teams..."
+              doneLabel="Teams 已投递"
+              onClick={() => testChannelDelivery("teams")}
+            />
+            <ActionButton
+              size="full"
+              variant="primary"
+              label="试投邮件 / 全渠道"
+              busyLabel="投递告警中..."
+              doneLabel="测试告警已发"
+              onClick={() => testChannelDelivery("email")}
+            />
+          </div>
 
           <div className="divide-y divide-black/[0.05] pt-1">
             {alertsData.rules.map((r) => (

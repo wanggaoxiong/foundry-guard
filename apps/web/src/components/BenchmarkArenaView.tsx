@@ -1,11 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Calculator, Gauge, Play, Sparkles, Zap } from "lucide-react";
 import { apiFetch, formatNumber, formatUsd } from "../lib/api";
+import type { FinopsScenarioPreset, Watermark } from "../types/api";
 import { ActionButton, HelpTip, ModuleGuideBanner } from "./ActionPrimitives";
 
 interface BenchmarkResultRow {
   model_name: string;
   region: string;
+  resource_name?: string;
+  subscription_name?: string;
   ttft_ms: number;
   e2e_latency_ms: number;
   output_tps: number;
@@ -31,14 +34,58 @@ interface CostComparisonRow {
   required_peak_tpm: number;
 }
 
+const DEFAULT_SCENARIO_PRESETS: FinopsScenarioPreset[] = [
+  {
+    id: "codex_team",
+    label: "研发团队 Codex / IDE 编程",
+    subtitle: "30人团队 · 长代码上下文 + 75% Prompt 缓存复用",
+    daily_requests: 3600,
+    avg_input_tokens: 18000,
+    cache_hit_ratio: 0.75,
+    avg_output_tokens: 900,
+  },
+  {
+    id: "enterprise_rag",
+    label: "企业知识库 RAG 问答",
+    subtitle: "高频检索增强 · 12K 上下文 + 65% 系统提示与文档前缀缓存",
+    daily_requests: 12000,
+    avg_input_tokens: 12000,
+    cache_hit_ratio: 0.65,
+    avg_output_tokens: 650,
+  },
+  {
+    id: "agent_workflow",
+    label: "多步 Agent 深度推理",
+    subtitle: "复杂工具编排 · 28K 多轮状态累积 + 80% 前缀命中",
+    daily_requests: 2000,
+    avg_input_tokens: 28000,
+    cache_hit_ratio: 0.8,
+    avg_output_tokens: 1800,
+  },
+  {
+    id: "doc_batch",
+    label: "批量单据 / 财报提取",
+    subtitle: "每次独立文档 · 缓存命中率低 (15%) · 适合高性价比模型",
+    daily_requests: 8000,
+    avg_input_tokens: 9000,
+    cache_hit_ratio: 0.15,
+    avg_output_tokens: 500,
+  },
+];
+
 export const BenchmarkArenaView: React.FC<{
   availableModels: string[];
-}> = ({ availableModels }) => {
+  deployments?: Watermark[];
+}> = ({ availableModels, deployments = [] }) => {
   const [selectedModels, setSelectedModels] = useState<string[]>(() => {
-    const defaults = ["gpt-6.2-sol", "gpt-5.4", "gpt-5.4-mini", "DeepSeek-V4-Pro"];
-    const matched = defaults.filter((m) => availableModels.includes(m));
-    return matched.length >= 2 ? matched : availableModels.slice(0, 4);
+    const preferred = ["gpt-6.2-terra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-luna", "gpt-5.4"];
+    const pool = Array.from(new Set([...availableModels, "gpt-6.2-terra", "gpt-6.1-luna"]));
+    const matched = preferred.filter((m) => pool.includes(m));
+    return matched.length >= 2 ? matched.slice(0, 4) : pool.slice(0, 4);
   });
+  const [showCatalogRefs, setShowCatalogRefs] = useState(true);
+  const [activeScenarioId, setActiveScenarioId] = useState<string>("custom");
+  const [scenarioPresets, setScenarioPresets] = useState<FinopsScenarioPreset[]>(DEFAULT_SCENARIO_PRESETS);
   const [preset, setPreset] = useState<"coding_refactor" | "rag_synthesis" | "agent_tool_call">("coding_refactor");
   const [expectedOut, setExpectedOut] = useState(320);
   const [liveProbe, setLiveProbe] = useState(false);
@@ -70,11 +117,15 @@ export const BenchmarkArenaView: React.FC<{
         passive_live_metrics: typeof passiveMetrics;
         recent_runs: Array<{ probe_mode: string; results: BenchmarkResultRow[] }>;
         default_cost_simulation: { comparisons: CostComparisonRow[] };
+        scenario_presets?: FinopsScenarioPreset[];
       }>("/api/v1/benchmark/overview");
       setPassiveMetrics(ov.passive_live_metrics);
       if (ov.recent_runs.length > 0) {
         setBenchResults(ov.recent_runs[0].results);
         setProbeModeUsed(ov.recent_runs[0].probe_mode);
+      }
+      if (ov.scenario_presets && ov.scenario_presets.length > 0) {
+        setScenarioPresets(ov.scenario_presets);
       }
       setCostRows(ov.default_cost_simulation.comparisons);
     })();
@@ -126,7 +177,32 @@ export const BenchmarkArenaView: React.FC<{
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dailyReqs, avgInputTok, cacheHitPct, avgOutputTok]);
 
-  const candidatePool = Array.from(new Set([...availableModels, "local:foundry-local"]));
+  const deployedModelMap = new Map<string, Watermark[]>();
+  for (const d of deployments) {
+    const key = d.model_name || d.deployment_name;
+    const arr = deployedModelMap.get(key) || [];
+    arr.push(d);
+    deployedModelMap.set(key, arr);
+  }
+  const deployedCandidates = Array.from(deployedModelMap.keys());
+  const catalogReferenceCandidates = [
+    "gpt-6.2-terra",
+    "gpt-6.1-terra",
+    "gpt-6.1-luna",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "DeepSeek-V4-Pro",
+    "local:foundry-local",
+  ].filter((m) => !deployedModelMap.has(m));
+  const fallbackPool = deployedCandidates.length > 0 ? deployedCandidates : availableModels;
+
+  const applyScenarioPreset = (sp: FinopsScenarioPreset) => {
+    setActiveScenarioId(sp.id);
+    setDailyReqs(sp.daily_requests);
+    setAvgInputTok(sp.avg_input_tokens);
+    setCacheHitPct(Math.round(sp.cache_hit_ratio * 100));
+    setAvgOutputTok(sp.avg_output_tokens);
+  };
 
   return (
     <div className="space-y-6">
@@ -175,23 +251,89 @@ export const BenchmarkArenaView: React.FC<{
           />
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          {candidatePool.slice(0, 14).map((m) => {
-            const active = selectedModels.includes(m);
-            return (
-              <button
-                key={m}
-                type="button"
-                onClick={() => toggleCandidate(m)}
-                className={`rounded-full px-3 py-1 text-[11px] font-mono-tabular transition ${
-                  active ? "bg-[#1D1D1F] text-white" : "bg-[#F5F5F7] text-[#515154] hover:bg-black/10"
-                }`}
-              >
-                {active ? "✓ " : "+ "}
-                {m}
-              </button>
-            );
-          })}
+        <div className="space-y-2.5 rounded-2xl border border-black/[0.06] bg-[#F5F5F7]/60 p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold text-[#1D1D1F]">
+              ① 你当前订阅已部署的 Azure Foundry 模型（标注精确资源与区域归属）
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowCatalogRefs((v) => !v)}
+              className="text-[11px] font-medium text-[#0071E3] hover:underline"
+            >
+              {showCatalogRefs ? "收起平台新一代参考模型池" : "+ 展开新一代参考模型池 (gpt-6.2-terra / luna 6.1 等)"}
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {fallbackPool.slice(0, 14).map((m) => {
+              const active = selectedModels.includes(m);
+              const deps = deployedModelMap.get(m) || [];
+              const tag =
+                deps.length > 0
+                  ? `${deps[0].resource_name} · ${deps[0].region}${deps.length > 1 ? ` +${deps.length - 1}` : ""}`
+                  : "当前订阅已授权";
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => toggleCandidate(m)}
+                  title={
+                    deps.length > 0
+                      ? deps.map((d) => `${d.subscription_name || d.subscription_id || "Azure"} / ${d.resource_name} (${d.region})`).join(" | ")
+                      : m
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-mono-tabular transition ${
+                    active ? "bg-[#1D1D1F] text-white shadow-2xs" : "bg-white border border-black/10 text-[#1D1D1F] hover:bg-black/[0.04]"
+                  }`}
+                >
+                  <span>
+                    {active ? "✓ " : "+ "}
+                    {m}
+                  </span>
+                  <span
+                    className={`rounded-full px-1.5 py-0.2 text-[9.5px] font-sans ${
+                      active ? "bg-white/15 text-white/90" : "bg-[#0071E3]/10 text-[#0071E3]"
+                    }`}
+                  >
+                    {tag}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {showCatalogRefs && catalogReferenceCandidates.length > 0 && (
+            <div className="pt-2 border-t border-black/[0.06] space-y-1.5">
+              <div className="text-[10.5px] text-[#86868B]">
+                ② 平台内置新一代旗舰与本机零成本参考基准（尚未在当前订阅部署，可用于架构选型与单价沙盘横向对比）：
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {catalogReferenceCandidates.map((m) => {
+                  const active = selectedModels.includes(m);
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => toggleCandidate(m)}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-mono-tabular transition ${
+                        active
+                          ? "bg-[#0071E3] text-white"
+                          : "border border-dashed border-black/15 bg-white/80 text-[#515154] hover:bg-white"
+                      }`}
+                    >
+                      <span>
+                        {active ? "✓ " : "+ "}
+                        {m}
+                      </span>
+                      <span className={`text-[9.5px] font-sans ${active ? "text-white/85" : "text-[#86868B]"}`}>
+                        {m.startsWith("local:") ? "本机折算基准" : "目录参考"}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 pt-1 text-[12px]">
@@ -253,11 +395,15 @@ export const BenchmarkArenaView: React.FC<{
                 {benchResults.map((r, i) => (
                   <tr key={r.model_name}>
                     <td className="py-3 font-sans font-semibold text-[#1D1D1F]">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         {i === 0 && <Sparkles className="h-3.5 w-3.5 text-[#0071E3]" />}
                         <span>{r.model_name}</span>
                         <span className="rounded bg-[#F5F5F7] px-1.5 py-0.5 text-[10px] font-mono-tabular text-[#515154]">
-                          {r.region}
+                          {r.resource_name && r.resource_name !== "catalog-reference" && r.resource_name !== "local-machine"
+                            ? `${r.resource_name} (${r.region})`
+                            : r.region === "local-device"
+                            ? "本机离线参考"
+                            : `目录基准 (${r.region})`}
                         </span>
                       </div>
                     </td>
@@ -323,9 +469,39 @@ export const BenchmarkArenaView: React.FC<{
                   basis="月费用 = 日调用量 × 30天 × (未命中输入×输入价 + 缓存读×折扣价 + 5%缓存构建写 + 输出×输出价)"
                 />
               </h3>
-              <p className="text-[12px] text-[#86868B]">拖动滑块设定你的团队真实业务规模，下方费用对比表将实时重算</p>
+              <p className="text-[12px] text-[#86868B]">支持一键套用 Azure Evaluate 典型行业负载模板，也可自由拖动滑块实时重算月账单</p>
             </div>
           </div>
+        </div>
+
+        {/* Azure Evaluate-style One-Click Scenario Presets */}
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+          {scenarioPresets.map((sp) => {
+            const active = activeScenarioId === sp.id;
+            return (
+              <button
+                key={sp.id}
+                type="button"
+                onClick={() => applyScenarioPreset(sp)}
+                className={`rounded-2xl border p-3 text-left transition ${
+                  active
+                    ? "border-[#0071E3] bg-[#0071E3]/[0.06] ring-1 ring-[#0071E3]/25"
+                    : "border-black/[0.07] bg-white hover:border-black/20"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[12px] font-semibold text-[#1D1D1F]">{sp.label}</span>
+                  <span className="rounded-full bg-[#F5F5F7] px-2 py-0.5 text-[10px] font-mono-tabular text-[#515154]">
+                    {Math.round(sp.cache_hit_ratio * 100)}% 缓存
+                  </span>
+                </div>
+                <div className="mt-1 text-[10.5px] text-[#86868B] line-clamp-2">{sp.subtitle}</div>
+                <div className="mt-1.5 text-[10px] font-mono-tabular text-[#515154]">
+                  {sp.daily_requests.toLocaleString()} 次/日 · 入 {(sp.avg_input_tokens / 1000).toFixed(0)}K / 出 {sp.avg_output_tokens}
+                </div>
+              </button>
+            );
+          })}
         </div>
 
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4 rounded-2xl bg-[#F5F5F7]/75 p-4 text-[12px]">
@@ -334,28 +510,28 @@ export const BenchmarkArenaView: React.FC<{
               <span className="text-[#515154]">日均请求次数</span>
               <span className="font-mono-tabular font-semibold">{dailyReqs.toLocaleString()} 次/天</span>
             </div>
-            <input type="range" min={100} max={50000} step={100} value={dailyReqs} onChange={(e) => setDailyReqs(Number(e.target.value))} className="w-full accent-[#1D1D1F]" />
+            <input type="range" min={100} max={50000} step={100} value={dailyReqs} onChange={(e) => { setActiveScenarioId("custom"); setDailyReqs(Number(e.target.value)); }} className="w-full accent-[#1D1D1F]" />
           </div>
           <div>
             <div className="flex justify-between mb-1">
               <span className="text-[#515154]">单次平均输入上下文</span>
               <span className="font-mono-tabular font-semibold">{formatNumber(avgInputTok)} tok</span>
             </div>
-            <input type="range" min={1000} max={64000} step={1000} value={avgInputTok} onChange={(e) => setAvgInputTok(Number(e.target.value))} className="w-full accent-[#1D1D1F]" />
+            <input type="range" min={1000} max={64000} step={1000} value={avgInputTok} onChange={(e) => { setActiveScenarioId("custom"); setAvgInputTok(Number(e.target.value)); }} className="w-full accent-[#1D1D1F]" />
           </div>
           <div>
             <div className="flex justify-between mb-1">
               <span className="text-[#515154]">Prompt 缓存命中率</span>
               <span className="font-mono-tabular font-semibold text-indigo-600">{cacheHitPct}%</span>
             </div>
-            <input type="range" min={0} max={90} step={5} value={cacheHitPct} onChange={(e) => setCacheHitPct(Number(e.target.value))} className="w-full accent-indigo-600" />
+            <input type="range" min={0} max={90} step={5} value={cacheHitPct} onChange={(e) => { setActiveScenarioId("custom"); setCacheHitPct(Number(e.target.value)); }} className="w-full accent-indigo-600" />
           </div>
           <div>
             <div className="flex justify-between mb-1">
               <span className="text-[#515154]">单次平均输出长度</span>
               <span className="font-mono-tabular font-semibold">{formatNumber(avgOutputTok)} tok</span>
             </div>
-            <input type="range" min={100} max={8000} step={100} value={avgOutputTok} onChange={(e) => setAvgOutputTok(Number(e.target.value))} className="w-full accent-[#1D1D1F]" />
+            <input type="range" min={100} max={8000} step={100} value={avgOutputTok} onChange={(e) => { setActiveScenarioId("custom"); setAvgOutputTok(Number(e.target.value)); }} className="w-full accent-[#1D1D1F]" />
           </div>
         </div>
 
@@ -376,10 +552,18 @@ export const BenchmarkArenaView: React.FC<{
               {costRows.slice(0, 12).map((row) => (
                 <tr key={row.model_name} className={row.tier === "local_edge" ? "bg-emerald-50/40" : ""}>
                   <td className="py-2.5 font-sans font-medium text-[#1D1D1F]">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <span>{row.model_name}</span>
-                      {row.is_deployed && (
-                        <span className="rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[10px] text-[#0071E3]">已就绪</span>
+                      {row.tier === "local_edge" ? (
+                        row.is_deployed ? (
+                          <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] text-emerald-700">本机运行中</span>
+                        ) : (
+                          <span className="rounded-full bg-black/[0.06] px-2 py-0.5 text-[10px] text-[#86868B]">本机未运行 · 省费对比参考</span>
+                        )
+                      ) : row.is_deployed ? (
+                        <span className="rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[10px] text-[#0071E3]">当前订阅已部署</span>
+                      ) : (
+                        <span className="rounded-full bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-800">目录参考单价</span>
                       )}
                     </div>
                   </td>

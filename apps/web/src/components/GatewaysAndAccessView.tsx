@@ -17,7 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { apiFetch, copyTextSafely, formatUsd } from "../lib/api";
-import type { FoundryResource, Principal, SecurityMode } from "../types/api";
+import type { FoundryResource, Principal, SecurityMode, Watermark } from "../types/api";
 import { ActionButton, HelpTip, MaskedSecretInput, ModuleGuideBanner, UndoToastBar } from "./ActionPrimitives";
 
 interface GatewayNode {
@@ -468,9 +468,10 @@ export const AccessAndKeysView: React.FC<{
     steps: Array<{ step: number; name: string; detail: string }>;
   }>;
   availableModels: string[];
+  deployments?: Watermark[];
   onRefreshInventory: () => Promise<void>;
   onRefreshPrincipals: () => Promise<void>;
-}> = ({ resources, principals, rotations, availableModels, onRefreshInventory, onRefreshPrincipals }) => {
+}> = ({ resources, principals, rotations, availableModels, deployments = [], onRefreshInventory, onRefreshPrincipals }) => {
   const [newEmail, setNewEmail] = useState("");
   const [newName, setNewName] = useState("");
   const [newTeam, setNewTeam] = useState("AI Product");
@@ -546,6 +547,76 @@ export const AccessAndKeysView: React.FC<{
     });
     await onRefreshPrincipals();
   };
+
+  const toggleResourceGroupModels = async (p: Principal, groupModels: string[]) => {
+    const base = p.allowed_models.includes("*") ? [...availableModels] : [...p.allowed_models];
+    const allGranted = groupModels.every((m) => base.includes(m));
+    const nextModels = allGranted
+      ? base.filter((m) => !groupModels.includes(m))
+      : Array.from(new Set([...base, ...groupModels]));
+    await apiFetch(`/api/v1/principals/${p.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ allowed_models: nextModels.length > 0 ? nextModels : groupModels.slice(0, 1) }),
+    });
+    await onRefreshPrincipals();
+  };
+
+  // Group models by Subscription -> Foundry Resource Endpoint
+  const groupedDeployments = (() => {
+    const map = new Map<
+      string,
+      {
+        groupKey: string;
+        subscriptionLabel: string;
+        resourceName: string;
+        region: string;
+        endpoint: string;
+        models: string[];
+      }
+    >();
+    for (const r of resources) {
+      map.set(r.name, {
+        groupKey: r.name,
+        subscriptionLabel: r.subscription_name || r.subscription_id || "Azure Subscription",
+        resourceName: r.name,
+        region: r.region,
+        endpoint: r.endpoint,
+        models: [],
+      });
+    }
+    for (const d of deployments) {
+      const mName = d.model_name || d.deployment_name;
+      const rKey = d.resource_name || "default";
+      if (!map.has(rKey)) {
+        map.set(rKey, {
+          groupKey: rKey,
+          subscriptionLabel: d.subscription_name || d.subscription_id || "Azure Subscription",
+          resourceName: rKey,
+          region: d.region,
+          endpoint: d.endpoint || "",
+          models: [],
+        });
+      }
+      const bucket = map.get(rKey)!;
+      if (!bucket.models.includes(mName)) {
+        bucket.models.push(mName);
+      }
+    }
+    const groups = Array.from(map.values()).filter((g) => g.models.length > 0);
+    const covered = new Set(groups.flatMap((g) => g.models));
+    const ungrouped = availableModels.filter((m) => !covered.has(m));
+    if (ungrouped.length > 0) {
+      groups.push({
+        groupKey: "__catalog__",
+        subscriptionLabel: "平台标准目录 / 跨资源通用",
+        resourceName: "通用模型路由池",
+        region: "multi-region",
+        endpoint: "",
+        models: ungrouped,
+      });
+    }
+    return groups;
+  })();
 
   const toggleFreeze = async (p: Principal) => {
     const prevStatus = p.status;
@@ -675,11 +746,45 @@ export const AccessAndKeysView: React.FC<{
                   <div className="flex items-start justify-between gap-2">
                     <div>
                       <div className="text-[14px] font-semibold text-[#1D1D1F]">{r.name}</div>
-                      <div className="text-[11px] font-mono-tabular text-[#86868B]">Region: {r.region} · RG: {r.resource_group}</div>
+                      <div className="text-[11px] font-mono-tabular text-[#86868B]">
+                        {r.subscription_name ? `${r.subscription_name} · ` : ""}Region: {r.region} · RG: {r.resource_group}
+                      </div>
+                      <div className="mt-0.5 text-[10px] font-mono-tabular text-[#86868B] truncate max-w-[260px]" title={r.endpoint}>
+                        {r.endpoint}
+                      </div>
                     </div>
                     <span className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${st.badgeBg}`}>
                       {st.badgeText}
                     </span>
+                  </div>
+
+                  {/* Active Client Tools Footprint Sniffer */}
+                  <div className="rounded-xl bg-[#F5F5F7]/85 px-3 py-2 text-[10.5px]">
+                    <div className="flex items-center justify-between text-[#86868B]">
+                      <span>当前活跃接入工具感知</span>
+                      <HelpTip
+                        term="资源活跃调用方感知"
+                        what="只读比对本机 ~/.codex、~/.claude 配置指向的 Endpoint、真实网关请求客户端及 Azure Monitor 直连指标，识别哪些工具正在消费该 Foundry 资源。"
+                        tip="注：企业 EMEU GitHub Copilot 走 GitHub SaaS 官方通道而非此处 Foundry Endpoint，请在「全链路一本账 → GitHub Copilot 与 ACR 专账」查看。"
+                      />
+                    </div>
+                    <div className="mt-1 flex flex-wrap gap-1">
+                      {(r.active_client_tools && r.active_client_tools.length > 0
+                        ? r.active_client_tools
+                        : ["暂未捕获客户端配置或真实请求"]
+                      ).map((toolLabel) => (
+                        <span
+                          key={toolLabel}
+                          className={`rounded-md px-2 py-0.5 text-[10px] font-medium ${
+                            r.active_client_tools && r.active_client_tools.length > 0
+                              ? "bg-[#0071E3]/10 text-[#0071E3]"
+                              : "bg-black/[0.04] text-[#86868B]"
+                          }`}
+                        >
+                          {toolLabel}
+                        </span>
+                      ))}
+                    </div>
                   </div>
 
                   {/* Mode Switcher Tabs */}
@@ -948,41 +1053,78 @@ export const AccessAndKeysView: React.FC<{
                   />
                 </div>
 
-                <div className="mt-3 flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] text-[#86868B] mr-1">已授权模型白名单：</span>
-                  <button
-                    type="button"
-                    onClick={() => void toggleWildcardAllModels(p)}
-                    className={`rounded-full px-3 py-0.5 text-[11px] font-medium transition ${
-                      hasWildcard
-                        ? "bg-emerald-600 text-white shadow-2xs"
-                        : "border border-dashed border-black/15 text-[#515154] hover:bg-[#F5F5F7]"
-                    }`}
-                    title="点击在「全模型通配权限 (*)」与「按单模型精细勾选」之间切换"
-                  >
-                    {hasWildcard ? "✓ 全部模型通配权限 (All Models *)" : "切换为全模型权限 (*)"}
-                  </button>
+                <div className="mt-3 space-y-2.5 border-t border-black/[0.05] pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-[#1D1D1F]">
+                      精细化模型权限矩阵（按「订阅 ──▶ Foundry 资源 Endpoint」分组管理）：
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void toggleWildcardAllModels(p)}
+                      className={`rounded-full px-3 py-0.5 text-[11px] font-medium transition ${
+                        hasWildcard
+                          ? "bg-emerald-600 text-white shadow-2xs"
+                          : "border border-dashed border-black/15 text-[#515154] hover:bg-[#F5F5F7]"
+                      }`}
+                      title="点击在「全模型通配权限 (*)」与「按订阅/资源精细勾选」之间切换"
+                    >
+                      {hasWildcard ? "✓ 全部资源全模型通配 (*) — 点击改为精细勾选" : "一键授予全资源通配权限 (*)"}
+                    </button>
+                  </div>
 
-                  {availableModels.map((m) => {
-                    const granted = hasWildcard || p.allowed_models.includes(m);
-                    return (
-                      <button
-                        key={m}
-                        type="button"
-                        onClick={() => void togglePrincipalModel(p, m)}
-                        className={`rounded-full px-2.5 py-0.5 text-[11px] font-mono-tabular transition ${
-                          hasWildcard
-                            ? "bg-emerald-500/12 text-emerald-800 border border-emerald-500/20"
-                            : granted
-                            ? "bg-[#1D1D1F] text-white"
-                            : "bg-[#F5F5F7] text-[#86868B] hover:bg-black/10"
-                        }`}
-                      >
-                        {granted ? "✓ " : "+ "}
-                        {m}
-                      </button>
-                    );
-                  })}
+                  <div className="grid grid-cols-1 gap-2 lg:grid-cols-2">
+                    {groupedDeployments.map((grp) => {
+                      const allGroupGranted = hasWildcard || grp.models.every((m) => p.allowed_models.includes(m));
+                      return (
+                        <div
+                          key={grp.groupKey}
+                          className="rounded-xl border border-black/[0.06] bg-[#F5F5F7]/55 p-2.5 space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                            <div className="truncate">
+                              <span className="font-semibold text-[#1D1D1F]">{grp.resourceName}</span>
+                              <span className="text-[#86868B] font-mono-tabular">
+                                {" "}
+                                · {grp.region} · {grp.subscriptionLabel}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void toggleResourceGroupModels(p, grp.models)}
+                              className="shrink-0 text-[10px] font-medium text-[#0071E3] hover:underline"
+                            >
+                              {allGroupGranted ? "取消本组" : "整组授权"}
+                            </button>
+                          </div>
+                          {grp.endpoint && (
+                            <div className="text-[9.5px] font-mono-tabular text-[#86868B] truncate">{grp.endpoint}</div>
+                          )}
+                          <div className="flex flex-wrap gap-1.5 pt-0.5">
+                            {grp.models.map((m) => {
+                              const granted = hasWildcard || p.allowed_models.includes(m);
+                              return (
+                                <button
+                                  key={`${grp.groupKey}-${m}`}
+                                  type="button"
+                                  onClick={() => void togglePrincipalModel(p, m)}
+                                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-mono-tabular transition ${
+                                    hasWildcard
+                                      ? "bg-emerald-500/12 text-emerald-800 border border-emerald-500/20"
+                                      : granted
+                                      ? "bg-[#1D1D1F] text-white"
+                                      : "bg-white border border-black/10 text-[#86868B] hover:bg-black/5"
+                                  }`}
+                                >
+                                  {granted ? "✓ " : "+ "}
+                                  {m}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
             );

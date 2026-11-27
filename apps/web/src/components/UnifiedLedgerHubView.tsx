@@ -1,0 +1,968 @@
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  Building2,
+  Clock,
+  Cpu,
+  Download,
+  GitBranch,
+  KeyRound,
+  ListOrdered,
+  Play,
+  ShieldBan,
+  Trash2,
+  Wrench,
+  X,
+} from "lucide-react";
+import { apiFetch, formatNumber, formatUsd } from "../lib/api";
+import type { Principal, UnifiedLedgerAnalytics, UnifiedStreamRow } from "../types/api";
+import { ActionButton, HelpTip, MaskedSecretInput } from "./ActionPrimitives";
+import { formatBucketClock } from "./AnalyticsCharts";
+
+type LedgerDim = "stream" | "keys" | "models" | "time" | "org" | "copilot";
+
+export const UnifiedLedgerHubView: React.FC<{
+  principals: Principal[];
+  availableSubscriptions?: Array<{ subscription_id: string; subscription_name: string }>;
+  onRefreshGlobal: () => Promise<void>;
+}> = ({ principals, availableSubscriptions = [], onRefreshGlobal }) => {
+  const [dim, setDim] = useState<LedgerDim>("keys");
+  const [windowHours, setWindowHours] = useState<number>(168);
+  const [includeSimulated, setIncludeSimulated] = useState<boolean>(true);
+  const [filterRegion, setFilterRegion] = useState<string>("");
+  const [data, setData] = useState<UnifiedLedgerAnalytics | null>(null);
+  const [selectedRow, setSelectedRow] = useState<UnifiedStreamRow | null>(null);
+  const [showDrills, setShowDrills] = useState(false);
+  const [page, setPage] = useState(1);
+  const pageSize = 15;
+
+  // GitHub Copilot EMEU / ACR Connector Form State
+  const [ghEnabled, setGhEnabled] = useState(false);
+  const [ghScopeType, setGhScopeType] = useState<"org" | "enterprise">("org");
+  const [ghOrg, setGhOrg] = useState("");
+  const [ghAuthMode, setGhAuthMode] = useState<"gh_cli" | "pat_token">("gh_cli");
+  const [ghToken, setGhToken] = useState("");
+  const [ghPlan, setGhPlan] = useState<"business" | "enterprise">("enterprise");
+  const [ghSeatsOverride, setGhSeatsOverride] = useState(0);
+  const [ghAcrSubId, setGhAcrSubId] = useState("");
+
+  const loadAnalytics = useCallback(async () => {
+    const sp = new URLSearchParams({
+      window_hours: String(windowHours),
+      include_simulated: String(includeSimulated),
+    });
+    if (filterRegion) sp.set("region", filterRegion);
+    const res = await apiFetch<UnifiedLedgerAnalytics>(`/api/v1/ledger/analytics?${sp.toString()}`);
+    setData(res);
+    const cfg = res.github_copilot?.config || {};
+    setGhEnabled(Boolean(res.github_copilot?.enabled));
+    setGhScopeType((cfg.scope_type as "org" | "enterprise") || "org");
+    setGhOrg(String(cfg.org_or_enterprise || ""));
+    setGhAuthMode((cfg.auth_mode as "gh_cli" | "pat_token") || "gh_cli");
+    setGhPlan((cfg.plan_tier as "business" | "enterprise") || "enterprise");
+    setGhSeatsOverride(Number(cfg.assigned_seats_override || 0));
+    setGhAcrSubId(String(cfg.azure_acr_subscription_id || ""));
+  }, [filterRegion, includeSimulated, windowHours]);
+
+  useEffect(() => {
+    void loadAnalytics();
+  }, [loadAnalytics]);
+
+  const cleanupSimulatedDrills = async () => {
+    await apiFetch("/api/v1/ledger/cleanup-simulated", { method: "POST" });
+    await loadAnalytics();
+    await onRefreshGlobal();
+  };
+
+  const simulateDrill = async (scenario: "normal" | "theft") => {
+    await apiFetch(`/api/v1/ledger/simulate?scenario=${scenario}`, { method: "POST" });
+    setShowDrills(false);
+    await loadAnalytics();
+    await onRefreshGlobal();
+  };
+
+  const exportCsv = () => {
+    if (!data) return;
+    const headers = [
+      "Timestamp",
+      "Channel",
+      "Identity_or_Resource",
+      "Region",
+      "Model",
+      "Calls",
+      "Uncached_Input_Tokens",
+      "Cache_Read_Tokens",
+      "Cache_Write_Tokens",
+      "Output_Tokens",
+      "Cost_USD",
+      "Cache_Savings_USD",
+    ];
+    const lines = data.unified_stream.map((r) =>
+      [
+        r.timestamp,
+        r.channel,
+        `"${r.actor_label}"`,
+        r.region,
+        r.model_name,
+        r.calls,
+        r.uncached_input_tokens,
+        r.cache_read_tokens,
+        r.cache_write_tokens,
+        r.output_tokens,
+        r.cost_usd,
+        r.cache_savings_usd,
+      ].join(",")
+    );
+    const blob = new Blob([[headers.join(","), ...lines].join("\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `foundry-guard-4d-ledger-${windowHours}h.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const saveGitHubCopilotConfig = async () => {
+    await apiFetch("/api/v1/github-copilot", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: ghEnabled,
+        org_or_enterprise: ghOrg.trim(),
+        scope_type: ghScopeType,
+        auth_mode: ghAuthMode,
+        github_token: ghToken,
+        plan_tier: ghPlan,
+        assigned_seats_override: Number(ghSeatsOverride) || 0,
+        azure_acr_subscription_id: ghAcrSubId,
+        monthly_overage_cap_usd: 500.0,
+      }),
+    });
+    setGhToken("");
+    await loadAnalytics();
+  };
+
+  if (!data) {
+    return <div className="apple-card p-10 text-center text-[13px] text-[#86868B]">正在汇总多维全链路四维账本...</div>;
+  }
+
+  const t = data.totals;
+  const gh = data.github_copilot;
+  const pagedStream = data.unified_stream.slice((page - 1) * pageSize, page * pageSize);
+  const totalPages = Math.max(1, Math.ceil(data.unified_stream.length / pageSize));
+
+  return (
+    <div className="space-y-5">
+      {/* 1. Dual-Track Enterprise AI Financial Summary (Azure Foundry 4D + Optional GitHub Copilot EMEU/ACR) */}
+      <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="apple-card p-4">
+          <div className="text-[11px] font-medium text-[#86868B]">
+            轨 1 · Azure Foundry 四维实付
+            <HelpTip
+              term="Azure Foundry 全链路去重实付"
+              what="合并云端直连旁路、内置网关 (:8787) 与远端 LiteLLM/NewAPI 流量后的真实账单（已自动剔除跨路径重复计数）。"
+            />
+          </div>
+          <div className="mt-1 flex items-baseline justify-between font-mono-tabular">
+            <span className="text-2xl font-semibold text-[#1D1D1F]">{formatUsd(t.foundry_cost_usd)}</span>
+            <span className="text-[11px] font-medium text-emerald-700">缓存省 {formatUsd(t.foundry_cache_savings_usd)}</span>
+          </div>
+          <div className="mt-1 text-[11px] text-[#515154] font-mono-tabular">
+            {t.calls} calls · 合计 {formatNumber(t.total_tokens)} tok
+          </div>
+        </div>
+
+        <div className="apple-card p-4">
+          <div className="text-[11px] font-medium text-[#86868B]">四维 Token 全景构成 (In / CR / CW / Out)</div>
+          <div className="mt-1.5 grid grid-cols-2 gap-1 text-[11px] font-mono-tabular">
+            <div>In: <strong className="text-[#1D1D1F]">{formatNumber(t.uncached_input_tokens)}</strong></div>
+            <div className="text-indigo-600">C-Read: <strong>{formatNumber(t.cache_read_tokens)}</strong></div>
+            <div className="text-amber-700">C-Write: <strong>{formatNumber(t.cache_write_tokens)}</strong></div>
+            <div className="text-[#0071E3]">Out: <strong>{formatNumber(t.output_tokens)}</strong></div>
+          </div>
+        </div>
+
+        <div className="apple-card p-4">
+          <div className="text-[11px] font-medium text-[#86868B]">工作时段 vs 深夜非工作时段消耗</div>
+          <div className="mt-1 flex items-baseline justify-between font-mono-tabular">
+            <span className="text-xl font-semibold text-[#1D1D1F]">{formatUsd(t.work_hours_cost_usd)}</span>
+            <span className={`text-[11px] font-medium ${t.off_hours_calls > 0 ? "text-amber-700" : "text-[#86868B]"}`}>
+              夜间 {formatUsd(t.off_hours_cost_usd)} ({t.off_hours_calls} 次)
+            </span>
+          </div>
+          <div className="mt-1 text-[11px] text-[#515154]">识别下班后无人值守脚本或疑似异常盗刷</div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setDim("copilot")}
+          className="apple-card p-4 text-left hover:border-indigo-500/40 transition"
+        >
+          <div className="flex items-center justify-between text-[11px] font-medium text-[#86868B]">
+            <span>轨 2 · GitHub Copilot (EMEU & ACR)</span>
+            <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+              {gh.enabled ? "已纳入总账" : "选配点击开启"}
+            </span>
+          </div>
+          <div className="mt-1 flex items-baseline justify-between font-mono-tabular">
+            <span className="text-2xl font-semibold text-[#1D1D1F]">
+              {gh.enabled ? formatUsd(gh.total_azure_acr_impact_usd) : "独立 SaaS 轨"}
+            </span>
+            {gh.enabled && gh.zombie_seats_30d > 0 && (
+              <span className="text-[11px] text-amber-700">可回收 {gh.zombie_seats_30d} 僵尸席位</span>
+            )}
+          </div>
+          <div className="mt-1 text-[11px] text-[#515154] truncate">
+            {gh.enabled
+              ? `企业总计 AI 账单 ${formatUsd(t.combined_enterprise_ai_usd)}`
+              : "监控 Business/Enterprise 席位与超额 ACR →"}
+          </div>
+        </button>
+      </div>
+
+      {/* Explainable Simulated Drill Banner + 1-Click Cleanup (Answers "canary-sim & São Paulo/Frankfurt IP 从何而来") */}
+      {data.simulated_rows_detected > 0 && (
+        <div className="rounded-2xl border border-amber-500/25 bg-amber-50/60 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[12px]">
+          <div className="text-amber-950">
+            <strong>💡 数据来源提示：</strong>当前账本中包含 <strong>{data.simulated_rows_detected} 条内置攻防演练测试记录</strong>（如虚拟身份{" "}
+            <code className="rounded bg-white px-1.5 py-0.5 font-mono-tabular">canary-sim@sandbox.local</code> 及圣保罗{" "}
+            <code className="font-mono-tabular">45.90.12.77</code> / 法兰克福 <code className="font-mono-tabular">185.44.91.2</code> 模拟跨国 IP，由右上角「攻防演练」按钮生成，并非外部入侵）。
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <label className="inline-flex items-center gap-1.5 text-[11px] text-amber-900 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={!includeSimulated}
+                onChange={(e) => setIncludeSimulated(!e.target.checked)}
+              />
+              仅看真实业务流量
+            </label>
+            <ActionButton
+              size="sm"
+              variant="amber"
+              label="一键清理历史演练数据"
+              busyLabel="清理中..."
+              doneLabel="已清空演练记录"
+              icon={<Trash2 className="h-3 w-3" />}
+              onClick={cleanupSimulatedDrills}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* 2. Non-Waterfall Dimension Switcher + Time/Region/CSV Toolbar */}
+      <div className="apple-card p-3.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap gap-1 rounded-xl bg-[#F5F5F7] p-1 text-[12px]">
+          {(
+            [
+              ["keys", "密钥使用时间与健康度", KeyRound],
+              ["models", "模型四维精算", Cpu],
+              ["time", "时间与班次热力", Clock],
+              ["org", "订阅与资源分摊", Building2],
+              ["stream", "全链路逐笔/分桶明细", ListOrdered],
+              ["copilot", "GitHub Copilot (EMEU/ACR)", GitBranch],
+            ] as const
+          ).map(([id, lbl, Icon]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => {
+                setDim(id);
+                setPage(1);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+                dim === id ? "bg-white text-[#1D1D1F] shadow-xs" : "text-[#515154] hover:text-[#1D1D1F]"
+              }`}
+            >
+              <Icon className={`h-3.5 w-3.5 ${dim === id ? "text-[#0071E3]" : "text-[#86868B]"}`} />
+              {lbl}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[11px] font-mono-tabular">
+            {(
+              [
+                [24, "24h"],
+                [168, "7d"],
+                [720, "30d"],
+              ] as const
+            ).map(([wh, lbl]) => (
+              <button
+                key={wh}
+                type="button"
+                onClick={() => setWindowHours(wh)}
+                className={`rounded-lg px-2.5 py-1 font-medium ${
+                  windowHours === wh ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+
+          <select
+            value={filterRegion}
+            onChange={(e) => setFilterRegion(e.target.value)}
+            className="rounded-full border border-black/10 bg-[#F5F5F7] px-3 py-1 text-[11px]"
+          >
+            <option value="">全部区域</option>
+            <option value="eastus">eastus</option>
+            <option value="eastus2">eastus2</option>
+            <option value="swedencentral">swedencentral</option>
+            <option value="westus3">westus3</option>
+          </select>
+
+          <button
+            type="button"
+            onClick={exportCsv}
+            className="inline-flex items-center gap-1 rounded-full border border-black/12 bg-white px-3 py-1 text-[11px] font-medium text-[#1D1D1F] hover:bg-[#F5F5F7]"
+          >
+            <Download className="h-3 w-3" /> 导出 CSV
+          </button>
+
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setShowDrills((v) => !v)}
+              className="inline-flex items-center gap-1 rounded-full border border-black/12 bg-white px-3 py-1 text-[11px] font-medium text-[#515154] hover:text-[#1D1D1F]"
+            >
+              <Wrench className="h-3 w-3 text-[#0071E3]" /> 演练工具
+            </button>
+            {showDrills && (
+              <div className="absolute right-0 top-full z-30 mt-2 w-68 rounded-2xl border border-black/10 bg-white p-3 shadow-xl space-y-2">
+                <div className="text-[11px] text-[#86868B]">生成带标记的沙箱探测记录（可随时一键清空）</div>
+                <ActionButton
+                  size="full"
+                  variant="secondary"
+                  label="模拟 80% 缓存命中调用"
+                  busyLabel="写入中..."
+                  doneLabel="已生成"
+                  icon={<Play className="h-3 w-3 text-[#0071E3]" />}
+                  onClick={() => simulateDrill("normal")}
+                />
+                <ActionButton
+                  size="full"
+                  variant="amber"
+                  label="模拟跨三国 IP 异常调用"
+                  busyLabel="触发中..."
+                  doneLabel="已生成告警"
+                  icon={<AlertTriangle className="h-3 w-3" />}
+                  onClick={() => simulateDrill("theft")}
+                />
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* 3. Active Dimension Table / View (Strictly 1 Focused Surface at a Time — Zero Waterfall!) */}
+      {dim === "keys" && (
+        <div className="apple-card overflow-hidden">
+          <div className="border-b border-black/[0.05] px-5 py-3 flex items-center justify-between">
+            <div>
+              <h3 className="text-[14px] font-semibold text-[#1D1D1F]">密钥与访问入口生命周期健康账本（含四维 Token 与僵尸 Key 识别）</h3>
+              <p className="text-[11px] text-[#86868B]">
+                追踪每把密钥创建时间、最近活跃时间、闲置天数、夜间调用比例及完整 Input / Cache Read / Cache Write / Output 消耗
+              </p>
+            </div>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-[12px]">
+              <thead>
+                <tr className="border-b border-black/[0.06] bg-[#F5F5F7]/75 text-[11px] text-[#86868B]">
+                  <th className="px-4 py-2.5">身份 / 密钥来源说明</th>
+                  <th className="px-3 py-2.5">密钥使用时间 & 健康状态</th>
+                  <th className="px-3 py-2.5 text-right">调用 (夜间)</th>
+                  <th className="px-3 py-2.5 text-right">Input (未命中)</th>
+                  <th className="px-3 py-2.5 text-right">Cache Read</th>
+                  <th className="px-3 py-2.5 text-right">Cache Write</th>
+                  <th className="px-3 py-2.5 text-right">Output 输出</th>
+                  <th className="px-4 py-2.5 text-right">实付 / 预算水位</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-black/[0.05]">
+                {data.by_key_lifecycle.map((k) => {
+                  const badgeCls =
+                    k.health === "healthy_active" || k.health === "direct_bypass"
+                      ? "bg-emerald-500/12 text-emerald-800"
+                      : k.health === "frozen"
+                      ? "bg-slate-200 text-slate-600"
+                      : "bg-amber-500/15 text-amber-900";
+                  return (
+                    <tr key={k.principal_email} className="hover:bg-[#F5F5F7]/60">
+                      <td className="px-4 py-3">
+                        <div className="font-semibold text-[#1D1D1F]">{k.display_name}</div>
+                        <div className="font-mono-tabular text-[11px] text-[#515154]">{k.key_label}</div>
+                        <div className="text-[10px] text-[#86868B]">{k.origin_desc}</div>
+                      </td>
+                      <td className="px-3 py-3">
+                        <span className={`inline-block rounded-full px-2 py-0.5 text-[10px] font-medium ${badgeCls}`}>
+                          {k.health_label}
+                        </span>
+                        <div className="mt-1 font-mono-tabular text-[10.5px] text-[#515154]">
+                          {k.last_used_at
+                            ? `最近活跃: ${formatBucketClock(k.last_used_at, k.last_used_at.slice(0, 16), true, true)}`
+                            : "尚无通过 :8787 网关调用记录"}
+                        </div>
+                        {k.created_at && (
+                          <div className="font-mono-tabular text-[10px] text-[#86868B]">
+                            创建 {k.created_at.slice(0, 10)} (存活 {k.key_age_days}d · {k.distinct_ips} IP)
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono-tabular">
+                        <div className="font-semibold text-[#1D1D1F]">{k.calls}</div>
+                        {k.off_hours_calls > 0 && <div className="text-[10px] text-amber-700">夜间 {k.off_hours_calls}</div>}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono-tabular">{formatNumber(k.uncached_input_tokens)}</td>
+                      <td className="px-3 py-3 text-right font-mono-tabular text-indigo-600">{formatNumber(k.cache_read_tokens)}</td>
+                      <td className="px-3 py-3 text-right font-mono-tabular text-amber-700">{formatNumber(k.cache_write_tokens)}</td>
+                      <td className="px-3 py-3 text-right font-mono-tabular text-[#0071E3]">{formatNumber(k.output_tokens)}</td>
+                      <td className="px-4 py-3 text-right font-mono-tabular">
+                        <div className="font-semibold text-[#1D1D1F]">{formatUsd(k.cost_usd)}</div>
+                        {k.daily_budget_usd > 0 ? (
+                          <div className="text-[10px] text-[#86868B]">
+                            今日 {formatUsd(k.spent_today_usd)} / ${k.daily_budget_usd}
+                          </div>
+                        ) : (
+                          <div className="text-[10px] text-emerald-700">省 {formatUsd(k.cache_savings_usd)}</div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {dim === "models" && (
+        <div className="apple-card overflow-hidden">
+          <div className="border-b border-black/[0.05] px-5 py-3">
+            <h3 className="text-[14px] font-semibold text-[#1D1D1F]">按模型四维成本、缓存命中率与延迟矩阵</h3>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-[12px]">
+              <thead>
+                <tr className="border-b border-black/[0.06] bg-[#F5F5F7]/75 text-[11px] text-[#86868B]">
+                  <th className="px-4 py-2.5">模型 & 所在 Foundry 资源</th>
+                  <th className="px-3 py-2.5 text-right">调用数</th>
+                  <th className="px-3 py-2.5 text-right">Input ($/M)</th>
+                  <th className="px-3 py-2.5 text-right">Cache Read (命中率)</th>
+                  <th className="px-3 py-2.5 text-right">Cache Write</th>
+                  <th className="px-3 py-2.5 text-right">Output ($/M)</th>
+                  <th className="px-4 py-2.5 text-right">实付总额 / 缓存省</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-black/[0.05]">
+                {data.by_model_4d.map((m) => (
+                  <tr key={m.model_name} className="hover:bg-[#F5F5F7]/60">
+                    <td className="px-4 py-3">
+                      <div className="font-semibold text-[#1D1D1F]">{m.model_name}</div>
+                      <div className="font-mono-tabular text-[10.5px] text-[#86868B]">{m.resources.join(" · ")}</div>
+                    </td>
+                    <td className="px-3 py-3 text-right font-mono-tabular font-semibold">{m.calls}</td>
+                    <td className="px-3 py-3 text-right font-mono-tabular">
+                      <div>{formatNumber(m.uncached_input_tokens)}</div>
+                      <div className="text-[10px] text-[#86868B]">@${m.rates.input_per_1m}/M</div>
+                    </td>
+                    <td className="px-3 py-3 text-right font-mono-tabular">
+                      <div className="text-indigo-600">{formatNumber(m.cache_read_tokens)}</div>
+                      <div className="text-[10px] text-[#86868B]">{m.cache_hit_pct}% · @${m.rates.cache_read_per_1m}/M</div>
+                    </td>
+                    <td className="px-3 py-3 text-right font-mono-tabular">
+                      <div className="text-amber-700">{formatNumber(m.cache_write_tokens)}</div>
+                      <div className="text-[10px] text-[#86868B]">@${m.rates.cache_write_per_1m}/M</div>
+                    </td>
+                    <td className="px-3 py-3 text-right font-mono-tabular">
+                      <div className="text-[#0071E3]">{formatNumber(m.output_tokens)}</div>
+                      <div className="text-[10px] text-[#86868B]">@${m.rates.output_per_1m}/M</div>
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono-tabular">
+                      <div className="font-semibold text-[#1D1D1F]">{formatUsd(m.cost_usd)}</div>
+                      <div className="text-[10px] text-emerald-700">省 {formatUsd(m.cache_savings_usd)}</div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {dim === "time" && (
+        <div className="apple-card overflow-hidden">
+          <div className="border-b border-black/[0.05] px-5 py-3">
+            <h3 className="text-[14px] font-semibold text-[#1D1D1F]">按时间窗口与工作/夜间班次四维对账表</h3>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-[12px]">
+              <thead>
+                <tr className="border-b border-black/[0.06] bg-[#F5F5F7]/75 text-[11px] text-[#86868B]">
+                  <th className="px-4 py-2.5">本地时段 / 日期</th>
+                  <th className="px-3 py-2.5">班次属性</th>
+                  <th className="px-3 py-2.5 text-right">调用次数</th>
+                  <th className="px-3 py-2.5 text-right">Input</th>
+                  <th className="px-3 py-2.5 text-right">Cache Read</th>
+                  <th className="px-3 py-2.5 text-right">Cache Write</th>
+                  <th className="px-3 py-2.5 text-right">Output</th>
+                  <th className="px-4 py-2.5 text-right">时段实付</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-black/[0.05]">
+                {data.by_time_shift.map((ts) => (
+                  <tr key={ts.period_label} className="hover:bg-[#F5F5F7]/60 font-mono-tabular">
+                    <td className="px-4 py-2.5 font-semibold text-[#1D1D1F]">{ts.period_label}</td>
+                    <td className="px-3 py-2.5 font-sans">
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] ${
+                          ts.shift_tag.includes("夜间") ? "bg-amber-500/15 text-amber-900" : "bg-[#F5F5F7] text-[#515154]"
+                        }`}
+                      >
+                        {ts.shift_tag}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2.5 text-right">{ts.calls}</td>
+                    <td className="px-3 py-2.5 text-right">{formatNumber(ts.uncached_input_tokens)}</td>
+                    <td className="px-3 py-2.5 text-right text-indigo-600">{formatNumber(ts.cache_read_tokens)}</td>
+                    <td className="px-3 py-2.5 text-right text-amber-700">{formatNumber(ts.cache_write_tokens)}</td>
+                    <td className="px-3 py-2.5 text-right text-[#0071E3]">{formatNumber(ts.output_tokens)}</td>
+                    <td className="px-4 py-2.5 text-right font-semibold text-[#1D1D1F]">{formatUsd(ts.cost_usd)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {dim === "org" && (
+        <div className="apple-card overflow-hidden">
+          <div className="border-b border-black/[0.05] px-5 py-3">
+            <h3 className="text-[14px] font-semibold text-[#1D1D1F]">按 Azure 订阅 · Foundry 资源 · 通道覆盖率财务分摊表</h3>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-[12px]">
+              <thead>
+                <tr className="border-b border-black/[0.06] bg-[#F5F5F7]/75 text-[11px] text-[#86868B]">
+                  <th className="px-4 py-2.5">订阅 & Foundry 资源 (Region)</th>
+                  <th className="px-3 py-2.5 text-right">直连 vs 受控网关调用</th>
+                  <th className="px-3 py-2.5 text-right">Input</th>
+                  <th className="px-3 py-2.5 text-right">Cache Read</th>
+                  <th className="px-3 py-2.5 text-right">Cache Write</th>
+                  <th className="px-3 py-2.5 text-right">Output</th>
+                  <th className="px-4 py-2.5 text-right">分摊实付 / 缓存省</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-black/[0.05]">
+                {data.by_org_sub.map((o) => (
+                  <tr key={o.scope_label} className="hover:bg-[#F5F5F7]/60">
+                    <td className="px-4 py-3">
+                      <div className="font-semibold text-[#1D1D1F]">{o.resource_name} ({o.region})</div>
+                      <div className="text-[11px] text-[#86868B]">订阅: {o.subscription_name}</div>
+                    </td>
+                    <td className="px-3 py-3 text-right font-mono-tabular text-[11px]">
+                      直连 {o.direct_calls} · 网关 {o.governed_calls}
+                    </td>
+                    <td className="px-3 py-3 text-right font-mono-tabular">{formatNumber(o.uncached_input_tokens)}</td>
+                    <td className="px-3 py-3 text-right font-mono-tabular text-indigo-600">{formatNumber(o.cache_read_tokens)}</td>
+                    <td className="px-3 py-3 text-right font-mono-tabular text-amber-700">{formatNumber(o.cache_write_tokens)}</td>
+                    <td className="px-3 py-3 text-right font-mono-tabular text-[#0071E3]">{formatNumber(o.output_tokens)}</td>
+                    <td className="px-4 py-3 text-right font-mono-tabular">
+                      <div className="font-semibold text-[#1D1D1F]">{formatUsd(o.cost_usd)}</div>
+                      <div className="text-[10px] text-emerald-700">省 {formatUsd(o.cache_savings_usd)}</div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {dim === "stream" && (
+        <div className="apple-card overflow-hidden">
+          <div className="border-b border-black/[0.05] px-5 py-3 flex items-center justify-between">
+            <div>
+              <h3 className="text-[14px] font-semibold text-[#1D1D1F]">全链路统一四维账单流（合并受控网关逐笔 + 外部网关 + 云端直连 15m 聚合桶）</h3>
+              <p className="text-[11px] text-[#86868B]">点击任意行可展开右侧四维单价算式核验单</p>
+            </div>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-[12px]">
+              <thead>
+                <tr className="border-b border-black/[0.06] bg-[#F5F5F7]/75 text-[11px] text-[#86868B]">
+                  <th className="px-4 py-2.5">本地时间</th>
+                  <th className="px-3 py-2.5">通道 & 调用主体</th>
+                  <th className="px-3 py-2.5">资源 / 模型</th>
+                  <th className="px-3 py-2.5 text-right">Input (未命中)</th>
+                  <th className="px-3 py-2.5 text-right">Cache Read</th>
+                  <th className="px-3 py-2.5 text-right">Cache Write</th>
+                  <th className="px-3 py-2.5 text-right">Output 输出</th>
+                  <th className="px-4 py-2.5 text-right">实付金额</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-black/[0.05]">
+                {pagedStream.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="px-4 py-10 text-center text-[#86868B]">
+                      当前筛选范围内暂无调用记录。
+                    </td>
+                  </tr>
+                ) : (
+                  pagedStream.map((item) => (
+                    <tr
+                      key={item.id}
+                      onClick={() => setSelectedRow(item)}
+                      className="cursor-pointer hover:bg-[#F5F5F7]/70 transition"
+                    >
+                      <td className="px-4 py-2.5 font-mono-tabular text-[11px] text-[#515154]">
+                        {formatBucketClock(item.timestamp, item.timestamp.slice(11, 19), true, true)}
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                              item.channel === "azure_monitor_direct"
+                                ? "bg-emerald-500/12 text-emerald-800"
+                                : item.channel === "builtin_gateway"
+                                ? "bg-[#0071E3]/12 text-[#0071E3]"
+                                : "bg-amber-500/15 text-amber-900"
+                            }`}
+                          >
+                            {item.channel === "azure_monitor_direct" ? "直连旁路" : item.channel === "builtin_gateway" ? "内置网关" : "远端网关"}
+                          </span>
+                          <span className="font-medium text-[#1D1D1F]">{item.actor_label}</span>
+                          {item.is_simulated && (
+                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] text-amber-900">演练</span>
+                          )}
+                        </div>
+                        <div className="text-[10.5px] text-[#86868B] font-mono-tabular">
+                          {item.geo_location} · {item.client_ip}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5 font-mono-tabular">
+                        <div className="font-semibold text-[#1D1D1F]">{item.deployment_name}</div>
+                        <div className="text-[10px] text-[#86868B]">
+                          {item.resource_name} ({item.region}) {item.calls > 1 ? `· ${item.calls} calls` : ""}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono-tabular">{formatNumber(item.uncached_input_tokens)}</td>
+                      <td className="px-3 py-2.5 text-right font-mono-tabular text-indigo-600 font-medium">{formatNumber(item.cache_read_tokens)}</td>
+                      <td className="px-3 py-2.5 text-right font-mono-tabular text-amber-700">{formatNumber(item.cache_write_tokens)}</td>
+                      <td className="px-3 py-2.5 text-right font-mono-tabular text-[#0071E3]">{formatNumber(item.output_tokens)}</td>
+                      <td className="px-4 py-2.5 text-right font-mono-tabular">
+                        <div className="font-semibold text-[#1D1D1F]">{formatUsd(item.cost_usd)}</div>
+                        {item.cache_savings_usd > 0 && (
+                          <div className="text-[10px] text-emerald-700">省 {formatUsd(item.cache_savings_usd)}</div>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+          {totalPages > 1 && (
+            <div className="flex items-center justify-between border-t border-black/[0.06] px-4 py-2.5 text-[11px] text-[#515154]">
+              <span>共 {data.unified_stream.length} 条记录 · 第 {page}/{totalPages} 页</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={page <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  className="rounded-lg border border-black/10 px-2.5 py-1 disabled:opacity-40"
+                >
+                  上一页
+                </button>
+                <button
+                  type="button"
+                  disabled={page >= totalPages}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  className="rounded-lg border border-black/10 px-2.5 py-1 disabled:opacity-40"
+                >
+                  下一页
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Dimension 6: Optional GitHub Copilot (Business / Enterprise / EMEU) Seat, PRU Credit & Azure ACR Hub */}
+      {dim === "copilot" && (
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+          <div className="apple-card p-6 lg:col-span-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-[15px] font-semibold text-[#1D1D1F]">GitHub Copilot (EMEU) 席位与 ACR 绑定</h3>
+              <label className="inline-flex items-center gap-1.5 text-[12px] font-medium cursor-pointer">
+                <input type="checkbox" checked={ghEnabled} onChange={(e) => setGhEnabled(e.target.checked)} />
+                启用双轨并账
+              </label>
+            </div>
+            <p className="rounded-xl bg-indigo-50/60 border border-indigo-500/20 p-3 text-[11.5px] leading-relaxed text-indigo-950">
+              {gh.boundary_explanation}
+            </p>
+
+            <div className="grid grid-cols-2 gap-2.5 text-[12px]">
+              <div>
+                <label className="block text-[11px] text-[#86868B] mb-1">管理层级</label>
+                <select
+                  value={ghScopeType}
+                  onChange={(e) => setGhScopeType(e.target.value as "org" | "enterprise")}
+                  className="w-full rounded-xl border border-black/10 bg-[#F5F5F7] px-3 py-2"
+                >
+                  <option value="org">GitHub Organization</option>
+                  <option value="enterprise">GitHub Enterprise (EMEU)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#86868B] mb-1">默认席位套餐规格</label>
+                <select
+                  value={ghPlan}
+                  onChange={(e) => setGhPlan(e.target.value as "business" | "enterprise")}
+                  className="w-full rounded-xl border border-black/10 bg-[#F5F5F7] px-3 py-2"
+                >
+                  <option value="enterprise">Enterprise ($39 · 1000 Credit)</option>
+                  <option value="business">Business ($19 · 300 Credit)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#86868B] mb-1">Org / Enterprise 标识名</label>
+                <input
+                  value={ghOrg}
+                  onChange={(e) => setGhOrg(e.target.value)}
+                  placeholder="例如 microsoft 或 contoso-emu"
+                  className="w-full rounded-xl border border-black/10 bg-[#F5F5F7] px-3 py-2 font-mono-tabular"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#86868B] mb-1">采购席位数基线（无 Org Token 时测算）</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={ghSeatsOverride}
+                  onChange={(e) => setGhSeatsOverride(Number(e.target.value))}
+                  className="w-full rounded-xl border border-black/10 bg-[#F5F5F7] px-3 py-2 font-mono-tabular"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2 text-[12px]">
+              <label className="block text-[11px] text-[#86868B]">GitHub Billing 只读鉴权方式</label>
+              <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[#F5F5F7] p-1 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setGhAuthMode("gh_cli")}
+                  className={`rounded-lg py-1.5 font-medium ${ghAuthMode === "gh_cli" ? "bg-white shadow-2xs text-[#1D1D1F]" : "text-[#515154]"}`}
+                >
+                  复用本机 gh auth 登录态
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGhAuthMode("pat_token")}
+                  className={`rounded-lg py-1.5 font-medium ${ghAuthMode === "pat_token" ? "bg-white shadow-2xs text-[#1D1D1F]" : "text-[#515154]"}`}
+                >
+                  填写 Org Billing 只读 PAT
+                </button>
+              </div>
+              {ghAuthMode === "pat_token" && (
+                <MaskedSecretInput
+                  value={ghToken}
+                  onChange={setGhToken}
+                  placeholder="github_pat_... (仅需 manage_billing:copilot 只读权限)"
+                  ariaLabel="GitHub Copilot Billing PAT"
+                  className="rounded-xl border border-black/10 bg-[#F5F5F7] px-3 py-2 text-[12px]"
+                />
+              )}
+              {availableSubscriptions.length > 0 && (
+                <div>
+                  <label className="block text-[11px] text-[#86868B] mb-1">关联扣费的 Azure ACR 订阅（选填）</label>
+                  <select
+                    value={ghAcrSubId}
+                    onChange={(e) => setGhAcrSubId(e.target.value)}
+                    className="w-full rounded-xl border border-black/10 bg-[#F5F5F7] px-3 py-2 text-[11px]"
+                  >
+                    <option value="">暂不拉取 Cost Management ACR 账单</option>
+                    {availableSubscriptions.map((s) => (
+                      <option key={s.subscription_id} value={s.subscription_id}>
+                        {s.subscription_name} ({s.subscription_id.slice(0, 8)}...)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+
+            <ActionButton
+              size="full"
+              label="保存并同步 GitHub Copilot 席位与 ACR 账单"
+              busyLabel="拉取席位与 ACR..."
+              doneLabel="已同步 Copilot 账单"
+              onClick={saveGitHubCopilotConfig}
+            />
+          </div>
+
+          <div className="apple-card p-6 lg:col-span-7 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-[15px] font-semibold text-[#1D1D1F]">席位利用率、300/1000 Credit 燃尽与超额 ACR 监控</h3>
+                <p className="text-[11px] text-[#86868B]">
+                  {gh.detected_github_user ? `检测到本机 GitHub 账号: ${gh.detected_github_user} · ` : ""}
+                  {gh.api_status_note || "支持自动识别 >30 天未活跃僵尸席位"}
+                </p>
+              </div>
+              <div className="font-mono-tabular text-right">
+                <div className="text-[16px] font-semibold text-[#1D1D1F]">ACR 月度合计 {formatUsd(gh.total_azure_acr_impact_usd)}</div>
+                <div className="text-[10.5px] text-[#86868B]">
+                  席位基线 {formatUsd(gh.base_seat_commitment_usd)} + 超额 PRU {formatUsd(gh.overage_acr_usd)}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-3 text-[12px]">
+              <div className="rounded-xl bg-[#F5F5F7]/70 p-3">
+                <div className="text-[11px] text-[#86868B]">分配总席位 / 活跃</div>
+                <div className="mt-1 font-mono-tabular text-[17px] font-semibold">
+                  {gh.active_seats_30d} / {gh.total_seats}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#F5F5F7]/70 p-3">
+                <div className="text-[11px] text-[#86868B]">&gt;30d 僵尸席位可省</div>
+                <div className="mt-1 font-mono-tabular text-[17px] font-semibold text-amber-700">
+                  {gh.zombie_seats_30d} 席 ({formatUsd(gh.reclaimable_monthly_usd)}/月)
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#F5F5F7]/70 p-3">
+                <div className="text-[11px] text-[#86868B]">超额请求转 ACR ($0.04/次)</div>
+                <div className="mt-1 font-mono-tabular text-[17px] font-semibold text-indigo-700">
+                  {gh.total_overage_pru} PRU ({formatUsd(gh.overage_acr_usd)})
+                </div>
+              </div>
+            </div>
+
+            {gh.seats.length === 0 ? (
+              <div className="rounded-2xl bg-[#F5F5F7]/60 p-6 text-center text-[12px] text-[#86868B]">
+                启用左侧开关并授权组织级 `manage_billing:copilot` 只读权限（或切至 Demo 演示沙箱预览），即可查看每位 EMEU 员工的席位活跃度与 Credit 超额排行。
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-xl border border-black/[0.06]">
+                <table className="w-full text-left text-[12px]">
+                  <thead>
+                    <tr className="bg-[#F5F5F7] text-[11px] text-[#86868B]">
+                      <th className="px-3 py-2">EMEU 账号 & 编辑器</th>
+                      <th className="px-3 py-2">套餐</th>
+                      <th className="px-3 py-2 text-right">内置 Credit 消耗</th>
+                      <th className="px-3 py-2 text-right">溢出 ACR 费用</th>
+                      <th className="px-3 py-2 text-right">状态</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-black/[0.05]">
+                    {gh.seats.map((st) => (
+                      <tr key={st.login}>
+                        <td className="px-3 py-2.5">
+                          <div className="font-semibold text-[#1D1D1F]">{st.login}</div>
+                          <div className="text-[10.5px] text-[#86868B]">{st.editor}</div>
+                        </td>
+                        <td className="px-3 py-2.5 font-mono-tabular uppercase text-[11px]">{st.plan}</td>
+                        <td className="px-3 py-2.5 text-right font-mono-tabular">
+                          {st.used_pru} / {st.included_pru}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono-tabular font-semibold">
+                          {formatUsd(st.overage_acr_usd)}
+                        </td>
+                        <td className="px-3 py-2.5 text-right">
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                              st.idle_days >= 30
+                                ? "bg-amber-500/15 text-amber-900"
+                                : st.overage_pru > 0
+                                ? "bg-indigo-500/15 text-indigo-800"
+                                : "bg-emerald-500/12 text-emerald-800"
+                            }`}
+                          >
+                            {st.idle_days >= 30 ? `闲置 ${st.idle_days}d 建议回收` : st.overage_pru > 0 ? "Credit 已超额转 ACR" : "正常额度内"}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Slide-Over 4D Formula Inspector Drawer */}
+      {selectedRow && (
+        <div className="fixed inset-0 z-50 flex justify-end bg-black/25 backdrop-blur-xs" onClick={() => setSelectedRow(null)}>
+          <div className="h-full w-full max-w-md bg-white p-6 shadow-2xl overflow-y-auto space-y-4" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-start justify-between border-b border-black/[0.06] pb-3">
+              <div>
+                <div className="text-[11px] font-mono-tabular text-[#86868B]">{selectedRow.id}</div>
+                <h3 className="text-[16px] font-semibold text-[#1D1D1F]">四维 Token 计费算式核验单</h3>
+              </div>
+              <button type="button" onClick={() => setSelectedRow(null)} className="rounded-full p-1 hover:bg-[#F5F5F7]">
+                <X className="h-4 w-4 text-[#86868B]" />
+              </button>
+            </div>
+
+            <div className="rounded-2xl bg-[#F5F5F7] p-3.5 text-[12px] space-y-1">
+              <div><strong>主体：</strong>{selectedRow.actor_label} ({selectedRow.team_or_source})</div>
+              <div><strong>目标：</strong>{selectedRow.resource_name} ({selectedRow.region}) / {selectedRow.deployment_name}</div>
+              <div><strong>来源：</strong>{selectedRow.geo_location} ({selectedRow.client_ip})</div>
+            </div>
+
+            <div className="rounded-2xl border border-black/[0.08] p-4 space-y-2 text-[12px] font-mono-tabular">
+              <div className="flex justify-between">
+                <span>Input ({selectedRow.uncached_input_tokens.toLocaleString()} × ${selectedRow.input_rate_per_1m}/M)</span>
+                <span>${((selectedRow.uncached_input_tokens * selectedRow.input_rate_per_1m) / 1e6).toFixed(6)}</span>
+              </div>
+              <div className="flex justify-between text-indigo-600">
+                <span>Cache Read ({selectedRow.cache_read_tokens.toLocaleString()} × ${selectedRow.cache_read_rate_per_1m}/M)</span>
+                <span>${((selectedRow.cache_read_tokens * selectedRow.cache_read_rate_per_1m) / 1e6).toFixed(6)}</span>
+              </div>
+              <div className="flex justify-between text-amber-700">
+                <span>Cache Write ({selectedRow.cache_write_tokens.toLocaleString()} × ${selectedRow.cache_write_rate_per_1m}/M)</span>
+                <span>${((selectedRow.cache_write_tokens * selectedRow.cache_write_rate_per_1m) / 1e6).toFixed(6)}</span>
+              </div>
+              <div className="flex justify-between text-[#0071E3]">
+                <span>Output ({selectedRow.output_tokens.toLocaleString()} × ${selectedRow.output_rate_per_1m}/M)</span>
+                <span>${((selectedRow.output_tokens * selectedRow.output_rate_per_1m) / 1e6).toFixed(6)}</span>
+              </div>
+              <div className="border-t border-black/10 pt-2 flex justify-between font-semibold text-[13px] text-[#1D1D1F]">
+                <span>本条实付 / 缓存净省</span>
+                <span>{formatUsd(selectedRow.cost_usd)} (省 {formatUsd(selectedRow.cache_savings_usd)})</span>
+              </div>
+            </div>
+
+            {principals.some((p) => p.email === selectedRow.actor_label) && (
+              <ActionButton
+                size="full"
+                variant="danger"
+                label={`冻结调用方 (${selectedRow.actor_label})`}
+                busyLabel="冻结中..."
+                doneLabel="已冻结"
+                icon={<ShieldBan className="h-3.5 w-3.5" />}
+                onClick={async () => {
+                  const target = principals.find((p) => p.email === selectedRow.actor_label);
+                  if (target) {
+                    await apiFetch(`/api/v1/principals/${target.id}`, {
+                      method: "PATCH",
+                      body: JSON.stringify({ status: "frozen" }),
+                    });
+                    await onRefreshGlobal();
+                    setSelectedRow(null);
+                  }
+                }}
+              />
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

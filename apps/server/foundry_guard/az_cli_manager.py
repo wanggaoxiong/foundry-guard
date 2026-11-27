@@ -179,6 +179,54 @@ class AzCliManager:
         threading.Thread(target=_worker, daemon=True).start()
         return self._install_state
 
+    def start_interactive_browser_login(self, tenant_id: str = "") -> dict[str, Any]:
+        """
+        Desktop/macOS/Windows Conditional-Access Compliant Browser Login (`az login` via PKCE/WAM).
+        Required for enterprise accounts (e.g., @microsoft.com) whose Conditional Access policy blocks `--use-device-code`!
+        """
+        az_bin = self.resolve_az_binary()
+        if not az_bin:
+            raise RuntimeError("本机尚未安装 Azure CLI，请先安装或使用 Service Principal 免 CLI 模式连接。")
+
+        cmd = [az_bin, "login", "--output", "json"]
+        if tenant_id.strip():
+            cmd.extend(["--tenant", tenant_id.strip()])
+
+        with self._lock:
+            self._device_login_state = {
+                "status": "browser_launching",
+                "user_code": None,
+                "verification_url": None,
+                "message": "已唤起系统默认浏览器进行 Entra ID 交互授权（完全兼容微软及企业条件访问策略），请在弹出的浏览器窗口点击账号完成登录...",
+                "logs": [],
+            }
+
+        def _browser_worker() -> None:
+            try:
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                assert proc.stdout is not None
+                out_lines: list[str] = []
+                for line in proc.stdout:
+                    clean = line.strip()
+                    if clean:
+                        out_lines.append(clean)
+                rc = proc.wait(timeout=180)
+                with self._lock:
+                    self._device_login_state["logs"] = out_lines[-20:]
+                    self._device_login_state["status"] = "authenticated" if rc == 0 else "failed"
+                    self._device_login_state["message"] = (
+                        "浏览器交互登录成功！已刷新本机 Azure CLI 会话。"
+                        if rc == 0
+                        else f"交互登录未完成：{' '.join(out_lines[-2:])[:200]}"
+                    )
+            except Exception as exc:
+                with self._lock:
+                    self._device_login_state["status"] = "failed"
+                    self._device_login_state["message"] = str(exc)
+
+        threading.Thread(target=_browser_worker, daemon=True).start()
+        return self._device_login_state
+
     def start_device_code_login(self) -> dict[str, Any]:
         az_bin = self.resolve_az_binary()
         if not az_bin:
@@ -189,7 +237,7 @@ class AzCliManager:
                 "status": "awaiting_user_code",
                 "user_code": None,
                 "verification_url": "https://microsoft.com/devicelogin",
-                "message": "正在向 Microsoft Entra ID 申请设备授权码...",
+                "message": "正在向 Microsoft Entra ID 申请设备授权码（仅适用于无浏览器的远端无头 Linux 服务器；注意：微软内部及严格受控租户的条件访问策略可能禁止设备码流，本机桌面端请改用「唤起本机浏览器登录」）...",
                 "logs": [],
             }
 

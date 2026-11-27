@@ -263,23 +263,23 @@ export const FreshnessBadge: React.FC<{
   cacheMeta?: CacheMeta;
   provenanceLabel?: string;
   onForceSync?: () => Promise<void>;
-}> = ({ cacheMeta, provenanceLabel = "5m 智能缓存", onForceSync }) => {
+}> = ({ cacheMeta, provenanceLabel = "5m 只读缓存", onForceSync }) => {
   const age = cacheMeta?.age_seconds ?? 0;
-  const ageText = age < 10 ? "刚刚更新" : age < 60 ? `${age}s 前更新` : `${Math.floor(age / 60)}m 前更新`;
+  const ageText = age < 10 ? "刚刚同步" : age < 60 ? `${age}s 前` : `${Math.floor(age / 60)}m 前`;
 
   return (
     <div className="inline-flex flex-wrap items-center gap-2 text-[11px]">
       <span className="rounded-full bg-[#F5F5F7] px-2.5 py-1 font-mono-tabular text-[#515154]">
-        {provenanceLabel} · {cacheMeta?.syncing_in_background ? "后台静默同步中..." : ageText}
+        {provenanceLabel} · {cacheMeta?.syncing_in_background ? "后台只读同步中..." : ageText}
       </span>
       {onForceSync && (
         <ActionButton
           size="sm"
           variant="secondary"
-          label="强制同步云端"
-          busyLabel="拉取 ARM..."
-          doneLabel="已是最新"
-          actionHint="跳过 5 分钟本地缓存，立即向 Azure ARM 接口重新拉取最新资源、模型与配额"
+          label="只读刷新云端资产"
+          busyLabel="只读拉取中..."
+          doneLabel="资产已对齐"
+          actionHint="100% 纯只读 GET：仅同步订阅名、Foundry 资源安全状态、模型部署列表、TPM 配额上限与 Monitor 聚合计数；绝不修改云端配置、绝不读取对话内容"
           icon={<RefreshCw className="h-3 w-3" />}
           onClick={onForceSync}
         />

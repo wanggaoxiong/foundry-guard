@@ -31,10 +31,25 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
     expect(primitives).toContain('autoComplete="off"');
   });
 
-  it("preserves Live/Demo workspace badge visibility on mobile/iPad viewports (<1024px) and includes dev viewport switcher", () => {
+  it("preserves Live/Demo workspace badge visibility on mobile/iPad viewports (<1024px) and includes non-overlapping header dev viewport switcher", () => {
     const appSource = RAW_TSX_MODULES["./App.tsx"] || "";
     expect(appSource).toContain("Azure Live");
     expect(appSource).toContain("devViewport");
     expect(appSource).not.toContain("hidden items-center gap-2 lg:flex");
+    expect(appSource).not.toContain("fixed bottom-4 right-4");
+  });
+
+  it("wires 5-pillar capability compass, 5D 4D ledger (Input/Cache Read/Cache Write/Output + key lifecycle), and GitHub Copilot ACR hub", () => {
+    const appSource = RAW_TSX_MODULES["./App.tsx"] || "";
+    expect(appSource).toContain("CapabilityCompassStrip");
+    expect(appSource).toContain("UnifiedLedgerHubView");
+
+    const ledgerHub = RAW_TSX_MODULES["./components/UnifiedLedgerHubView.tsx"] || "";
+    expect(ledgerHub).toContain("by_key_lifecycle");
+    expect(ledgerHub).toContain("cache_write_tokens");
+    expect(ledgerHub).toContain("GitHub Copilot");
+
+    const settingsView = RAW_TSX_MODULES["./components/LocalAndSettingsView.tsx"] || "";
+    expect(settingsView).toContain("唤起本机浏览器登录");
   });
 });

@@ -25,13 +25,17 @@ def hash_virtual_key(raw_vk: str) -> str:
 
 SENSITIVE_SETTINGS_FIELDS: dict[str, tuple[str, ...]] = {
     "connection_settings": ("client_secret", "bearer_token"),
-    "notification_channels": ("sms_webhook_url", "teams_webhook_url"),
+    "notification_channels": ("sms_webhook_url", "teams_webhook_url", "smtp_password"),
+    "github_copilot_settings": ("github_token",),
 }
 
 DEFAULT_MODEL_PRICING = [
+    ("gpt-6.2-terra", 3.20, 0.32, 3.20, 12.80),
     ("gpt-6.2-sol", 3.00, 0.30, 3.00, 12.00),
     ("gpt-6.2-astra", 2.80, 0.28, 2.80, 11.20),
+    ("gpt-6.1-terra", 2.90, 0.29, 2.90, 11.60),
     ("gpt-6.1-sol", 2.60, 0.26, 2.60, 10.40),
+    ("gpt-6.1-luna", 2.40, 0.24, 2.40, 9.60),
     ("gpt-6-astra", 2.50, 0.25, 2.50, 10.00),
     ("gpt-5.6-sol", 2.50, 0.25, 2.50, 10.00),
     ("gpt-5.4-pro", 5.00, 0.50, 5.00, 20.00),
@@ -695,13 +699,13 @@ class Database:
                         {
                             "provider_id": "foundry-guard",
                             "provider_name": "Azure Foundry (Guard Managed)",
-                            "model": "gpt-5.4",
+                            "model": "gpt-6.2-terra",
                             "reasoning_effort": "medium",
                             "base_url": "http://127.0.0.1:8787/v1",
                             "env_key": "AZURE_API_KEY",
                             "wire_api": "responses",
                             "multi_agent": True,
-                            "revision": 4,
+                            "revision": 5,
                         }
                     ),
                     now_iso,
@@ -712,6 +716,11 @@ class Database:
                         {
                             "email_to": "secops@contoso.com",
                             "smtp_host": "",
+                            "smtp_port": 587,
+                            "smtp_user": "",
+                            "smtp_password": "",
+                            "smtp_from": "",
+                            "smtp_use_tls": True,
                             "sms_to": "+8613800138000",
                             "sms_webhook_url": "",
                             "teams_webhook_url": "",
@@ -720,10 +729,28 @@ class Database:
                     now_iso,
                 ),
                 (
+                    "github_copilot_settings",
+                    json.dumps(
+                        {
+                            "enabled": False,
+                            "org_or_enterprise": "",
+                            "scope_type": "org",
+                            "auth_mode": "gh_cli",
+                            "github_token": "",
+                            "plan_tier": "enterprise",
+                            "assigned_seats_override": 0,
+                            "azure_acr_subscription_id": "",
+                            "monthly_overage_cap_usd": 500.0,
+                        }
+                    ),
+                    now_iso,
+                ),
+                (
                     "voice_copilot",
                     json.dumps(
                         {
-                            "brain_deployment": "gpt-5.4-mini",
+                            "recognition_mode": "browser_local_first",
+                            "brain_deployment": "gpt-6.2-sol",
                             "realtime_deployment": "gpt-realtime-2.1",
                             "transcribe_deployment": "gpt-4o-transcribe",
                             "region": "eastus",
@@ -738,37 +765,40 @@ class Database:
                 default_settings,
             )
 
-            catalog_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM foundry_catalog").fetchone()["cnt"]
-            if catalog_cnt == 0:
-                base_catalog = [
-                    ("eastus", "gpt-6.2-sol", "2026-11-17", "OpenAI", json.dumps(["GlobalStandard", "DataZoneStandard"]), 2000),
-                    ("eastus", "gpt-6.2-astra", "2026-11-17", "OpenAI", json.dumps(["GlobalStandard", "DataZoneStandard"]), 2000),
-                    ("eastus", "gpt-6-astra", "2026-09-03", "OpenAI", json.dumps(["GlobalStandard", "DataZoneStandard"]), 1000),
-                    ("eastus", "gpt-5.6-sol", "2026-07-09", "OpenAI", json.dumps(["GlobalStandard"]), 1000),
-                    ("eastus", "gpt-5.4", "2026-03-05", "OpenAI", json.dumps(["GlobalStandard"]), 1000),
-                    ("eastus", "gpt-5.4-mini", "2026-03-17", "OpenAI", json.dumps(["GlobalStandard"]), 1000),
-                    ("eastus2", "gpt-6.2-sol", "2026-11-17", "OpenAI", json.dumps(["GlobalStandard", "DataZoneStandard"]), 2000),
-                    ("eastus2", "gpt-6.1-sol", "2026-09-29", "OpenAI", json.dumps(["GlobalStandard"]), 1000),
-                    ("eastus2", "gpt-5.4-pro", "2026-03-05", "OpenAI", json.dumps(["GlobalStandard"]), 500),
-                    ("eastus2", "gpt-5.4", "2026-06-01", "OpenAI", json.dumps(["GlobalStandard"]), 1000),
-                    ("eastus2", "gpt-5.3-codex", "2026-02-24", "OpenAI", json.dumps(["GlobalStandard"]), 500),
-                    ("eastus2", "gpt-realtime-2.1", "2026-07-07", "OpenAI", json.dumps(["GlobalStandard"]), 250),
-                    ("eastus2", "DeepSeek-V4-Pro", "2026-04-23", "DeepSeek", json.dumps(["GlobalStandard"]), 1000),
-                    ("swedencentral", "gpt-6.2-sol", "2026-11-17", "OpenAI", json.dumps(["GlobalStandard"]), 2000),
-                    ("swedencentral", "gpt-5.4", "2026-06-01", "OpenAI", json.dumps(["GlobalStandard"]), 1000),
-                    ("swedencentral", "gpt-4.1-mini", "2025-11-15", "OpenAI", json.dumps(["GlobalStandard"]), 1200),
-                    ("swedencentral", "claude-sonnet-4.5", "2026-02-01", "Anthropic", json.dumps(["GlobalStandard"]), 500),
-                    ("westus3", "gpt-5.4", "2026-06-01", "OpenAI", json.dumps(["GlobalStandard"]), 800),
-                    ("westus3", "deepseek-r1", "2025-09-01", "DeepSeek", json.dumps(["GlobalStandard"]), 600),
-                ]
-                conn.executemany(
-                    """
-                    INSERT OR IGNORE INTO foundry_catalog (
-                        region, model_name, model_version, model_format, skus_json, max_capacity
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    base_catalog,
-                )
+            base_catalog = [
+                ("eastus", "gpt-6.2-terra", "2026-11-20", "OpenAI", json.dumps(["GlobalStandard", "DataZoneStandard"]), 2000),
+                ("eastus", "gpt-6.2-sol", "2026-11-17", "OpenAI", json.dumps(["GlobalStandard", "DataZoneStandard"]), 2000),
+                ("eastus", "gpt-6.2-astra", "2026-11-17", "OpenAI", json.dumps(["GlobalStandard", "DataZoneStandard"]), 2000),
+                ("eastus", "gpt-6.1-luna", "2026-10-12", "OpenAI", json.dumps(["GlobalStandard", "DataZoneStandard"]), 2000),
+                ("eastus", "gpt-6-astra", "2026-09-03", "OpenAI", json.dumps(["GlobalStandard", "DataZoneStandard"]), 1000),
+                ("eastus", "gpt-5.6-sol", "2026-07-09", "OpenAI", json.dumps(["GlobalStandard"]), 1000),
+                ("eastus", "gpt-5.4", "2026-03-05", "OpenAI", json.dumps(["GlobalStandard"]), 1000),
+                ("eastus", "gpt-5.4-mini", "2026-03-17", "OpenAI", json.dumps(["GlobalStandard"]), 1000),
+                ("eastus2", "gpt-6.2-terra", "2026-11-20", "OpenAI", json.dumps(["GlobalStandard", "DataZoneStandard"]), 2000),
+                ("eastus2", "gpt-6.2-sol", "2026-11-17", "OpenAI", json.dumps(["GlobalStandard", "DataZoneStandard"]), 2000),
+                ("eastus2", "gpt-6.1-luna", "2026-10-12", "OpenAI", json.dumps(["GlobalStandard"]), 1500),
+                ("eastus2", "gpt-6.1-sol", "2026-09-29", "OpenAI", json.dumps(["GlobalStandard"]), 1000),
+                ("eastus2", "gpt-5.4-pro", "2026-03-05", "OpenAI", json.dumps(["GlobalStandard"]), 500),
+                ("eastus2", "gpt-5.4", "2026-06-01", "OpenAI", json.dumps(["GlobalStandard"]), 1000),
+                ("eastus2", "gpt-5.3-codex", "2026-02-24", "OpenAI", json.dumps(["GlobalStandard"]), 500),
+                ("eastus2", "gpt-realtime-2.1", "2026-07-07", "OpenAI", json.dumps(["GlobalStandard"]), 250),
+                ("eastus2", "DeepSeek-V4-Pro", "2026-04-23", "DeepSeek", json.dumps(["GlobalStandard"]), 1000),
+                ("swedencentral", "gpt-6.2-terra", "2026-11-20", "OpenAI", json.dumps(["GlobalStandard"]), 2000),
+                ("swedencentral", "gpt-6.2-sol", "2026-11-17", "OpenAI", json.dumps(["GlobalStandard"]), 2000),
+                ("swedencentral", "gpt-5.4", "2026-06-01", "OpenAI", json.dumps(["GlobalStandard"]), 1000),
+                ("swedencentral", "gpt-4.1-mini", "2025-11-15", "OpenAI", json.dumps(["GlobalStandard"]), 1200),
+                ("swedencentral", "claude-sonnet-4.5", "2026-02-01", "Anthropic", json.dumps(["GlobalStandard"]), 500),
+                ("westus3", "gpt-5.4", "2026-06-01", "OpenAI", json.dumps(["GlobalStandard"]), 800),
+                ("westus3", "deepseek-r1", "2025-09-01", "DeepSeek", json.dumps(["GlobalStandard"]), 600),
+            ]
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO foundry_catalog (
+                    region, model_name, model_version, model_format, skus_json, max_capacity
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                base_catalog,
+            )
 
             if not self.seed_demo:
                 p_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM principals").fetchone()["cnt"]
@@ -786,8 +816,8 @@ class Database:
                         (
                             "usr-admin-live",
                             "admin@local.foundry",
-                            "Foundry Administrator",
-                            "Platform Security",
+                            "本机默认受控网关凭证 (系统初始化槽位)",
+                            "Local Gateway Default",
                             "admin",
                             "entra_rbac",
                             "[sha256-hashed-only]",

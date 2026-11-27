@@ -367,6 +367,66 @@ class AzureFoundryControlEngine:
                     reg_rows,
                 )
 
+        # Resilient Fallback 1: Read 0ms offline local `az account list` cache if ARM HTTPS timed out!
+        if not all_parsed:
+            az_bin = self.az_manager.resolve_az_binary()
+            if az_bin:
+                try:
+                    proc = subprocess.run([az_bin, "account", "list", "--output", "json"], capture_output=True, text=True, timeout=4, check=False)
+                    if proc.returncode == 0:
+                        for s in json.loads(proc.stdout):
+                            if s.get("state") and s.get("state") != "Enabled":
+                                continue
+                            sid = str(s.get("id") or "")
+                            if not sid or sid in seen_sub_ids:
+                                continue
+                            seen_sub_ids.add(sid)
+                            sname = str(s.get("name") or sid)
+                            tid = str(s.get("tenantId") or "")
+                            all_parsed.append(
+                                {
+                                    "id": sid,
+                                    "name": sname,
+                                    "state": "Enabled",
+                                    "is_default": bool(s.get("isDefault")) or sid == default_sub_id,
+                                    "account_id": "acct-host-default",
+                                    "account_alias": "本机默认 Azure CLI 账号 (~/.azure)",
+                                    "cloud_env": "AzureCloud",
+                                    "tenant_id": tid,
+                                }
+                            )
+                            reg_rows.append((sid, sname, "acct-host-default", "本机默认 Azure CLI 账号 (~/.azure)", tid, "AzureCloud", now_iso))
+                        if reg_rows:
+                            with self.db.connect() as conn:
+                                conn.executemany(
+                                    """
+                                    INSERT OR REPLACE INTO subscription_registry (
+                                        subscription_id, subscription_name, account_id, account_alias, tenant_id, cloud_env, synced_at
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    reg_rows,
+                                )
+                except Exception:
+                    pass
+
+        # Resilient Fallback 2: Read previously persisted subscription_registry rows from SQLite!
+        if not all_parsed:
+            with self.db.connect() as conn:
+                cached_regs = conn.execute("SELECT * FROM subscription_registry ORDER BY subscription_name ASC").fetchall()
+            for cr in cached_regs:
+                all_parsed.append(
+                    {
+                        "id": cr["subscription_id"],
+                        "name": cr["subscription_name"],
+                        "state": "Enabled",
+                        "is_default": cr["subscription_id"] == default_sub_id,
+                        "account_id": cr["account_id"],
+                        "account_alias": cr["account_alias"],
+                        "cloud_env": cr["cloud_env"],
+                        "tenant_id": cr["tenant_id"],
+                    }
+                )
+
         if all_parsed:
             self._subs_cache = (all_parsed, now + 300.0)
         return all_parsed
@@ -644,7 +704,11 @@ class AzureFoundryControlEngine:
 
                     if synced_dep_rows and not cfg.get("brain_resource_name"):
                         preferred = next(
-                            (d for d in synced_dep_rows if d[5] in ("gpt-6.2-sol", "gpt-5.4-mini", "gpt-5.4")),
+                            (
+                                d
+                                for d in synced_dep_rows
+                                if d[5] in ("gpt-6.2-terra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-luna", "gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-sol", "gpt-5.4")
+                            ),
                             synced_dep_rows[0],
                         )
                         conn.execute("UPDATE foundry_deployments SET is_voice_brain = 1 WHERE id = ?", (preferred[0],))
@@ -696,11 +760,54 @@ class AzureFoundryControlEngine:
                 self._last_sync_ts = time.monotonic()
                 self._last_synced_iso = utc_now_iso()
 
+        codex_toml_txt = ""
+        claude_cfg_txt = ""
+        try:
+            c_path = Path.home() / ".codex" / "config.toml"
+            if c_path.is_file():
+                codex_toml_txt = c_path.read_text(encoding="utf-8", errors="ignore").lower()
+            cl_path = Path.home() / ".claude" / "settings.json"
+            if cl_path.is_file():
+                claude_cfg_txt = cl_path.read_text(encoding="utf-8", errors="ignore").lower()
+        except Exception:
+            pass
+
         with self.db.connect() as conn:
             sub_map = {
                 r["subscription_id"]: dict(r)
                 for r in conn.execute("SELECT * FROM subscription_registry").fetchall()
             }
+            ledger_tools_rows = conn.execute(
+                """
+                SELECT resource_name, client_tool, COUNT(*) AS cnt
+                FROM request_ledger
+                WHERE prompt_preview NOT LIKE '%Probe]%' AND principal_email != 'canary-sim@sandbox.local'
+                GROUP BY resource_name, client_tool
+                """
+            ).fetchall()
+            direct_res_active = {
+                r["resource_name"]: int(r["s"])
+                for r in conn.execute(
+                    "SELECT resource_name, COALESCE(SUM(requests_count), 0) AS s FROM cloud_direct_metrics GROUP BY resource_name"
+                ).fetchall()
+            }
+            gw_bridged = conn.execute("SELECT COUNT(*) AS cnt FROM gateway_nodes").fetchone()["cnt"] > 0
+
+            tools_by_res: dict[str, list[str]] = {}
+            for ltr in ledger_tools_rows:
+                rn = str(ltr["resource_name"])
+                ct = str(ltr["client_tool"])
+                label_map = {
+                    "codex-cli": "Codex CLI / App (:8787)",
+                    "cursor-ide": "Cursor IDE (:8787)",
+                    "litellm-proxy": "LiteLLM 代理集群",
+                    "newapi-gateway": "NewAPI 代理集群",
+                    "python-sdk": "Python / OpenAI SDK",
+                }
+                pretty = label_map.get(ct, ct)
+                if pretty not in tools_by_res.setdefault(rn, []):
+                    tools_by_res[rn].append(pretty)
+
             all_res = [dict(r) for r in conn.execute("SELECT * FROM foundry_resources ORDER BY region, name").fetchall()]
             resources = []
             allowed_res_names: set[str] = set()
@@ -713,14 +820,35 @@ class AzureFoundryControlEngine:
                     continue
                 if subscription_id and r["subscription_id"] != subscription_id:
                     continue
+
+                r_low = r["name"].lower()
+                detected_clients = list(tools_by_res.get(r["name"], []))
+                if r_low in codex_toml_txt and "Codex App / CLI (本机直连)" not in detected_clients:
+                    detected_clients.insert(0, "Codex App / CLI (本机直连)")
+                if r_low in claude_cfg_txt and "Claude Code (本机直连)" not in detected_clients:
+                    detected_clients.append("Claude Code (本机直连)")
+                if direct_res_active.get(r["name"], 0) > 0 and not any("直连" in x for x in detected_clients):
+                    detected_clients.append(f"云端 SDK / CLI 直连 ({direct_res_active[r['name']]} calls)")
+                if gw_bridged and "LiteLLM / NewAPI 渠道已关联" not in detected_clients:
+                    detected_clients.append("LiteLLM / NewAPI 渠道已关联")
+                r["active_client_tools"] = detected_clients
                 resources.append(r)
                 allowed_res_names.add(r["name"])
 
+            res_sub_lookup = {r["name"]: (r["subscription_id"], r["subscription_name"], r["endpoint"]) for r in resources}
             all_projs = [dict(p) for p in conn.execute("SELECT * FROM foundry_projects ORDER BY region, project_name").fetchall()]
             projects = [p for p in all_projs if (not account_id and not subscription_id) or p["resource_name"] in allowed_res_names]
 
             all_deps = [dict(d) for d in conn.execute("SELECT * FROM foundry_deployments ORDER BY region, deployment_name").fetchall()]
-            deployments = [d for d in all_deps if (not account_id and not subscription_id) or d["resource_name"] in allowed_res_names]
+            deployments = []
+            for d in all_deps:
+                if (account_id or subscription_id) and d["resource_name"] not in allowed_res_names:
+                    continue
+                sub_info = res_sub_lookup.get(d["resource_name"], ("", "", ""))
+                d["subscription_id"] = sub_info[0]
+                d["subscription_name"] = sub_info[1]
+                d["endpoint"] = sub_info[2]
+                deployments.append(d)
 
             catalog = [
                 {**dict(c), "skus": json.loads(c["skus_json"])}

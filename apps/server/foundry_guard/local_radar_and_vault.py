@@ -355,12 +355,14 @@ class LocalRadarAndConfigVault:
 
         # Dimension 5: Conflicting keys across multiple local files (Config Drift)
         if len(seen_key_fingerprints) > 1:
+            drift_files = sorted({p for paths in seen_key_fingerprints.values() for p in paths})
             findings.append(
                 {
                     "id": "drift-multi-keys",
                     "category": "ENV_CONFIG_DRIFT",
                     "severity": "medium",
                     "file_path": str(base_dir),
+                    "affected_files": drift_files,
                     "title": f"检测到 {len(seen_key_fingerprints)} 把不同时期的 API Key 同时散落在多个配置文件中",
                     "detail": "多处环境变量相互覆盖会导致 Codex / SDK 偶发 401 鉴权报错，建议一键收敛至单一受管配置。",
                     "remediable": True,
@@ -397,11 +399,48 @@ class LocalRadarAndConfigVault:
 
         planned_edits: dict[str, dict[str, Any]] = {}
 
+        def _apply_secret_or_mode_edit(file_target: Path, category: str) -> None:
+            if not file_target.is_file():
+                return
+            entry = planned_edits.get(str(file_target))
+            before = entry["before"] if entry else file_target.read_text(encoding="utf-8", errors="ignore")
+            after = entry["after"] if entry else before
+            b_mode = entry["before_mode"] if entry else stat.S_IMODE(file_target.stat().st_mode)
+            a_mode = entry["after_mode"] if entry else b_mode
+
+            if category in ("PLAINTEXT_SECRET_SPRAWL", "ENV_CONFIG_DRIFT"):
+                new_lines: list[str] = []
+                for line in after.splitlines():
+                    if not line.lstrip().startswith("#"):
+                        line = re.sub(
+                            r"(AZURE_(?:OPENAI_)?API_KEY|FOUNDRY_API_KEY|OPENAI_API_KEY)(\s*[=:]\s*)(['\"]?)([A-Za-z0-9_\-\.]{16,})\3",
+                            rf"\1\2\3{replacement_virtual_key}\3",
+                            line,
+                        )
+                        line = re.sub(
+                            r"(AZURE_OPENAI_ENDPOINT|OPENAI_BASE_URL)(\s*[=:]\s*)(['\"]?)(https?://[^\s'\"]+)\3",
+                            r"\1\2\3http://127.0.0.1:8787\3",
+                            line,
+                        )
+                    new_lines.append(line)
+                after = "\n".join(new_lines) + ("\n" if before.endswith("\n") else "")
+
+            if category == "INSECURE_FILE_MODE":
+                a_mode = 0o600
+
+            planned_edits[str(file_target)] = {
+                "existed": True,
+                "before": before,
+                "after": after,
+                "before_mode": b_mode,
+                "after_mode": a_mode,
+            }
+
         for f in selected_findings:
             fpath = Path(f["file_path"])
-            if f["category"] == "GITIGNORE_MISSING":
-                before = fpath.read_text(encoding="utf-8") if fpath.exists() else ""
-                existed = fpath.exists()
+            if f["category"] == "GITIGNORE_MISSING" and not fpath.is_dir():
+                existed = fpath.is_file()
+                before = fpath.read_text(encoding="utf-8") if existed else ""
                 after = (before.rstrip() + "\n.env\n.env.*\n").lstrip("\n")
                 planned_edits[str(fpath)] = {
                     "existed": existed,
@@ -410,40 +449,11 @@ class LocalRadarAndConfigVault:
                     "before_mode": stat.S_IMODE(fpath.stat().st_mode) if existed else 0o644,
                     "after_mode": 0o644,
                 }
-            elif fpath.exists():
-                entry = planned_edits.get(str(fpath))
-                before = entry["before"] if entry else fpath.read_text(encoding="utf-8", errors="ignore")
-                after = entry["after"] if entry else before
-                b_mode = entry["before_mode"] if entry else stat.S_IMODE(fpath.stat().st_mode)
-                a_mode = entry["after_mode"] if entry else b_mode
-
-                if f["category"] in ("PLAINTEXT_SECRET_SPRAWL", "ENV_CONFIG_DRIFT"):
-                    new_lines: list[str] = []
-                    for line in after.splitlines():
-                        if not line.lstrip().startswith("#"):
-                            line = re.sub(
-                                r"(AZURE_(?:OPENAI_)?API_KEY|FOUNDRY_API_KEY|OPENAI_API_KEY)(\s*[=:]\s*)(['\"]?)([A-Za-z0-9_\-\.]{16,})\3",
-                                rf"\1\2\3{replacement_virtual_key}\3",
-                                line,
-                            )
-                            line = re.sub(
-                                r"(AZURE_OPENAI_ENDPOINT|OPENAI_BASE_URL)(\s*[=:]\s*)(['\"]?)(https?://[^\s'\"]+)\3",
-                                r"\1\2\3http://127.0.0.1:8787\3",
-                                line,
-                            )
-                        new_lines.append(line)
-                    after = "\n".join(new_lines) + ("\n" if before.endswith("\n") else "")
-
-                if f["category"] == "INSECURE_FILE_MODE":
-                    a_mode = 0o600
-
-                planned_edits[str(fpath)] = {
-                    "existed": True,
-                    "before": before,
-                    "after": after,
-                    "before_mode": b_mode,
-                    "after_mode": a_mode,
-                }
+            elif f["category"] == "ENV_CONFIG_DRIFT":
+                for af in f.get("affected_files") or []:
+                    _apply_secret_or_mode_edit(Path(af), "ENV_CONFIG_DRIFT")
+            elif fpath.is_file():
+                _apply_secret_or_mode_edit(fpath, f["category"])
 
         diffs: list[dict[str, Any]] = []
         for path_str, edit in planned_edits.items():

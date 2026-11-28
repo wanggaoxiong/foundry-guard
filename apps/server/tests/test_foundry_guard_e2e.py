@@ -502,7 +502,26 @@ def test_local_5d_security_scan_diff_vault_and_fg_cli_rollback(client: TestClien
     assert (env_file.stat().st_mode & 0o777) == 0o644
     assert not (proj_dir / ".gitignore").exists()
 
-    # 5. Also verify standalone `fg-cli disambiguate` CLI entrypoint
+    # 5. Permanent Regression (v5.0.2): Default 2-key `sandbox` scope emits `ENV_CONFIG_DRIFT` (whose file_path is a directory)
+    #    and MUST cleanly preview diffs, commit Vault snapshot, and roll back with ZERO IsADirectoryError!
+    sb_scan = client.post("/api/v1/local/scan", json={"scan_scope": "sandbox"}).json()
+    assert any(f["category"] == "ENV_CONFIG_DRIFT" for f in sb_scan["findings"])
+    sb_prev = client.post("/api/v1/local/harden", json={"scan_scope": "sandbox", "preview_only": True})
+    assert sb_prev.status_code == 200
+    assert sb_prev.json()["preview_only"] is True
+    assert len(sb_prev.json()["diffs"]) >= 3
+
+    sb_apply = client.post(
+        "/api/v1/local/harden",
+        json={"scan_scope": "sandbox", "preview_only": False, "commit_label": "Sandbox 2-Key Convergence"},
+    )
+    assert sb_apply.status_code == 200
+    sb_ver = sb_apply.json()["version"]["version_id"]
+    sb_rb = client.post("/api/v1/local/vault/rollback", json={"version_id": sb_ver})
+    assert sb_rb.status_code == 200
+    assert sb_rb.json()["status"] == "rolled_back"
+
+    # 6. Also verify standalone `fg-cli disambiguate` CLI entrypoint
     cli_proc = subprocess.run(
         [sys.executable, "-m", "foundry_guard.cli", "--state-dir", str(tmp_path / "cli-state"), "disambiguate", "帮我在美东地区创建gpt 6.242的模型。"],
         capture_output=True,

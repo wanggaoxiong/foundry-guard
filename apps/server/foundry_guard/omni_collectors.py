@@ -233,6 +233,7 @@ class OmniTelemetryCollector:
                                 "cache_write_tokens": 0,
                                 "output_tokens": output_i,
                             },
+                            avg_prompt_per_call=prompt_i / max(1, reqs_i),
                         )
                         bucket_id = hashlib.sha256(f"{r_name}:{dep_name}:{norm_ts}".encode()).hexdigest()[:20]
                         upserted_rows.append(

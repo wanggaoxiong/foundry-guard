@@ -164,6 +164,7 @@ class UnifiedLedgerAndTopologyEngine:
                         "output_tokens": int(r["output_tokens"]),
                     },
                     sku=sku,
+                    service_tier=str(r.get("service_tier") or "default"),
                 )
             else:
                 rates_i = self.telemetry.get_model_rates_info(r["model_name"])
@@ -226,10 +227,12 @@ class UnifiedLedgerAndTopologyEngine:
                 continue
             u_in = max(0, p_tok - cr_tok)
             sku = dep_sku_map.get((d["resource_name"], d["deployment_name"]), "GlobalStandard")
+            eff_r = max(1, reqs)
             c_calc = self.telemetry.calculate_cost(
                 d["model_name"],
                 {"uncached_input_tokens": u_in, "cache_read_tokens": cr_tok, "cache_write_tokens": 0, "output_tokens": out_tok},
                 sku=sku,
+                avg_prompt_per_call=p_tok / eff_r,
             )
             net_direct.append(
                 {
@@ -476,6 +479,7 @@ class UnifiedLedgerAndTopologyEngine:
                     "model_name": mn,
                     "resources": set(),
                     "calls": 0,
+                    "long_context_calls": 0,
                     "ttfts": [],
                     "uncached_input_tokens": 0,
                     "cache_read_tokens": 0,
@@ -489,6 +493,10 @@ class UnifiedLedgerAndTopologyEngine:
             )
             slot["resources"].add(f"{row['resource_name']} ({row['region']})")
             slot["calls"] += row["calls"]
+            row_prompt_avg = (row["uncached_input_tokens"] + row["cache_read_tokens"] + row["cache_write_tokens"]) / max(1, row["calls"])
+            r_cliff = int(slot["rates"].get("context_cliff_tokens") or 0)
+            if r_cliff > 0 and float(slot["rates"].get("long_context_multiplier") or 1.0) > 1.0 and row_prompt_avg > r_cliff:
+                slot["long_context_calls"] += row["calls"]
             if row["ttft_ms"] > 0:
                 slot["ttfts"].append(row["ttft_ms"])
             slot["uncached_input_tokens"] += row["uncached_input_tokens"]
@@ -504,11 +512,25 @@ class UnifiedLedgerAndTopologyEngine:
             ttfts_s = sorted(m["ttfts"])
             p50 = ttfts_s[len(ttfts_s) // 2] if ttfts_s else 0
             prompt_sum = m["uncached_input_tokens"] + m["cache_read_tokens"] + m["cache_write_tokens"]
+            avg_p = int(round(prompt_sum / max(1, m["calls"])))
+            cliff_tok = int(m["rates"].get("context_cliff_tokens") or 0)
+            l_mult = float(m["rates"].get("long_context_multiplier") or 1.0)
+            if m["long_context_calls"] > 0:
+                tier_badge = f"长程 >{cliff_tok // 1000}K ({m['long_context_calls']}/{m['calls']}次 · {l_mult:g}x)"
+            elif cliff_tok > 0 and avg_p >= cliff_tok * 0.72:
+                tier_badge = f"均 {avg_p // 1000}K/次 · 近 {cliff_tok // 1000}K 长程线"
+            elif cliff_tok > 0:
+                tier_badge = f"标准程 ≤{cliff_tok // 1000}K"
+            else:
+                tier_badge = "统一单价档"
             by_model_4d.append(
                 {
                     "model_name": m["model_name"],
                     "resources": sorted(m["resources"]),
                     "calls": m["calls"],
+                    "long_context_calls": m["long_context_calls"],
+                    "avg_prompt_per_call": avg_p,
+                    "pricing_tier_badge": tier_badge,
                     "p50_ttft_ms": p50,
                     "uncached_input_tokens": m["uncached_input_tokens"],
                     "cache_read_tokens": m["cache_read_tokens"],

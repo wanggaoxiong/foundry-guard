@@ -455,6 +455,8 @@ export const Model4DBreakdownCard: React.FC<{
     cache_read_per_1m: string;
     cache_write_per_1m: string;
     output_per_1m: string;
+    cliff_k: string;
+    long_mult: string;
   } | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
@@ -467,18 +469,30 @@ export const Model4DBreakdownCard: React.FC<{
       return;
     }
     setExpandedModel(m.model_name);
-    const r = m.rates || { input_per_1m: 2.0, cache_read_per_1m: 0.2, cache_write_per_1m: 2.5, output_per_1m: 8.0, rate_source: "catalog" };
+    const r = m.rates || {
+      input_per_1m: 2.0,
+      cache_read_per_1m: 0.2,
+      cache_write_per_1m: 2.5,
+      output_per_1m: 8.0,
+      context_cliff_tokens: 0,
+      long_context_multiplier: 1.0,
+      rate_source: "catalog",
+    };
     setEditingRates({
       model_name: m.model_name,
       input_per_1m: String(r.input_per_1m),
       cache_read_per_1m: String(r.cache_read_per_1m),
       cache_write_per_1m: String(r.cache_write_per_1m),
       output_per_1m: String(r.output_per_1m),
+      cliff_k: String(Math.round((r.context_cliff_tokens || 0) / 1000)),
+      long_mult: String(r.long_context_multiplier || 1.0),
     });
   };
 
   const saveModelRate = async () => {
     if (!editingRates) return;
+    const cliffTok = Math.max(0, Math.round((Number(editingRates.cliff_k) || 0) * 1000));
+    const longMult = Math.max(1.0, Number(editingRates.long_mult) || 1.0);
     await apiFetch("/api/v1/pricing", {
       method: "PUT",
       body: JSON.stringify({
@@ -487,9 +501,11 @@ export const Model4DBreakdownCard: React.FC<{
         cache_read_per_1m: Math.max(0, Number(editingRates.cache_read_per_1m) || 0),
         cache_write_per_1m: Math.max(0, Number(editingRates.cache_write_per_1m) || 0),
         output_per_1m: Math.max(0, Number(editingRates.output_per_1m) || 0),
+        context_cliff_tokens: cliffTok,
+        long_context_multiplier: cliffTok > 0 ? longMult : 1.0,
       }),
     });
-    setSavedNotice(`已更新 ${editingRates.model_name} 单价并重算账单`);
+    setSavedNotice(`已更新 ${editingRates.model_name} 阶梯单价并重算账单`);
     if (onRefreshPulse) await onRefreshPulse();
     setTimeout(() => setSavedNotice(null), 2600);
   };
@@ -604,7 +620,7 @@ export const Model4DBreakdownCard: React.FC<{
                       className={`cursor-pointer transition hover:bg-[#F5F5F7]/70 ${isExp ? "bg-[#F5F5F7]/60" : ""}`}
                     >
                       <td className="px-4 py-3">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-semibold text-[#1D1D1F]">{m.model_name}</span>
                           {(m.paths || []).map((p) => (
                             <span
@@ -620,6 +636,20 @@ export const Model4DBreakdownCard: React.FC<{
                               {p === "direct" ? "直连" : p === "builtin" ? "内置网关" : "远端网关"}
                             </span>
                           ))}
+                          {m.pricing_tier_badge && (
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                (m.long_context_calls || 0) > 0
+                                  ? "bg-purple-500/15 text-purple-900"
+                                  : m.pricing_tier_badge.includes("近")
+                                  ? "bg-amber-500/15 text-amber-900"
+                                  : "bg-[#F5F5F7] text-[#515154]"
+                              }`}
+                              title="自动识别长程上下文阶梯单价（如 Astra/GPT >272K 或 Claude >200K 跳档）"
+                            >
+                              {m.pricing_tier_badge}
+                            </span>
+                          )}
                         </div>
                         <div className="mt-0.5 text-[11px] text-[#86868B] font-mono-tabular truncate max-w-64">
                           {m.deployments && m.deployments.length > 0 ? m.deployments.join(" · ") : "跨区域聚合"}
@@ -728,10 +758,32 @@ export const Model4DBreakdownCard: React.FC<{
                                     min="0"
                                     value={editingRates[field]}
                                     onChange={(e) => setEditingRates({ ...editingRates, [field]: e.target.value })}
-                                    className="w-20 rounded-lg border border-black/12 bg-[#F5F5F7] px-2 py-1 text-[11px] font-mono-tabular"
+                                    className="w-18 rounded-lg border border-black/12 bg-[#F5F5F7] px-2 py-1 text-[11px] font-mono-tabular"
                                   />
                                 </label>
                               ))}
+                              <label className="block" title="单次请求输入超过该千 Token 数时自动切换长程高阶单价（填 0 代表不设长程跳档）">
+                                <span className="block text-[10px] text-purple-700 font-medium">长程线(K)</span>
+                                <input
+                                  type="number"
+                                  step="1"
+                                  min="0"
+                                  value={editingRates.cliff_k}
+                                  onChange={(e) => setEditingRates({ ...editingRates, cliff_k: e.target.value })}
+                                  className="w-16 rounded-lg border border-purple-500/25 bg-purple-50/50 px-2 py-1 text-[11px] font-mono-tabular"
+                                />
+                              </label>
+                              <label className="block" title="跨越长程阈值后的输入/缓存单价倍率（如 2.0x 代表输入翻倍、输出 1.5x）">
+                                <span className="block text-[10px] text-purple-700 font-medium">长程倍率</span>
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  min="1"
+                                  value={editingRates.long_mult}
+                                  onChange={(e) => setEditingRates({ ...editingRates, long_mult: e.target.value })}
+                                  className="w-14 rounded-lg border border-purple-500/25 bg-purple-50/50 px-2 py-1 text-[11px] font-mono-tabular"
+                                />
+                              </label>
                               <ActionButton
                                 size="sm"
                                 variant="primary"

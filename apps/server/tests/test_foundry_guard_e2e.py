@@ -1419,6 +1419,171 @@ def test_v461_azure_openai_cache_match_rate_discount_and_topology_resource_routi
     assert all("direct" not in t["active_paths"] for t in idle_targets)
 
 
+def test_v47_long_context_cliff_service_tier_and_zero_config_copilot_mega_credit(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+    from foundry_guard.github_copilot_governance import GitHubCopilotGovernanceEngine
+
+    # 1. Verify Standard vs Flex (0.5x) vs Priority (1.75x) vs Long-Context Cliff (>272K -> 2.0x Input / 1.5x Output) on gpt-6-astra!
+    std_call = client.post(
+        "/api/v1/telemetry/ingest",
+        json={
+            "principal_email": "alice@contoso.com",
+            "deployment_name": "gpt-6-astra",
+            "model_name": "gpt-6-astra",
+            "service_tier": "default",
+            "usage": {"uncached_input_tokens": 100000, "output_tokens": 0},
+        },
+    ).json()["invocation"]
+    assert abs(std_call["cost_usd"] - 0.25) < 0.0001
+    assert std_call["is_long_context"] is False
+
+    flex_call = client.post(
+        "/api/v1/telemetry/ingest",
+        json={
+            "principal_email": "alice@contoso.com",
+            "deployment_name": "gpt-6-astra",
+            "model_name": "gpt-6-astra",
+            "service_tier": "flex",
+            "usage": {"uncached_input_tokens": 100000, "output_tokens": 0},
+        },
+    ).json()["invocation"]
+    assert abs(flex_call["cost_usd"] - 0.125) < 0.0001
+
+    long_call = client.post(
+        "/api/v1/telemetry/ingest",
+        json={
+            "principal_email": "alice@contoso.com",
+            "deployment_name": "gpt-6-astra",
+            "model_name": "gpt-6-astra",
+            "service_tier": "default",
+            "usage": {"uncached_input_tokens": 300000, "output_tokens": 10000},
+        },
+    ).json()["invocation"]
+    # >272K cliff on gpt-6-astra ($2.50 * 2.0 = $5.00/1M input; $10.00 * 1.5 = $15.00/1M output) -> 0.3 * 5.0 + 0.01 * 15.0 = $1.65!
+    assert long_call["is_long_context"] is True
+    assert abs(long_call["cost_usd"] - 1.65) < 0.001
+
+    pulse_models = client.get("/api/v1/pulse").json()["by_model"]
+    astra_row = next(m for m in pulse_models if m["model_name"] == "gpt-6-astra")
+    assert astra_row["long_context_calls"] >= 1
+    assert "长程" in astra_row["pricing_tier_badge"]
+
+    # Custom Long-Context Cliff calibration via PUT /api/v1/pricing
+    cal = client.put(
+        "/api/v1/pricing",
+        json={
+            "model_name": "gpt-6-astra",
+            "input_per_1m": 2.50,
+            "cache_read_per_1m": 0.25,
+            "cache_write_per_1m": 2.50,
+            "output_per_1m": 10.00,
+            "context_cliff_tokens": 200000,
+            "long_context_multiplier": 2.0,
+        },
+    )
+    assert cal.status_code == 200
+    assert cal.json()["context_cliff_tokens"] == 200000
+
+    # 2. Verify Zero-Config GitHub Copilot Multi-Account Auto-Selection (Enterprise 1M Mega-Pool > Personal Free) + Local 4D/AIU SQLite Read-Only Aggregation!
+    fake_store = tmp_path / "session-store.db"
+    sconn = sqlite3.connect(str(fake_store))
+    sconn.execute(
+        """
+        CREATE TABLE assistant_usage_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            model TEXT NOT NULL,
+            copilot_usage_model TEXT,
+            reasoning_effort TEXT,
+            input_tokens INTEGER,
+            cache_read_tokens INTEGER,
+            cache_write_tokens INTEGER,
+            output_tokens INTEGER,
+            reasoning_tokens INTEGER,
+            request_multiplier REAL,
+            total_nano_aiu INTEGER,
+            time_to_first_token_ms INTEGER,
+            created_at TEXT
+        )
+        """
+    )
+    sconn.execute(
+        """
+        INSERT INTO assistant_usage_events (
+            session_id, model, copilot_usage_model, reasoning_effort,
+            input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
+            reasoning_tokens, request_multiplier, total_nano_aiu, time_to_first_token_ms, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        """,
+        ("sess-1", "gpt-6.2-sol", "gpt-6.2-sol", "high", 200000, 160000, 0, 4000, 1000, 1.0, 12_500_000_000, 260),
+    )
+    sconn.commit()
+    sconn.close()
+
+    bundle = client.app.state.demo_bundle
+    eng = GitHubCopilotGovernanceEngine(bundle.db, bundle.azure_ctl, session_store_path=fake_store)
+    monkeypatch.delenv("FG_AZURE_MODE", raising=False)
+    monkeypatch.setattr(eng, "_discover_gh_keyring_logins", lambda: ["personal_free_user", "emeu_ms_user"])
+    monkeypatch.setattr(eng, "_get_gh_token_for_user", lambda u: f"tok-{u}")
+
+    def _fake_probe(token: str, cache_key: str, force: bool = False) -> dict:
+        if "emeu_ms_user" in token:
+            return {
+                "login": "emeu_ms_user",
+                "copilot_plan": "enterprise",
+                "access_type_sku": "copilot_enterprise_seat_quota",
+                "organizations": ["ms-copilot"],
+                "token_based_billing": True,
+                "quota_reset_date": "2026-12-01",
+                "entitlement": 1000000,
+                "credits_used": 85945,
+                "remaining": 914055,
+                "used_pct": 8.6,
+                "remaining_pct": 91.4,
+                "unlimited_chat": True,
+                "overage_count": 0,
+                "overage_permitted": True,
+                "is_internal_mega_pool": True,
+            }
+        return {
+            "login": "personal_free_user",
+            "copilot_plan": "individual",
+            "access_type_sku": "free_limited_copilot",
+            "organizations": [],
+            "token_based_billing": True,
+            "quota_reset_date": "2026-12-01",
+            "entitlement": 200,
+            "credits_used": 0,
+            "remaining": 200,
+            "used_pct": 0.0,
+            "remaining_pct": 100.0,
+            "unlimited_chat": False,
+            "overage_count": 0,
+            "overage_permitted": False,
+            "is_internal_mega_pool": False,
+        }
+
+    monkeypatch.setattr(eng, "_probe_copilot_user_quota", _fake_probe)
+    live_summary = eng.get_summary(workspace_mode="azure_live", force_refresh=True)
+
+    # Auto-selected the Enterprise 1M Mega-Pool account over the Free account!
+    assert live_summary["detected_github_user"] == "emeu_ms_user"
+    assert len(live_summary["discovered_accounts"]) == 2
+    assert live_summary["personal_seat_quota"]["entitlement"] == 1000000
+    assert live_summary["personal_seat_quota"]["credits_used"] == 85945
+    assert live_summary["personal_seat_quota"]["is_internal_mega_pool"] is True
+
+    # Read-only local SQLite aggregation extracted exact uncached input (200K - 160K = 40K), cache_read (160K), and 12.5 AI Credits!
+    lu = live_summary["local_client_usage"]
+    assert lu["available"] is True
+    assert lu["totals"]["uncached_input_tokens"] == 40000
+    assert lu["totals"]["cache_read_tokens"] == 160000
+    assert lu["totals"]["ai_credits"] == 12.5
+    assert live_summary["commercial_shadow_eval"]["external_enterprise_1seat_usd"] >= 39.0
+
+
 
 
 

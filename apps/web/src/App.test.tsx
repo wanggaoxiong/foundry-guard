@@ -68,6 +68,14 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
     expect(ledgerHub).toContain("by_key_lifecycle");
     expect(ledgerHub).toContain("cache_write_tokens");
     expect(ledgerHub).toContain("GitHub Copilot");
+    expect(ledgerHub).toContain("whitespace-nowrap");
+    expect(ledgerHub).toContain("commercial_shadow_eval");
+    expect(ledgerHub).toContain("personal_seat_quota");
+    expect(ledgerHub).not.toContain("选配点击开启");
+
+    const chartsSource = RAW_TSX_MODULES["./components/AnalyticsCharts.tsx"] || "";
+    expect(chartsSource).toContain("context_cliff_tokens");
+    expect(chartsSource).toContain("long_context_multiplier");
 
     const settingsView = RAW_TSX_MODULES["./components/LocalAndSettingsView.tsx"] || "";
     expect(settingsView).toContain("唤起本机浏览器登录");

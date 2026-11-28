@@ -132,6 +132,8 @@ export interface ModelRateMeta {
   cache_read_per_1m: number;
   cache_write_per_1m: number;
   output_per_1m: number;
+  context_cliff_tokens?: number;
+  long_context_multiplier?: number;
   rate_source: "catalog" | "custom" | "family_ref" | "fallback_estimate";
 }
 
@@ -140,6 +142,9 @@ export interface ModelBreakdownRow {
   deployments?: string[];
   paths?: Array<"direct" | "builtin" | "external">;
   calls: number;
+  long_context_calls?: number;
+  avg_prompt_per_call?: number;
+  pricing_tier_badge?: string;
   zero_token_calls?: number;
   uncached_input_tokens: number;
   cache_read_tokens: number;
@@ -514,6 +519,71 @@ export interface GitHubCopilotSummary {
   enabled: boolean;
   data_source: string;
   detected_github_user?: string;
+  discovered_accounts?: Array<{
+    login: string;
+    copilot_plan: string;
+    organizations: string[];
+    entitlement: number;
+    credits_used: number;
+    used_pct: number;
+    selected: boolean;
+  }>;
+  personal_seat_quota?: {
+    login: string;
+    copilot_plan: string;
+    access_type_sku: string;
+    organizations: string[];
+    token_based_billing: boolean;
+    quota_reset_date: string;
+    entitlement: number;
+    credits_used: number;
+    remaining: number;
+    used_pct: number;
+    remaining_pct: number;
+    unlimited_chat?: boolean;
+    overage_count: number;
+    overage_permitted: boolean;
+    is_internal_mega_pool: boolean;
+  } | null;
+  local_client_usage?: {
+    available: boolean;
+    cycle_label: string;
+    totals: {
+      calls?: number;
+      uncached_input_tokens?: number;
+      cache_read_tokens?: number;
+      cache_write_tokens?: number;
+      output_tokens?: number;
+      total_tokens?: number;
+      ai_credits?: number;
+      classic_pru?: number;
+      equivalent_foundry_usd?: number;
+    };
+    by_model: Array<{
+      model: string;
+      reasoning_effort: string;
+      calls: number;
+      uncached_input_tokens: number;
+      cache_read_tokens: number;
+      cache_write_tokens: number;
+      output_tokens: number;
+      cache_hit_pct: number;
+      ai_credits: number;
+      classic_pru: number;
+      avg_ttft_ms: number;
+      equivalent_foundry_usd: number;
+    }>;
+  };
+  commercial_shadow_eval?: {
+    observed_ai_credits: number;
+    observed_classic_pru: number;
+    internal_actual_overage_usd: number;
+    external_enterprise_1seat_usd: number;
+    external_enterprise_overage_usd: number;
+    external_business_1seat_usd: number;
+    self_hosted_foundry_cached_usd: number;
+    verdict: string;
+  };
   api_status_note?: string;
   boundary_explanation: string;
   plan_tier: "business" | "enterprise";
@@ -532,6 +602,7 @@ export interface GitHubCopilotSummary {
   seats: GitHubCopilotSeat[];
   config: {
     enabled?: boolean;
+    preferred_gh_user?: string;
     org_or_enterprise?: string;
     scope_type?: "org" | "enterprise";
     auth_mode?: "gh_cli" | "pat_token";
@@ -631,6 +702,9 @@ export interface UnifiedLedgerAnalytics {
     model_name: string;
     resources: string[];
     calls: number;
+    long_context_calls?: number;
+    avg_prompt_per_call?: number;
+    pricing_tier_badge?: string;
     p50_ttft_ms: number;
     uncached_input_tokens: number;
     cache_read_tokens: number;

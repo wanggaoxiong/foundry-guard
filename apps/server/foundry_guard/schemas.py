@@ -43,6 +43,8 @@ class PricingUpsertRequest(BaseModel):
     cache_read_per_1m: float = Field(ge=0.0)
     cache_write_per_1m: float = Field(ge=0.0)
     output_per_1m: float = Field(ge=0.0)
+    context_cliff_tokens: int | None = Field(default=None, ge=0, le=5000000)
+    long_context_multiplier: float | None = Field(default=None, ge=1.0, le=10.0)
 
 
 class SecurityModeUpdateRequest(BaseModel):
@@ -121,6 +123,7 @@ class TelemetryIngestRequest(BaseModel):
     status_code: int = 200
     ttft_ms: int = 310
     latency_ms: int = 1280
+    service_tier: str = "default"
     usage: dict[str, Any] = Field(default_factory=dict)
     prompt_preview: str = "[Redacted metadata-only governance summary]"
 
@@ -284,6 +287,7 @@ class TelemetryBusinessEventRequest(BaseModel):
 
 class GitHubCopilotConfigUpdate(BaseModel):
     enabled: bool = False
+    preferred_gh_user: str = ""
     org_or_enterprise: str = ""
     scope_type: Literal["org", "enterprise"] = "org"
     auth_mode: Literal["gh_cli", "pat_token"] = "gh_cli"

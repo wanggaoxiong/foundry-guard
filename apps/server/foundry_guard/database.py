@@ -30,30 +30,30 @@ SENSITIVE_SETTINGS_FIELDS: dict[str, tuple[str, ...]] = {
 }
 
 DEFAULT_MODEL_PRICING = [
-    ("gpt-6.2-terra", 3.20, 0.32, 3.20, 12.80),
-    ("gpt-6.2-sol", 3.00, 0.30, 3.00, 12.00),
-    ("gpt-6.2-astra", 2.80, 0.28, 2.80, 11.20),
-    ("gpt-6.1-terra", 2.90, 0.29, 2.90, 11.60),
-    ("gpt-6.1-sol", 2.60, 0.26, 2.60, 10.40),
-    ("gpt-6.1-luna", 2.40, 0.24, 2.40, 9.60),
-    ("gpt-6-astra", 2.50, 0.25, 2.50, 10.00),
-    ("gpt-5.6-sol", 2.50, 0.25, 2.50, 10.00),
-    ("gpt-5.4-pro", 5.00, 0.50, 5.00, 20.00),
-    ("gpt-5.4", 2.50, 0.25, 2.50, 10.00),
-    ("gpt-5.4-mini", 0.35, 0.035, 0.35, 1.40),
-    ("gpt-5.3-codex", 2.00, 0.20, 2.00, 8.00),
-    ("gpt-5.3-chat", 1.80, 0.18, 1.80, 7.20),
-    ("gpt-realtime-2.1", 4.00, 0.40, 4.00, 16.00),
-    ("gpt-realtime", 4.00, 0.40, 4.00, 16.00),
-    ("gpt-4.1-mini", 0.40, 0.04, 0.40, 1.60),
-    ("claude-sonnet-4.5", 3.00, 0.30, 3.75, 15.00),
-    ("DeepSeek-V4-Pro", 0.65, 0.14, 0.65, 2.40),
-    ("deepseek-r1", 0.55, 0.14, 0.55, 2.19),
-    ("text-embedding-3-small", 0.02, 0.02, 0.02, 0.00),
-    ("gpt-image-2.5-flare", 5.00, 0.50, 5.00, 15.00),
-    ("gpt-image-2.5-sunburst", 5.00, 0.50, 5.00, 15.00),
-    ("gpt-image-2", 4.00, 0.40, 4.00, 12.00),
-    ("gpt-image-1.5", 3.50, 0.35, 3.50, 10.00),
+    ("gpt-6.2-terra", 3.20, 0.32, 3.20, 12.80, 272000, 2.0),
+    ("gpt-6.2-sol", 3.00, 0.30, 3.00, 12.00, 272000, 2.0),
+    ("gpt-6.2-astra", 2.80, 0.28, 2.80, 11.20, 272000, 2.0),
+    ("gpt-6.1-terra", 2.90, 0.29, 2.90, 11.60, 272000, 2.0),
+    ("gpt-6.1-sol", 2.60, 0.26, 2.60, 10.40, 272000, 2.0),
+    ("gpt-6.1-luna", 2.40, 0.24, 2.40, 9.60, 272000, 2.0),
+    ("gpt-6-astra", 2.50, 0.25, 2.50, 10.00, 272000, 2.0),
+    ("gpt-5.6-sol", 2.50, 0.25, 2.50, 10.00, 272000, 2.0),
+    ("gpt-5.4-pro", 5.00, 0.50, 5.00, 20.00, 272000, 2.0),
+    ("gpt-5.4", 2.50, 0.25, 2.50, 10.00, 272000, 2.0),
+    ("gpt-5.4-mini", 0.35, 0.035, 0.35, 1.40, 0, 1.0),
+    ("gpt-5.3-codex", 2.00, 0.20, 2.00, 8.00, 272000, 2.0),
+    ("gpt-5.3-chat", 1.80, 0.18, 1.80, 7.20, 0, 1.0),
+    ("gpt-realtime-2.1", 4.00, 0.40, 4.00, 16.00, 0, 1.0),
+    ("gpt-realtime", 4.00, 0.40, 4.00, 16.00, 0, 1.0),
+    ("gpt-4.1-mini", 0.40, 0.04, 0.40, 1.60, 0, 1.0),
+    ("claude-sonnet-4.5", 3.00, 0.30, 3.75, 15.00, 200000, 2.0),
+    ("DeepSeek-V4-Pro", 0.65, 0.14, 0.65, 2.40, 0, 1.0),
+    ("deepseek-r1", 0.55, 0.14, 0.55, 2.19, 0, 1.0),
+    ("text-embedding-3-small", 0.02, 0.02, 0.02, 0.00, 0, 1.0),
+    ("gpt-image-2.5-flare", 5.00, 0.50, 5.00, 15.00, 0, 1.0),
+    ("gpt-image-2.5-sunburst", 5.00, 0.50, 5.00, 15.00, 0, 1.0),
+    ("gpt-image-2", 4.00, 0.40, 4.00, 12.00, 0, 1.0),
+    ("gpt-image-1.5", 3.50, 0.35, 3.50, 10.00, 0, 1.0),
 ]
 
 
@@ -223,7 +223,14 @@ class Database:
                     input_per_1m REAL NOT NULL,
                     cache_read_per_1m REAL NOT NULL,
                     cache_write_per_1m REAL NOT NULL,
-                    output_per_1m REAL NOT NULL
+                    output_per_1m REAL NOT NULL,
+                    context_cliff_tokens INTEGER NOT NULL DEFAULT 0,
+                    long_context_multiplier REAL NOT NULL DEFAULT 1.0
+                );
+
+                CREATE TABLE IF NOT EXISTS cloud_direct_bucket_tiers (
+                    bucket_id TEXT PRIMARY KEY,
+                    service_tier TEXT NOT NULL DEFAULT 'default'
                 );
 
                 CREATE TABLE IF NOT EXISTS foundry_projects (
@@ -306,7 +313,8 @@ class Database:
                     cost_usd REAL NOT NULL,
                     baseline_cost_usd REAL NOT NULL,
                     cache_savings_usd REAL NOT NULL,
-                    prompt_preview TEXT NOT NULL
+                    prompt_preview TEXT NOT NULL,
+                    service_tier TEXT NOT NULL DEFAULT 'default'
                 );
 
                 CREATE TABLE IF NOT EXISTS rotation_events (
@@ -548,6 +556,23 @@ class Database:
             if "archived_at" not in a_cols:
                 conn.execute("UPDATE alert_events SET archived_at = acted_at WHERE acted_at != '' AND archived_at = ''")
 
+            mp_cols = {r["name"] for r in conn.execute("PRAGMA table_info(model_pricing)").fetchall()}
+            if "context_cliff_tokens" not in mp_cols:
+                conn.execute("ALTER TABLE model_pricing ADD COLUMN context_cliff_tokens INTEGER NOT NULL DEFAULT 0")
+            if "long_context_multiplier" not in mp_cols:
+                conn.execute("ALTER TABLE model_pricing ADD COLUMN long_context_multiplier REAL NOT NULL DEFAULT 1.0")
+            if "context_cliff_tokens" not in mp_cols:
+                for m_name, _in, _cr, _cw, _out, cliff, lmult in DEFAULT_MODEL_PRICING:
+                    if cliff > 0:
+                        conn.execute(
+                            "UPDATE model_pricing SET context_cliff_tokens = ?, long_context_multiplier = ? WHERE model_name = ? AND context_cliff_tokens = 0",
+                            (cliff, lmult, m_name),
+                        )
+
+            rl_cols = {r["name"] for r in conn.execute("PRAGMA table_info(request_ledger)").fetchall()}
+            if "service_tier" not in rl_cols:
+                conn.execute("ALTER TABLE request_ledger ADD COLUMN service_tier TEXT NOT NULL DEFAULT 'default'")
+
             # Backfill hashes & migrate any legacy plaintext secrets to encrypted envelopes
             for row in conn.execute("SELECT id, virtual_key, virtual_key_hash FROM principals").fetchall():
                 if not row["virtual_key_hash"] and row["virtual_key"] and not row["virtual_key"].startswith("["):
@@ -600,8 +625,9 @@ class Database:
             conn.executemany(
                 """
                 INSERT OR IGNORE INTO model_pricing (
-                    model_name, input_per_1m, cache_read_per_1m, cache_write_per_1m, output_per_1m
-                ) VALUES (?, ?, ?, ?, ?)
+                    model_name, input_per_1m, cache_read_per_1m, cache_write_per_1m, output_per_1m,
+                    context_cliff_tokens, long_context_multiplier
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 DEFAULT_MODEL_PRICING,
             )
@@ -1064,7 +1090,7 @@ class Database:
                 ("rag-worker@contoso.com", "Data Engineering", "20.112.52.89", "East US 2 · US", "python-httpx", "auto_rotation", "westus3", "foundry-westus3-research", "deepseek-r1", "deepseek-r1", "chat", 200, 410, 2190, 8500, 31000, 0, 2100, 1300, "Contract clause extraction batch", 18),
                 ("alice@contoso.com", "Core AI Platform", "103.21.244.18", "Singapore · SG", "codex-cli", "entra_rbac", "eastus2", "foundry-eastus2-prod", "gpt-5.4", "gpt-5.4", "responses", 200, 260, 1080, 3100, 52000, 0, 1120, 480, "Test suite verification loop", 25),
             ]
-            rate_map = {r[0]: r[1:] for r in DEFAULT_MODEL_PRICING}
+            rate_map = {r[0]: r[1:5] for r in DEFAULT_MODEL_PRICING}
             for idx, c in enumerate(sample_calls, start=1):
                 email, team, ip, geo, tool, auth_m, reg, res_n, dep_n, mod_n, w_api, code, ttft, lat, u_in, c_read, c_write, out_t, reas_t, prev, mins_ago = c
                 in_r, cr_r, cw_r, out_r = rate_map[mod_n]

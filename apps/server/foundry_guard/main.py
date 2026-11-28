@@ -376,8 +376,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/github-copilot")
-    def get_github_copilot_governance() -> dict[str, Any]:
-        return ctx().gh_copilot.get_summary(workspace_mode=active_mode["mode"])
+    def get_github_copilot_governance(refresh: bool = False, preferred_gh_user: str = "") -> dict[str, Any]:
+        return ctx().gh_copilot.get_summary(
+            workspace_mode=active_mode["mode"],
+            force_refresh=refresh,
+            preferred_gh_user_override=preferred_gh_user,
+        )
 
     @app.put("/api/v1/github-copilot")
     def update_github_copilot_governance(req: GitHubCopilotConfigUpdate) -> dict[str, Any]:
@@ -572,22 +576,29 @@ def create_app(db_path: str | None = None) -> FastAPI:
         models_set.add(req.model_name)
         b.db.set_setting("custom_priced_models", {"models": sorted(models_set)})
 
+        prev_info = b.telemetry.get_model_rates_info(req.model_name)
+        eff_cliff = req.context_cliff_tokens if req.context_cliff_tokens is not None else int(prev_info.get("context_cliff_tokens") or 0)
+        eff_lmult = req.long_context_multiplier if req.long_context_multiplier is not None else float(prev_info.get("long_context_multiplier") or 1.0)
+
         with b.db.connect() as conn:
             conn.execute(
                 """
                 INSERT INTO model_pricing (
-                    model_name, input_per_1m, cache_read_per_1m, cache_write_per_1m, output_per_1m
-                ) VALUES (?, ?, ?, ?, ?)
+                    model_name, input_per_1m, cache_read_per_1m, cache_write_per_1m, output_per_1m,
+                    context_cliff_tokens, long_context_multiplier
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(model_name) DO UPDATE SET
                     input_per_1m = excluded.input_per_1m,
                     cache_read_per_1m = excluded.cache_read_per_1m,
                     cache_write_per_1m = excluded.cache_write_per_1m,
-                    output_per_1m = excluded.output_per_1m
+                    output_per_1m = excluded.output_per_1m,
+                    context_cliff_tokens = excluded.context_cliff_tokens,
+                    long_context_multiplier = excluded.long_context_multiplier
                 """,
-                (req.model_name, req.input_per_1m, req.cache_read_per_1m, req.cache_write_per_1m, req.output_per_1m),
+                (req.model_name, req.input_per_1m, req.cache_read_per_1m, req.cache_write_per_1m, req.output_per_1m, eff_cliff, eff_lmult),
             )
             rows_to_recalc = conn.execute(
-                "SELECT id, uncached_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens FROM request_ledger WHERE model_name = ? AND status_code < 400",
+                "SELECT id, uncached_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, service_tier FROM request_ledger WHERE model_name = ? AND status_code < 400",
                 (req.model_name,),
             ).fetchall()
             for lr in rows_to_recalc:
@@ -599,13 +610,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
                         "cache_write_tokens": int(lr["cache_write_tokens"]),
                         "output_tokens": int(lr["output_tokens"]),
                     },
+                    service_tier=str(lr["service_tier"] or "default"),
                 )
                 conn.execute(
                     "UPDATE request_ledger SET cost_usd = ?, baseline_cost_usd = ?, cache_savings_usd = ? WHERE id = ?",
                     (c_new["cost_usd"], c_new["baseline_cost_usd"], c_new["cache_savings_usd"], lr["id"]),
                 )
             direct_to_recalc = conn.execute(
-                "SELECT bucket_id, prompt_tokens, cache_read_tokens, output_tokens FROM cloud_direct_metrics WHERE model_name = ?",
+                "SELECT bucket_id, requests_count, prompt_tokens, cache_read_tokens, output_tokens FROM cloud_direct_metrics WHERE model_name = ?",
                 (req.model_name,),
             ).fetchall()
             for dr in direct_to_recalc:
@@ -618,12 +630,18 @@ def create_app(db_path: str | None = None) -> FastAPI:
                         "cache_write_tokens": 0,
                         "output_tokens": int(dr["output_tokens"]),
                     },
+                    avg_prompt_per_call=int(dr["prompt_tokens"]) / max(1, int(dr["requests_count"])),
                 )
                 conn.execute(
                     "UPDATE cloud_direct_metrics SET estimated_cost_usd = ? WHERE bucket_id = ?",
                     (c_new["cost_usd"], dr["bucket_id"]),
                 )
-        return {**req.model_dump(), "rate_source": "custom"}
+        return {
+            **req.model_dump(),
+            "context_cliff_tokens": eff_cliff,
+            "long_context_multiplier": eff_lmult,
+            "rate_source": "custom",
+        }
 
     @app.get("/api/v1/ledger")
     def list_ledger(
@@ -688,6 +706,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     "cache_write_tokens": 0,
                     "output_tokens": int(dr["output_tokens"]),
                 },
+                avg_prompt_per_call=int(dr["prompt_tokens"]) / max(1, int(dr["requests_count"])),
             )
             direct_buckets.append({**dr, "uncached_input_tokens": u_in, "cache_write_tokens": 0, **c_calc})
         return {"items": items, "direct_buckets": direct_buckets, "pricing": pricing}
@@ -733,6 +752,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             status_code=req.status_code,
             ttft_ms=req.ttft_ms,
             latency_ms=req.latency_ms,
+            service_tier=req.service_tier,
             usage=req.usage,
             prompt_preview=redact_sensitive_text(req.prompt_preview),
         )

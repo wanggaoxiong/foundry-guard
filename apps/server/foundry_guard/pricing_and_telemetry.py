@@ -118,7 +118,7 @@ class TelemetryEngine:
         custom_models = set((self.db.get_setting("custom_priced_models") or {}).get("models", []))
         with self.db.connect() as conn:
             row = conn.execute(
-                "SELECT input_per_1m, cache_read_per_1m, cache_write_per_1m, output_per_1m FROM model_pricing WHERE model_name = ?",
+                "SELECT input_per_1m, cache_read_per_1m, cache_write_per_1m, output_per_1m, context_cliff_tokens, long_context_multiplier FROM model_pricing WHERE model_name = ?",
                 (model_name,),
             ).fetchone()
             if row:
@@ -127,11 +127,13 @@ class TelemetryEngine:
                     "cache_read_per_1m": float(row[1]),
                     "cache_write_per_1m": float(row[2]),
                     "output_per_1m": float(row[3]),
+                    "context_cliff_tokens": int(row[4] or 0),
+                    "long_context_multiplier": float(row[5] or 1.0),
                     "rate_source": "custom" if model_name in custom_models else "catalog",
                 }
             # Case-insensitive or prefix family fallback against configured pricing catalog
             all_rows = conn.execute(
-                "SELECT model_name, input_per_1m, cache_read_per_1m, cache_write_per_1m, output_per_1m FROM model_pricing"
+                "SELECT model_name, input_per_1m, cache_read_per_1m, cache_write_per_1m, output_per_1m, context_cliff_tokens, long_context_multiplier FROM model_pricing"
             ).fetchall()
         low = (model_name or "").lower()
         for r in all_rows:
@@ -142,6 +144,8 @@ class TelemetryEngine:
                     "cache_read_per_1m": float(r["cache_read_per_1m"]),
                     "cache_write_per_1m": float(r["cache_write_per_1m"]),
                     "output_per_1m": float(r["output_per_1m"]),
+                    "context_cliff_tokens": int(r["context_cliff_tokens"] or 0),
+                    "long_context_multiplier": float(r["long_context_multiplier"] or 1.0),
                     "rate_source": "family_ref",
                 }
         if "mini" in low or "nano" in low:
@@ -150,6 +154,8 @@ class TelemetryEngine:
                 "cache_read_per_1m": 0.035,
                 "cache_write_per_1m": 0.35,
                 "output_per_1m": 1.40,
+                "context_cliff_tokens": 0,
+                "long_context_multiplier": 1.0,
                 "rate_source": "fallback_estimate",
             }
         # Sensible enterprise fallback
@@ -158,6 +164,8 @@ class TelemetryEngine:
             "cache_read_per_1m": 0.20,
             "cache_write_per_1m": 2.50,
             "output_per_1m": 8.00,
+            "context_cliff_tokens": 272000 if ("gpt-" in low or "astra" in low or "sol" in low) else (200000 if "claude" in low else 0),
+            "long_context_multiplier": 2.0 if ("gpt-" in low or "astra" in low or "sol" in low or "claude" in low) else 1.0,
             "rate_source": "fallback_estimate",
         }
 
@@ -165,32 +173,78 @@ class TelemetryEngine:
         info = self.get_model_rates_info(model_name)
         return info["input_per_1m"], info["cache_read_per_1m"], info["cache_write_per_1m"], info["output_per_1m"]
 
-    def calculate_cost(self, model_name: str, tokens_4d: dict[str, int], sku: str = "GlobalStandard") -> dict[str, Any]:
+    def calculate_cost(
+        self,
+        model_name: str,
+        tokens_4d: dict[str, int],
+        sku: str = "GlobalStandard",
+        service_tier: str = "default",
+        avg_prompt_per_call: float | None = None,
+    ) -> dict[str, Any]:
         info = self.get_model_rates_info(model_name)
         sku_low = (sku or "GlobalStandard").lower()
+        tier_low = (service_tier or "default").lower()
         is_ptu = "provisioned" in sku_low or sku_low == "ptu"
         is_batch = "batch" in sku_low
+        is_datazone = "datazone" in sku_low
 
-        mult = 0.0 if is_ptu else (0.5 if is_batch else 1.0)
-        in_r = round(info["input_per_1m"] * mult, 6)
-        cr_r = round(info["cache_read_per_1m"] * mult, 6)
-        cw_r = round(info["cache_write_per_1m"] * mult, 6)
-        out_r = round(info["output_per_1m"] * mult, 6)
+        if is_ptu:
+            sku_tier_mult = 0.0
+        elif is_batch or tier_low == "flex":
+            sku_tier_mult = 0.5
+        elif tier_low == "priority":
+            sku_tier_mult = 1.75
+        elif is_datazone:
+            sku_tier_mult = 1.1
+        else:
+            sku_tier_mult = 1.0
 
         u_in = tokens_4d["uncached_input_tokens"]
         c_read = tokens_4d["cache_read_tokens"]
         c_write = tokens_4d["cache_write_tokens"]
         out_t = tokens_4d["output_tokens"]
 
+        prompt_for_cliff = float(avg_prompt_per_call) if avg_prompt_per_call is not None else float(u_in + c_read + c_write)
+        cliff = int(info.get("context_cliff_tokens") or 0)
+        long_mult = float(info.get("long_context_multiplier") or 1.0)
+        is_long_context = bool(cliff > 0 and long_mult > 1.0 and prompt_for_cliff > cliff)
+        is_near_cliff = bool(cliff > 0 and long_mult > 1.0 and not is_long_context and prompt_for_cliff >= cliff * 0.72)
+
+        in_ctx_mult = long_mult if is_long_context else 1.0
+        out_ctx_mult = (1.0 + (long_mult - 1.0) * 0.5) if is_long_context else 1.0
+
+        in_r = round(info["input_per_1m"] * sku_tier_mult * in_ctx_mult, 6)
+        cr_r = round(info["cache_read_per_1m"] * sku_tier_mult * in_ctx_mult, 6)
+        cw_r = round(info["cache_write_per_1m"] * sku_tier_mult * in_ctx_mult, 6)
+        out_r = round(info["output_per_1m"] * sku_tier_mult * out_ctx_mult, 6)
+
         in_cost = (u_in * in_r) / 1_000_000.0
         cr_cost = (c_read * cr_r) / 1_000_000.0
         cw_cost = (c_write * cw_r) / 1_000_000.0
         out_cost = (out_t * out_r) / 1_000_000.0
         actual_cost = in_cost + cr_cost + cw_cost + out_cost
-        # Baseline is full Standard PayGo without cache or SKU discount (measures equivalent PayGo value for PTU/Batch/Cache!)
-        baseline_cost = ((u_in + c_read + c_write) * info["input_per_1m"] + out_t * info["output_per_1m"]) / 1_000_000.0
+        # Baseline is uncached PayGo at the same context tier (measures pure Prompt Cache / PTU / Flex / Batch savings!)
+        baseline_cost = (
+            (u_in + c_read + c_write) * (info["input_per_1m"] * in_ctx_mult) + out_t * (info["output_per_1m"] * out_ctx_mult)
+        ) / 1_000_000.0
         savings = max(0.0, baseline_cost - actual_cost)
         rate_src = "ptu_committed" if is_ptu else ("batch_50pct_off" if is_batch else info["rate_source"])
+
+        if is_ptu:
+            tier_label = "PTU 预置 ($0边际)"
+        elif is_long_context:
+            tier_label = f"长程 >{cliff // 1000}K ({long_mult:g}x)"
+        elif is_near_cliff:
+            tier_label = f"近长程线 ({int(round(prompt_for_cliff / 1000))}K/{cliff // 1000}K)"
+        elif tier_low == "flex":
+            tier_label = "Flex 弹性 (0.5x)"
+        elif tier_low == "priority":
+            tier_label = "Priority 优先 (1.75x)"
+        elif is_datazone:
+            tier_label = "DataZone (1.1x)"
+        else:
+            tier_label = f"标准程 (≤{cliff // 1000}K)" if cliff > 0 else "标准单价"
+
         return {
             "input_cost_usd": round(in_cost, 6),
             "cache_read_cost_usd": round(cr_cost, 6),
@@ -205,6 +259,10 @@ class TelemetryEngine:
             "output_rate_per_1m": out_r,
             "rate_source": rate_src,
             "sku": sku or "GlobalStandard",
+            "service_tier": tier_low,
+            "is_long_context": is_long_context,
+            "is_near_cliff": is_near_cliff,
+            "pricing_tier_label": tier_label,
         }
 
     def record_invocation(
@@ -227,12 +285,17 @@ class TelemetryEngine:
         usage: dict[str, Any],
         prompt_preview: str,
         override_timestamp: str | None = None,
+        service_tier: str | None = None,
     ) -> dict[str, Any]:
         tokens_4d = extract_4d_tokens(usage)
-        cost_info = self.calculate_cost(model_name, tokens_4d) if status_code < 400 else {
+        eff_tier = str(service_tier or usage.get("service_tier") or "default").lower()
+        cost_info = self.calculate_cost(model_name, tokens_4d, service_tier=eff_tier) if status_code < 400 else {
             "cost_usd": 0.0,
             "baseline_cost_usd": 0.0,
             "cache_savings_usd": 0.0,
+            "service_tier": eff_tier,
+            "is_long_context": False,
+            "pricing_tier_label": "HTTP Error ($0)",
         }
         req_id = f"req-{secrets.token_hex(6)}"
         ts = override_timestamp or utc_now_iso()
@@ -247,7 +310,7 @@ class TelemetryEngine:
             ).fetchone()
             resolved_sku = str(dep_sku_row["sku"]) if dep_sku_row and dep_sku_row["sku"] else "GlobalStandard"
             if status_code < 400 and resolved_sku != "GlobalStandard":
-                cost_info = self.calculate_cost(model_name, tokens_4d, sku=resolved_sku)
+                cost_info = self.calculate_cost(model_name, tokens_4d, sku=resolved_sku, service_tier=eff_tier)
             conn.execute(
                 """
                 INSERT INTO request_ledger (
@@ -255,8 +318,8 @@ class TelemetryEngine:
                     auth_mode, region, resource_name, deployment_name, model_name, wire_api,
                     status_code, ttft_ms, latency_ms, uncached_input_tokens, cache_read_tokens,
                     cache_write_tokens, output_tokens, reasoning_tokens, total_tokens,
-                    cost_usd, baseline_cost_usd, cache_savings_usd, prompt_preview
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cost_usd, baseline_cost_usd, cache_savings_usd, prompt_preview, service_tier
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     req_id,
@@ -285,6 +348,7 @@ class TelemetryEngine:
                     cost_info["baseline_cost_usd"],
                     cost_info["cache_savings_usd"],
                     clean_preview,
+                    eff_tier,
                 ),
             )
 
@@ -473,6 +537,10 @@ class TelemetryEngine:
                 dict(r)
                 for r in conn.execute("SELECT * FROM cloud_direct_metrics WHERE bucket_timestamp >= ?", (cutoff_iso,)).fetchall()
             ]
+            direct_tier_map = {
+                r["bucket_id"]: str(r["service_tier"] or "default")
+                for r in conn.execute("SELECT bucket_id, service_tier FROM cloud_direct_bucket_tiers").fetchall()
+            }
             raw_alerts = [
                 dict(r)
                 for r in conn.execute(
@@ -513,6 +581,7 @@ class TelemetryEngine:
                         "output_tokens": int(r["output_tokens"]),
                     },
                     sku=resolved_sku,
+                    service_tier=str(r.get("service_tier") or "default"),
                 )
                 r = {**r, **c_live}
             else:
@@ -572,6 +641,8 @@ class TelemetryEngine:
                 continue
             uncached_in = max(0, p_tok - cr_tok)
             d_sku = dep_sku_map.get((d["resource_name"], d["deployment_name"]), "GlobalStandard")
+            eff_reqs = max(1, reqs)
+            d_tier = direct_tier_map.get(d["bucket_id"], "default")
             cost_calc = self.calculate_cost(
                 d["model_name"],
                 {
@@ -581,6 +652,8 @@ class TelemetryEngine:
                     "output_tokens": out_tok,
                 },
                 sku=d_sku,
+                service_tier=d_tier,
+                avg_prompt_per_call=p_tok / eff_reqs,
             )
             net_direct_rows.append(
                 {
@@ -783,6 +856,7 @@ class TelemetryEngine:
                     "deployments_set": set(),
                     "paths_set": set(),
                     "calls": 0,
+                    "long_context_calls": 0,
                     "zero_token_calls": 0,
                     "uncached_input_tokens": 0,
                     "cache_read_tokens": 0,
@@ -804,6 +878,8 @@ class TelemetryEngine:
         for r in active_ledger:
             mm = _ensure_model_slot(r["model_name"])
             mm["calls"] += 1
+            if r.get("is_long_context"):
+                mm["long_context_calls"] += 1
             if int(r["total_tokens"]) == 0:
                 mm["zero_token_calls"] += 1
             mm["deployments_set"].add(f"{r['resource_name']} ({r['region']})")
@@ -825,6 +901,8 @@ class TelemetryEngine:
         for d in active_direct:
             mm = _ensure_model_slot(d["model_name"])
             mm["calls"] += d["requests_count"]
+            if d.get("is_long_context"):
+                mm["long_context_calls"] += d["requests_count"]
             if int(d["total_tokens"]) == 0:
                 mm["zero_token_calls"] += d["requests_count"]
             mm["deployments_set"].add(f"{d['resource_name']} ({d['region']})")
@@ -842,12 +920,27 @@ class TelemetryEngine:
 
         by_model = []
         for v in model_map.values():
+            cliff_tok = int(v["rates"].get("context_cliff_tokens") or 0)
+            l_mult = float(v["rates"].get("long_context_multiplier") or 1.0)
+            prompt_sum = v["uncached_input_tokens"] + v["cache_read_tokens"] + v["cache_write_tokens"]
+            avg_p = int(round(prompt_sum / max(1, v["calls"])))
+            if v["long_context_calls"] > 0:
+                tier_badge = f"长程 >{cliff_tok // 1000}K ({v['long_context_calls']}/{v['calls']}次 · {l_mult:g}x)"
+            elif cliff_tok > 0 and avg_p >= cliff_tok * 0.72:
+                tier_badge = f"均 {avg_p // 1000}K/次 · 近 {cliff_tok // 1000}K 长程线"
+            elif cliff_tok > 0:
+                tier_badge = f"标准程 ≤{cliff_tok // 1000}K (均 {max(1, avg_p // 1000)}K/次)"
+            else:
+                tier_badge = "统一单价档"
             by_model.append(
                 {
                     "model_name": v["model_name"],
                     "deployments": sorted(v["deployments_set"]),
                     "paths": sorted(v["paths_set"]),
                     "calls": v["calls"],
+                    "long_context_calls": v["long_context_calls"],
+                    "avg_prompt_per_call": avg_p,
+                    "pricing_tier_badge": tier_badge,
                     "zero_token_calls": v["zero_token_calls"],
                     "uncached_input_tokens": v["uncached_input_tokens"],
                     "cache_read_tokens": v["cache_read_tokens"],

@@ -398,7 +398,7 @@ export const App: React.FC = () => {
             </div>
             <div>
               <div className="text-[14px] font-semibold tracking-tight text-[#1D1D1F]">Foundry Guard</div>
-              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance · v4.6.1</div>
+              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance · v4.7</div>
             </div>
           </div>
 
@@ -725,14 +725,16 @@ export const App: React.FC = () => {
                 />
               )}
 
-              {/* 4.1 & 4.2 Unified 5D 4D Ledger + GitHub Copilot EMEU/ACR Hub */}
+              {/* 4.1 & 4.2 Unified 5D 4D Ledger vs Dedicated Zero-Config GitHub Copilot & ACR Hub */}
               {(activeTab === "ledger" || activeTab === "copilot_acr") && (
                 <UnifiedLedgerHubView
                   principals={principals}
                   availableSubscriptions={
                     inventory.accounts?.flatMap((a) => a.discovered_subscriptions) || []
                   }
+                  viewScope={activeTab === "copilot_acr" ? "copilot" : "foundry"}
                   initialDim={activeTab === "copilot_acr" ? "copilot" : "keys"}
+                  onNavigateTab={handleNavigateTab}
                   onRefreshGlobal={refreshLedgerAndAlerts}
                 />
               )}

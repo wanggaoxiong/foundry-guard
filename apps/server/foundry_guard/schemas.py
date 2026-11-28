@@ -294,5 +294,13 @@ class GitHubCopilotConfigUpdate(BaseModel):
     monthly_overage_cap_usd: float = Field(default=500.0, ge=0.0, le=1000000.0)
 
 
+class AlertRetentionPolicyUpdate(BaseModel):
+    auto_archive_on_ack: bool = True
+    auto_archive_stale_days: int = Field(default=7, ge=1, le=365)
+    purge_archived_after_days: int = Field(default=90, ge=7, le=3650)
+    max_rotation_logs_keep: int = Field(default=50, ge=10, le=1000)
+    max_benchmark_runs_keep: int = Field(default=30, ge=5, le=500)
+
+
 
 

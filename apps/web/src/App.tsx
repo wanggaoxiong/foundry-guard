@@ -1,14 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
-  Cpu,
-  KeyRound,
+  ChevronDown,
+  ChevronRight,
   ListOrdered,
   Loader2,
   Lock,
   Monitor,
   Server,
-  Settings,
   Shield,
   Smartphone,
   Tablet,
@@ -25,6 +24,8 @@ import { CapabilityCompassStrip } from "./components/LiveTopologyDiagram";
 import { UnifiedLedgerHubView } from "./components/UnifiedLedgerHubView";
 import { MaskedSecretInput } from "./components/ActionPrimitives";
 import type {
+  AlertEventItem,
+  AlertRetentionPolicy,
   CacheMeta,
   CloudAccount,
   DirectLedgerBucket,
@@ -40,39 +41,64 @@ import type {
   WorkspaceMode,
 } from "./types/api";
 
-type PrimaryModuleId =
-  | "security_posture"
-  | "gateway_bootstrap"
-  | "models_quota"
-  | "access_keys"
-  | "unified_ledger"
-  | "settings_arch";
+type CapabilityDomainId = "overview" | "connectivity" | "governance" | "finops";
 
-const PRIMARY_NAV: Array<{
-  group: string;
-  items: Array<{ id: PrimaryModuleId; label: string; icon: React.ComponentType<{ className?: string }> }>;
+const DOMAIN_TREE: Array<{
+  id: CapabilityDomainId;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+  children: Array<{ id: TabId; label: string }>;
 }> = [
   {
-    group: "五大核心能力板块",
-    items: [
-      { id: "security_posture", label: "安全与实时态势", icon: Activity },
-      { id: "gateway_bootstrap", label: "网关代理部署", icon: Server },
-      { id: "models_quota", label: "模型与配额测算", icon: Cpu },
-      { id: "access_keys", label: "权限与密钥设计", icon: KeyRound },
-      { id: "unified_ledger", label: "全链路一本账", icon: ListOrdered },
+    id: "overview",
+    label: "全景与拓扑",
+    icon: Activity,
+    children: [
+      { id: "pulse", label: "实时态势与流向图" },
+      { id: "local", label: "本机算力与配置体检" },
     ],
   },
   {
-    group: "底座与连接",
-    items: [{ id: "settings_arch", label: "连接与架构授权", icon: Settings }],
+    id: "connectivity",
+    label: "接入与网关",
+    icon: Server,
+    children: [
+      { id: "settings", label: "云账号、订阅与语音" },
+      { id: "gateways", label: "LiteLLM / NewAPI 代理" },
+      { id: "codex", label: "Codex 终端参数" },
+    ],
+  },
+  {
+    id: "governance",
+    label: "模型与安全护栏",
+    icon: Shield,
+    children: [
+      { id: "studio", label: "模型目录与配额" },
+      { id: "benchmark", label: "测速与月费沙盘" },
+      { id: "access", label: "权限与密钥轮换" },
+      { id: "guardrails", label: "防盗刷与告警归档" },
+    ],
+  },
+  {
+    id: "finops",
+    label: "全链路一本账",
+    icon: ListOrdered,
+    children: [
+      { id: "ledger", label: "五维 4D 精算总账" },
+      { id: "copilot_acr", label: "Copilot & ACR 专账" },
+      { id: "architecture", label: "架构与计费授权" },
+    ],
   },
 ];
 
 export const App: React.FC = () => {
-  const [primaryMod, setPrimaryMod] = useState<PrimaryModuleId>("security_posture");
-  const [securitySubTab, setSecuritySubTab] = useState<"pulse" | "guardrails" | "local">("pulse");
-  const [modelsSubTab, setModelsSubTab] = useState<"studio" | "benchmark">("studio");
-  const [settingsSubTab, setSettingsSubTab] = useState<"settings" | "architecture">("settings");
+  const [activeTab, setActiveTab] = useState<TabId>("pulse");
+  const [expandedDomains, setExpandedDomains] = useState<Record<CapabilityDomainId, boolean>>({
+    overview: true,
+    connectivity: true,
+    governance: true,
+    finops: true,
+  });
 
   const [pathFilter, setPathFilter] = useState<PathFilter>("all");
   const [windowHours, setWindowHours] = useState<TimeWindowHours>(24);
@@ -121,44 +147,29 @@ export const App: React.FC = () => {
   const [codexFleet, setCodexFleet] = useState<Record<string, unknown>>({});
   const [alertsData, setAlertsData] = useState<{
     rules: never[];
-    events: never[];
+    events: AlertEventItem[];
+    archived_events?: AlertEventItem[];
+    counts?: { active: number; archived: number };
+    retention_policy?: Partial<AlertRetentionPolicy>;
     channels_config: { email_to: string; smtp_host: string; sms_to: string; sms_webhook_url: string; teams_webhook_url: string };
   }>({
     rules: [],
     events: [],
+    archived_events: [],
     channels_config: { email_to: "", smtp_host: "", sms_to: "", sms_webhook_url: "", teams_webhook_url: "" },
   });
 
   const handleNavigateTab = useCallback((tab: TabId) => {
-    if (tab === "pulse") {
-      setPrimaryMod("security_posture");
-      setSecuritySubTab("pulse");
-    } else if (tab === "guardrails") {
-      setPrimaryMod("security_posture");
-      setSecuritySubTab("guardrails");
-    } else if (tab === "local") {
-      setPrimaryMod("security_posture");
-      setSecuritySubTab("local");
-    } else if (tab === "gateways") {
-      setPrimaryMod("gateway_bootstrap");
-    } else if (tab === "studio") {
-      setPrimaryMod("models_quota");
-      setModelsSubTab("studio");
-    } else if (tab === "benchmark") {
-      setPrimaryMod("models_quota");
-      setModelsSubTab("benchmark");
-    } else if (tab === "access") {
-      setPrimaryMod("access_keys");
-    } else if (tab === "ledger") {
-      setPrimaryMod("unified_ledger");
-    } else if (tab === "architecture") {
-      setPrimaryMod("settings_arch");
-      setSettingsSubTab("architecture");
-    } else if (tab === "settings") {
-      setPrimaryMod("settings_arch");
-      setSettingsSubTab("settings");
+    setActiveTab(tab);
+    const parent = DOMAIN_TREE.find((d) => d.children.some((c) => c.id === tab));
+    if (parent) {
+      setExpandedDomains((prev) => ({ ...prev, [parent.id]: true }));
     }
   }, []);
+
+  const toggleDomain = (domainId: CapabilityDomainId) => {
+    setExpandedDomains((prev) => ({ ...prev, [domainId]: !prev[domainId] }));
+  };
 
   useEffect(() => {
     if (typeof document !== "undefined") {
@@ -349,11 +360,9 @@ export const App: React.FC = () => {
     setFontScale((cur) => (cur === "std" ? "lg" : cur === "lg" ? "xl" : "std"));
   };
 
-  const isLocalDevHost =
-    typeof window !== "undefined" &&
-    (window.location.hostname === "127.0.0.1" ||
-      window.location.hostname === "localhost" ||
-      window.location.search.includes("dev=1"));
+  // Only display manual viewport simulator when `?dev=1` is explicitly passed in URL; responsive CSS adapts natively otherwise!
+  const isDevViewportToggleEnabled =
+    typeof window !== "undefined" && window.location.search.includes("dev=1");
 
   const availableModels = Array.from(
     new Set([
@@ -389,7 +398,7 @@ export const App: React.FC = () => {
             </div>
             <div>
               <div className="text-[14px] font-semibold tracking-tight text-[#1D1D1F]">Foundry Guard</div>
-              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance · v4.5</div>
+              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance · v4.6</div>
             </div>
           </div>
 
@@ -444,8 +453,8 @@ export const App: React.FC = () => {
               {inventory?.workspace_mode === "demo_sandbox" ? "Demo" : "Azure Live"}
             </button>
 
-            {/* Non-overlapping Header Dev Viewport Switcher (Replaces bottom-right floating pill!) */}
-            {isLocalDevHost && (
+            {/* Dev-Only Viewport Switcher (Shown strictly when ?dev=1 is present; normal UI auto-adapts responsively) */}
+            {isDevViewportToggleEnabled && (
               <div className="hidden md:inline-flex items-center gap-0.5 rounded-full border border-black/10 bg-[#F5F5F7] p-0.5 text-[10.5px]">
                 <button
                   type="button"
@@ -479,6 +488,9 @@ export const App: React.FC = () => {
                 </button>
               </div>
             )}
+
+            {/* Header-Anchored `?` Capability Compass Popover (Zero vertical banner noise!) */}
+            <CapabilityCompassStrip onNavigateTab={handleNavigateTab} />
 
             <button
               type="button"
@@ -523,34 +535,87 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Main Layout: 6-Module Minimalist Sidebar + Fluid Content Canvas */}
+      {/* Main Layout: Unified 4-Domain Collapsible Tree Sidebar + Clean Single-Focus Canvas */}
       <div className="mx-auto flex w-full max-w-[1440px] flex-1 flex-col gap-5 px-4 py-5 sm:px-5 lg:flex-row">
-        <aside className="w-full shrink-0 lg:w-48">
-          <nav className="flex gap-2 overflow-x-auto snap-x pb-1 lg:flex-col lg:space-y-4 lg:pb-0">
-            {PRIMARY_NAV.map((sec) => (
-              <div key={sec.group} className="flex gap-1.5 lg:flex-col">
-                <div className="hidden px-3 text-[11px] font-semibold text-[#86868B] lg:block mb-0.5">{sec.group}</div>
-                {sec.items.map((item) => {
-                  const Icon = item.icon;
-                  const selected = primaryMod === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => setPrimaryMod(item.id)}
-                      className={`snap-start flex items-center gap-2.5 rounded-2xl px-3.5 py-2 text-left transition shrink-0 ${
-                        selected
-                          ? "bg-white text-[#1D1D1F] shadow-xs border border-black/[0.06] font-semibold"
-                          : "text-[#515154] hover:bg-white/60 font-medium"
-                      }`}
-                    >
-                      <Icon className={`h-4 w-4 shrink-0 ${selected ? "text-[#0071E3]" : "text-[#86868B]"}`} />
-                      <span className="text-[13px]">{item.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            ))}
+        <aside className="w-full shrink-0 lg:w-52">
+          {/* Mobile / Tablet Compact Horizontal Sub-Item Scroller */}
+          <nav className="flex gap-1.5 overflow-x-auto snap-x pb-1 lg:hidden">
+            {DOMAIN_TREE.flatMap((d) => d.children).map((sub) => {
+              const selected = activeTab === sub.id;
+              return (
+                <button
+                  key={sub.id}
+                  type="button"
+                  onClick={() => handleNavigateTab(sub.id)}
+                  className={`snap-start shrink-0 rounded-full px-3 py-1.5 text-[12px] transition ${
+                    selected
+                      ? "bg-[#1D1D1F] text-white font-semibold shadow-2xs"
+                      : "bg-white/75 text-[#515154] border border-black/[0.05]"
+                  }`}
+                >
+                  {sub.label}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Desktop 4-Domain Collapsible Hierarchy */}
+          <nav className="hidden lg:flex lg:flex-col lg:gap-2">
+            {DOMAIN_TREE.map((domain) => {
+              const Icon = domain.icon;
+              const isExpanded = expandedDomains[domain.id];
+              const hasActiveChild = domain.children.some((c) => c.id === activeTab);
+              const activeAlertsCount = alertsData.events.length;
+
+              return (
+                <div key={domain.id} className="rounded-2xl bg-white/55 border border-black/[0.04] p-1.5">
+                  <button
+                    type="button"
+                    onClick={() => toggleDomain(domain.id)}
+                    className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left transition ${
+                      hasActiveChild ? "text-[#1D1D1F] font-semibold" : "text-[#515154] hover:text-[#1D1D1F] font-medium"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 text-[12.5px]">
+                      <Icon className={`h-4 w-4 shrink-0 ${hasActiveChild ? "text-[#0071E3]" : "text-[#86868B]"}`} />
+                      <span>{domain.label}</span>
+                    </span>
+                    {isExpanded ? (
+                      <ChevronDown className="h-3.5 w-3.5 text-[#86868B]" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5 text-[#86868B]" />
+                    )}
+                  </button>
+
+                  {isExpanded && (
+                    <div className="mt-0.5 space-y-0.5 pl-4 pr-1 pb-0.5">
+                      {domain.children.map((sub) => {
+                        const selected = activeTab === sub.id;
+                        return (
+                          <button
+                            key={sub.id}
+                            type="button"
+                            onClick={() => handleNavigateTab(sub.id)}
+                            className={`flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left text-[12px] transition ${
+                              selected
+                                ? "bg-white text-[#1D1D1F] font-semibold shadow-2xs border border-black/[0.06]"
+                                : "text-[#515154] hover:bg-white/70 hover:text-[#1D1D1F]"
+                            }`}
+                          >
+                            <span className="truncate">{sub.label}</span>
+                            {sub.id === "guardrails" && activeAlertsCount > 0 && (
+                              <span className="ml-1 rounded-full bg-red-600 px-1.5 py-0.2 text-[9.5px] font-mono-tabular font-semibold text-white">
+                                {activeAlertsCount}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </nav>
         </aside>
 
@@ -574,115 +639,70 @@ export const App: React.FC = () => {
             </div>
           ) : (
             <div className="space-y-5">
-              {/* 5-Pillar Capability Compass Strip — Instant Orientation Across All Operations */}
-              <CapabilityCompassStrip onNavigateTab={handleNavigateTab} />
-
-              {/* PILLAR 1: Security & Real-Time Posture (Non-Waterfall Segmented Sub-Views) */}
-              {primaryMod === "security_posture" && (
-                <div className="space-y-4">
-                  <div className="flex flex-wrap items-center gap-1.5 rounded-2xl bg-white p-1 border border-black/[0.06] shadow-2xs text-[12px] w-fit">
-                    <button
-                      type="button"
-                      onClick={() => setSecuritySubTab("pulse")}
-                      className={`rounded-xl px-4 py-1.5 font-medium transition ${
-                        securitySubTab === "pulse" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
-                      }`}
-                    >
-                      全景动态拓扑与实时态势
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSecuritySubTab("guardrails")}
-                      className={`rounded-xl px-4 py-1.5 font-medium transition ${
-                        securitySubTab === "guardrails" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
-                      }`}
-                    >
-                      防盗刷熔断告警与 Codex 管控
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSecuritySubTab("local")}
-                      className={`rounded-xl px-4 py-1.5 font-medium transition ${
-                        securitySubTab === "local" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
-                      }`}
-                    >
-                      本机安全体检与配置时间机器
-                    </button>
-                  </div>
-
-                  {securitySubTab === "pulse" && (
-                    <PulseView
-                      pulse={pulse}
-                      pathFilter={pathFilter}
-                      windowHours={windowHours}
-                      gatewaysCount={gateways.length}
-                      isRevalidating={pulseRevalidating}
-                      onChangePathFilter={setPathFilter}
-                      onChangeWindowHours={setWindowHours}
-                      onRefreshPulse={refreshPulseOnly}
-                      onForceCloudSync={() => refreshInventoryOnly(true)}
-                      onNavigateTab={handleNavigateTab}
-                    />
-                  )}
-
-                  {securitySubTab === "guardrails" && (
-                    <FleetAndGuardrailsView
-                      codexFleet={codexFleet}
-                      alertsData={alertsData}
-                      availableModels={availableModels}
-                      onRefresh={refreshCodexAndAlertsOnly}
-                    />
-                  )}
-
-                  {securitySubTab === "local" && <LocalRadarAndVaultView />}
-                </div>
+              {/* 1.1 Real-Time Posture & Animated SVG Flowchart */}
+              {activeTab === "pulse" && (
+                <PulseView
+                  pulse={pulse}
+                  pathFilter={pathFilter}
+                  windowHours={windowHours}
+                  gatewaysCount={gateways.length}
+                  isRevalidating={pulseRevalidating}
+                  onChangePathFilter={setPathFilter}
+                  onChangeWindowHours={setWindowHours}
+                  onRefreshPulse={refreshPulseOnly}
+                  onForceCloudSync={() => refreshInventoryOnly(true)}
+                  onNavigateTab={handleNavigateTab}
+                />
               )}
 
-              {/* PILLAR 2: Idempotent LiteLLM / NewAPI Gateway Bootstrapper */}
-              {primaryMod === "gateway_bootstrap" && (
+              {/* 1.2 Local Edge AI Radar & Config Vault */}
+              {activeTab === "local" && <LocalRadarAndVaultView />}
+
+              {/* 2.1 Cloud Accounts, Subscriptions, Voice Brain & Daemon */}
+              {activeTab === "settings" && (
+                <SettingsAndOnboardingView
+                  resources={inventory.resources}
+                  projects={inventory.projects || []}
+                  deployments={pulse.watermarks}
+                  onRefreshAll={refreshAll}
+                />
+              )}
+
+              {/* 2.2 Idempotent LiteLLM / NewAPI Gateway Bootstrapper */}
+              {activeTab === "gateways" && (
                 <GatewaysBootstrapView gateways={gateways} onRefreshGateways={refreshGatewaysOnly} />
               )}
 
-              {/* PILLAR 3: Models, Quotas & Benchmark / What-If FinOps Arena */}
-              {primaryMod === "models_quota" && (
-                <div className="space-y-4">
-                  <div className="inline-flex rounded-2xl bg-white p-1 border border-black/[0.06] shadow-2xs text-[12px]">
-                    <button
-                      type="button"
-                      onClick={() => setModelsSubTab("studio")}
-                      className={`rounded-xl px-4 py-1.5 font-medium transition ${
-                        modelsSubTab === "studio" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
-                      }`}
-                    >
-                      Azure 模型目录与区域配额
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setModelsSubTab("benchmark")}
-                      className={`rounded-xl px-4 py-1.5 font-medium transition ${
-                        modelsSubTab === "benchmark" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
-                      }`}
-                    >
-                      TTFT 测速与 Evaluate 月费沙盘
-                    </button>
-                  </div>
-                  {modelsSubTab === "studio" ? (
-                    <FoundryStudioView
-                      quotas={inventory.quotas}
-                      resources={inventory.resources}
-                      accountSlots={inventory.account_slots}
-                      cacheMeta={inventory.cache_meta}
-                      deployments={pulse.watermarks}
-                      onRefreshInventory={refreshInventoryOnly}
-                    />
-                  ) : (
-                    <BenchmarkArenaView availableModels={availableModels} deployments={pulse.watermarks} />
-                  )}
-                </div>
+              {/* 2.3 Dedicated Codex Fleet Parameter Center */}
+              {activeTab === "codex" && (
+                <FleetAndGuardrailsView
+                  codexFleet={codexFleet}
+                  alertsData={alertsData}
+                  availableModels={availableModels}
+                  sectionMode="codex"
+                  onRefresh={refreshCodexAndAlertsOnly}
+                />
               )}
 
-              {/* PILLAR 4: Fine-Grained RBAC, Key Rotation & Subscription-Grouped Model Whitelists */}
-              {primaryMod === "access_keys" && (
+              {/* 3.1 Azure Model Studio & Regional Quotas */}
+              {activeTab === "studio" && (
+                <FoundryStudioView
+                  quotas={inventory.quotas}
+                  resources={inventory.resources}
+                  accountSlots={inventory.account_slots}
+                  cacheMeta={inventory.cache_meta}
+                  deployments={pulse.watermarks}
+                  onRefreshInventory={refreshInventoryOnly}
+                />
+              )}
+
+              {/* 3.2 Benchmark & What-If FinOps Arena */}
+              {activeTab === "benchmark" && (
+                <BenchmarkArenaView availableModels={availableModels} deployments={pulse.watermarks} />
+              )}
+
+              {/* 3.3 Two-Layer Access & Key Rotation */}
+              {activeTab === "access" && (
                 <AccessAndKeysView
                   resources={inventory.resources}
                   principals={principals}
@@ -694,52 +714,31 @@ export const App: React.FC = () => {
                 />
               )}
 
-              {/* PILLAR 5: 5D All-in-One 4D Ledger + Key Lifecycle + GitHub Copilot EMEU/ACR Hub */}
-              {primaryMod === "unified_ledger" && (
+              {/* 3.4 Anti-Theft Guardrails & Auto-Archived Alert Inbox */}
+              {activeTab === "guardrails" && (
+                <FleetAndGuardrailsView
+                  codexFleet={codexFleet}
+                  alertsData={alertsData}
+                  availableModels={availableModels}
+                  sectionMode="alerts"
+                  onRefresh={refreshCodexAndAlertsOnly}
+                />
+              )}
+
+              {/* 4.1 & 4.2 Unified 5D 4D Ledger + GitHub Copilot EMEU/ACR Hub */}
+              {(activeTab === "ledger" || activeTab === "copilot_acr") && (
                 <UnifiedLedgerHubView
                   principals={principals}
                   availableSubscriptions={
                     inventory.accounts?.flatMap((a) => a.discovered_subscriptions) || []
                   }
+                  initialDim={activeTab === "copilot_acr" ? "copilot" : "keys"}
                   onRefreshGlobal={refreshLedgerAndAlerts}
                 />
               )}
 
-              {/* SETTINGS & ARCHITECTURE TRANSPARENCY */}
-              {primaryMod === "settings_arch" && (
-                <div className="space-y-4">
-                  <div className="inline-flex rounded-2xl bg-white p-1 border border-black/[0.06] shadow-2xs text-[12px]">
-                    <button
-                      type="button"
-                      onClick={() => setSettingsSubTab("settings")}
-                      className={`rounded-xl px-4 py-1.5 font-medium transition ${
-                        settingsSubTab === "settings" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
-                      }`}
-                    >
-                      云账号、语音大脑与守护进程
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSettingsSubTab("architecture")}
-                      className={`rounded-xl px-4 py-1.5 font-medium transition ${
-                        settingsSubTab === "architecture" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
-                      }`}
-                    >
-                      技术栈架构、四层遥测与计费授权
-                    </button>
-                  </div>
-                  {settingsSubTab === "settings" ? (
-                    <SettingsAndOnboardingView
-                      resources={inventory.resources}
-                      projects={inventory.projects || []}
-                      deployments={pulse.watermarks}
-                      onRefreshAll={refreshAll}
-                    />
-                  ) : (
-                    <ArchitectureAndConsentView />
-                  )}
-                </div>
-              )}
+              {/* 4.3 Architecture Blueprint & Billing Consent */}
+              {activeTab === "architecture" && <ArchitectureAndConsentView />}
             </div>
           )}
         </main>

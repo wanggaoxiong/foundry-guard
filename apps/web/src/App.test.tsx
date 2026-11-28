@@ -39,10 +39,24 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
     expect(appSource).not.toContain("fixed bottom-4 right-4");
   });
 
-  it("wires 5-pillar capability compass, 5D 4D ledger (Input/Cache Read/Cache Write/Output + key lifecycle), and GitHub Copilot ACR hub", () => {
+  it("wires 4-domain collapsible tree nav, animated SVG flowchart, alert auto-archive inbox, and ?dev=1-gated viewport switcher", () => {
     const appSource = RAW_TSX_MODULES["./App.tsx"] || "";
-    expect(appSource).toContain("CapabilityCompassStrip");
-    expect(appSource).toContain("UnifiedLedgerHubView");
+    expect(appSource).toContain("DOMAIN_TREE");
+    expect(appSource).toContain("全景与拓扑");
+    expect(appSource).toContain("接入与网关");
+    expect(appSource).toContain("模型与安全护栏");
+    expect(appSource).toContain("全链路一本账");
+    expect(appSource).toContain('window.location.search.includes("dev=1")');
+    expect(appSource).not.toContain('window.location.hostname === "127.0.0.1"');
+
+    const topoSource = RAW_TSX_MODULES["./components/LiveTopologyDiagram.tsx"] || "";
+    expect(topoSource).toContain("<svg");
+    expect(topoSource).toContain("<animateMotion");
+
+    const guardrailsSource = RAW_TSX_MODULES["./components/LedgerAndGuardrailsView.tsx"] || "";
+    expect(guardrailsSource).toContain("确认并归档");
+    expect(guardrailsSource).toContain("archived_events");
+    expect(guardrailsSource).toContain("/api/v1/alerts/archive-all");
 
     const ledgerHub = RAW_TSX_MODULES["./components/UnifiedLedgerHubView.tsx"] || "";
     expect(ledgerHub).toContain("by_key_lifecycle");

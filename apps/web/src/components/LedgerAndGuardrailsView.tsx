@@ -1,8 +1,8 @@
 import React, { useState } from "react";
-import { AlertTriangle, Bell, Copy, Check, Eye, Play, ShieldBan, Sliders, Wrench, X } from "lucide-react";
+import { AlertTriangle, Archive, Bell, Copy, Check, Eye, Play, ShieldBan, Sliders, Trash2, Wrench, X } from "lucide-react";
 import { apiFetch, copyTextSafely, formatNumber, formatUsd } from "../lib/api";
-import type { DirectLedgerBucket, LedgerEntry, Principal } from "../types/api";
-import { ActionButton, HelpTip, MaskedSecretInput, ModuleGuideBanner } from "./ActionPrimitives";
+import type { AlertEventItem, AlertRetentionPolicy, DirectLedgerBucket, LedgerEntry, Principal } from "../types/api";
+import { ActionButton, HelpTip, MaskedSecretInput, ModuleGuideBanner, UndoToastBar } from "./ActionPrimitives";
 import { formatBucketClock } from "./AnalyticsCharts";
 
 export const LiveLedgerView: React.FC<{
@@ -416,15 +416,10 @@ export const FleetAndGuardrailsView: React.FC<{
       auto_rotate_keys: number;
       enabled: number;
     }>;
-    events: Array<{
-      id: string;
-      severity: string;
-      title: string;
-      detail: string;
-      channels_dispatched: string[];
-      auto_action_taken: string;
-      created_at: string;
-    }>;
+    events: AlertEventItem[];
+    archived_events?: AlertEventItem[];
+    counts?: { active: number; archived: number };
+    retention_policy?: Partial<AlertRetentionPolicy>;
     channels_config: {
       email_to: string;
       smtp_host: string;
@@ -439,8 +434,9 @@ export const FleetAndGuardrailsView: React.FC<{
     };
   };
   availableModels: string[];
+  sectionMode?: "all" | "codex" | "alerts";
   onRefresh: () => Promise<void>;
-}> = ({ codexFleet, alertsData, availableModels, onRefresh }) => {
+}> = ({ codexFleet, alertsData, availableModels, sectionMode = "all", onRefresh }) => {
   const codexCandidateModels = Array.from(
     new Set([
       "gpt-6.2-terra",
@@ -468,7 +464,67 @@ export const FleetAndGuardrailsView: React.FC<{
   const [smsTo, setSmsTo] = useState(alertsData.channels_config.sms_to || "+8613800138000");
   const [teamsUrl, setTeamsUrl] = useState(alertsData.channels_config.teams_webhook_url || "");
   const [showSmtpPanel, setShowSmtpPanel] = useState(Boolean(alertsData.channels_config.smtp_host));
+  const [showChannelsDrawer, setShowChannelsDrawer] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+
+  // Alert Inbox & Auto-Archive State
+  const [alertTab, setAlertTab] = useState<"active" | "archived" | "policy">("active");
+  const [alertPage, setAlertPage] = useState(1);
+  const [optimisticArchivedIds, setOptimisticArchivedIds] = useState<Set<string>>(new Set());
+  const [undoAlert, setUndoAlert] = useState<{ id: string; title: string } | null>(null);
+  const [autoArchiveOnAck, setAutoArchiveOnAck] = useState<boolean>(
+    alertsData.retention_policy?.auto_archive_on_ack !== false
+  );
+  const [staleDays, setStaleDays] = useState<number>(
+    Number(alertsData.retention_policy?.auto_archive_stale_days || 7)
+  );
+  const [purgeDays, setPurgeDays] = useState<number>(
+    Number(alertsData.retention_policy?.purge_archived_after_days || 90)
+  );
+
+  const handleAckAndArchive = async (ev: AlertEventItem) => {
+    setOptimisticArchivedIds((prev) => new Set(prev).add(ev.id));
+    setUndoAlert({ id: ev.id, title: ev.title });
+    await apiFetch(`/api/v1/alerts/${ev.id}/ack?archive=true`, { method: "POST" });
+    await onRefresh();
+  };
+
+  const handleUndoArchive = async (alertId: string) => {
+    setOptimisticArchivedIds((prev) => {
+      const next = new Set(prev);
+      next.delete(alertId);
+      return next;
+    });
+    await apiFetch(`/api/v1/alerts/${alertId}/unarchive`, { method: "POST" });
+    await onRefresh();
+  };
+
+  const handleArchiveAllActive = async () => {
+    await apiFetch("/api/v1/alerts/archive-all", { method: "POST" });
+    setAlertPage(1);
+    await onRefresh();
+  };
+
+  const handlePurgeArchived = async () => {
+    await apiFetch("/api/v1/alerts/archived?older_than_days=0", { method: "DELETE" });
+    setAlertPage(1);
+    await onRefresh();
+  };
+
+  const handleSaveRetentionPolicy = async () => {
+    await apiFetch("/api/v1/alerts/retention", {
+      method: "PUT",
+      body: JSON.stringify({
+        auto_archive_on_ack: autoArchiveOnAck,
+        auto_archive_stale_days: staleDays,
+        purge_archived_after_days: purgeDays,
+        max_rotation_logs_keep: 50,
+        max_benchmark_runs_keep: 30,
+      }),
+    });
+    setSavedMsg("自动归档与保留期策略已保存并立即完成历史收敛！");
+    await onRefresh();
+  };
 
   const saveCodexFleet = async () => {
     await apiFetch("/api/v1/codex/fleet", {
@@ -577,56 +633,66 @@ base_url = "${baseUrl}"
 env_key = "AZURE_API_KEY"
 wire_api = "${wireApi}"`;
 
+  const showCodex = sectionMode === "all" || sectionMode === "codex";
+  const showAlerts = sectionMode === "all" || sectionMode === "alerts";
+
+  const activeEvents = alertsData.events.filter((ev) => !optimisticArchivedIds.has(ev.id));
+  const archivedEvents = alertsData.archived_events || [];
+  const currentAlertList = alertTab === "active" ? activeEvents : archivedEvents;
+  const alertPageSize = 6;
+  const totalAlertPages = Math.max(1, Math.ceil(currentAlertList.length / alertPageSize));
+  const safeAlertPage = Math.min(alertPage, totalAlertPages);
+  const pagedAlerts = currentAlertList.slice((safeAlertPage - 1) * alertPageSize, safeAlertPage * alertPageSize);
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <ModuleGuideBanner
-        storageKey="codex_and_alerts"
-        title="Codex 终端参数中心与多通道防盗刷告警"
-        summary="左侧集中下发团队 Codex 模型与推理强度（默认沙箱保护不改本机）；右侧管理异常自动熔断与通知渠道"
+        storageKey={sectionMode === "codex" ? "codex_only" : "alerts_only"}
+        title={
+          sectionMode === "codex"
+            ? "Codex 终端参数中心"
+            : sectionMode === "alerts"
+            ? "防盗刷熔断与告警归档中心"
+            : "Codex 参数与防盗刷熔断中心"
+        }
+        summary="点击右侧 ? 查看沙箱无损同步与告警自动归档机制"
         steps={[
-          { label: "① 零风险沙箱演练", detail: "点击「沙箱试同步」仅写入仓库隔离目录，绝不覆盖你现有的 ~/.codex/config.toml。" },
-          { label: "② 正式下发自带快照", detail: "员工运行同步命令前自动生成完整备份，随时一行 --rollback 原样恢复。" },
-          { label: "③ 秒级熔断 + 三通道通知", detail: "当检测到多 IP 盗刷或预算超限时，10ms 内自动冻结账号并推送 Teams/短信/邮件。" },
+          { label: "① 零风险沙箱演练", detail: "点击「沙箱试同步」仅写入隔离目录，绝不修改本机 ~/.codex/config.toml。" },
+          { label: "② 确认即自动归档", detail: "点击「确认并归档」立即移出待处置收件箱，避免历史告警无限堆积。" },
+          { label: "③ 真实投递可溯源", detail: "严格区分真实外发（Teams/邮件已送达）与仅本地审计落库。" },
         ]}
       />
 
       {savedMsg && (
-        <div className="apple-card p-3.5 text-[13px] text-emerald-700 bg-emerald-50/70 border-emerald-500/20">
-          ✓ {savedMsg}
+        <div className="apple-card px-4 py-2.5 text-[12.5px] text-emerald-800 bg-emerald-50/70 border-emerald-500/20 flex items-center justify-between">
+          <span>✓ {savedMsg}</span>
+          <button type="button" onClick={() => setSavedMsg(null)} className="text-[11px] text-emerald-900 hover:underline">
+            关闭
+          </button>
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+      <div className={sectionMode === "all" ? "grid grid-cols-1 gap-6 lg:grid-cols-2" : "space-y-5"}>
         {/* 1. Codex Fleet Remote Parameter Management */}
+        {showCodex && (
         <div className="apple-card p-6 space-y-4">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Sliders className="h-4 w-4 text-[#0071E3]" />
               <div>
                 <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
-                  Codex 终端参数远程管控中心
+                  Codex 终端远程参数模板
                   <HelpTip
-                    term="Wire API (responses vs chat)"
-                    what="新版 OpenAI Codex CLI 默认通过 /v1/responses 协议支持多工具推理与 Prompt 缓存复用，本网关已原生兼容。"
+                    term="何时需要改 Codex 配置？:8787/v1 是什么？"
+                    what="个人单兵开发直连微软云无需改配置（走路径 1 Monitor 自动统计）；团队多成员分发时可将 base_url 指向 :8787/v1（本平台受控反向代理入口，底层免密转发至东美/东美2 云端模型），实现员工零真 Key 与异常 IP 10ms 断流。"
+                    tip="同步时自动保留开发者原有的 [mcp_servers] 配置块，随时可一行 --rollback 回滚。"
                   />
                 </h3>
-                <p className="text-[12px] text-[#86868B]">修改参数即刻递增受管配置版本号并同步网关默认路由</p>
               </div>
             </div>
             <span className="rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[11px] font-mono-tabular">
               Rev #{String(codexFleet.revision || 1)}
             </span>
-          </div>
-
-          {/* Explicit Plain-Chinese Explainer: Direct Mode vs :8787 Managed Gateway */}
-          <div className="rounded-2xl border border-[#0071E3]/15 bg-[#0071E3]/[0.04] p-3.5 text-[11.5px] text-[#515154] space-y-1.5">
-            <div className="font-semibold text-[#1D1D1F]">💡 什么时候需要修改 Codex 配置？`:8787/v1` 是什么？</div>
-            <div>
-              • <strong>个人单兵开发（无需改配置）</strong>：如果你本机 Codex 已直连 Azure Foundry，保持原样即可，平台会通过<strong>路径 1（Azure Monitor 旁路）</strong>自动统计消耗，绝不改动你的 `~/.codex/config.toml`。
-            </div>
-            <div>
-              • <strong>团队多成员受控分发（推荐走网关）</strong>：`http://127.0.0.1:8787/v1` 是本平台内置的<strong>受控反向代理入口</strong>（并非本机运行的大模型，底层转发至你授权的东美/东美2 Azure Foundry）。当部署在团队服务器时，将 `127.0.0.1` 换为内网服务器 IP 下发，即可实现<strong>员工零真 Key、逐人日限额与异常 IP 10ms 断流</strong>。
-            </div>
           </div>
 
           <div className="grid grid-cols-2 gap-3 text-[13px]">
@@ -745,28 +811,44 @@ wire_api = "${wireApi}"`;
             onClick={saveCodexFleet}
           />
         </div>
+        )}
 
-        {/* 2. Multi-Channel Alerting & Guardrail Rules */}
+        {/* 2. Multi-Channel Alerting & Guardrail Rules (Compact Foldable Channel Config) */}
+        {showAlerts && (
         <div className="apple-card p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Bell className="h-4 w-4 text-[#0071E3]" />
-              <div>
-                <h3 className="text-[15px] font-semibold text-[#1D1D1F]">多通道安全告警与分阶段熔断策略</h3>
-                <p className="text-[12px] text-[#86868B]">支持 Stage 1 观察免封（防 VPN 切网误杀）→ Stage 2/3 自动熔断</p>
-              </div>
+              <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
+                熔断规则与外发通知配置
+                <HelpTip
+                  term="分阶段护栏 (Stage 1 / 2 / 3)"
+                  what="Stage 1 仅记录告警不封号（防止员工切 VPN 误封）；Stage 2 结合企业 NAT 白名单智能熔断；Stage 3 严格多 IP 秒级冻结。"
+                />
+              </h3>
             </div>
-            <select
-              value={rolloutStage}
-              onChange={(e) => void changeRolloutStage(e.target.value)}
-              className="rounded-full border border-black/10 bg-[#F5F5F7] px-3 py-1 text-[11px] font-medium text-[#1D1D1F]"
-            >
-              <option value="stage_1_observe">Stage 1 · 仅告警免封号 (推荐初期)</option>
-              <option value="stage_2_guardrail">Stage 2 · 智能护栏 (白名单免误杀)</option>
-              <option value="stage_3_enforce">Stage 3 · 严格硬熔断</option>
-            </select>
+            <div className="flex items-center gap-2">
+              <select
+                value={rolloutStage}
+                onChange={(e) => void changeRolloutStage(e.target.value)}
+                className="rounded-full border border-black/10 bg-[#F5F5F7] px-3 py-1 text-[11px] font-medium text-[#1D1D1F]"
+              >
+                <option value="stage_1_observe">Stage 1 · 观察免封号</option>
+                <option value="stage_2_guardrail">Stage 2 · 智能护栏</option>
+                <option value="stage_3_enforce">Stage 3 · 严格硬熔断</option>
+              </select>
+              <button
+                type="button"
+                onClick={() => setShowChannelsDrawer((v) => !v)}
+                className="rounded-full border border-black/10 bg-white px-3 py-1 text-[11px] font-medium text-[#0071E3] hover:bg-[#F5F5F7]"
+              >
+                {showChannelsDrawer ? "收起渠道参数" : "配置 Teams / SMTP 通道"}
+              </button>
+            </div>
           </div>
 
+          {showChannelsDrawer && (
+          <div className="rounded-2xl border border-black/[0.06] bg-[#F5F5F7]/45 p-4 space-y-3">
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 text-[12px]">
             <div>
               <label className="block text-[11px] text-[#86868B] mb-1">安全告警接收邮箱</label>
@@ -911,66 +993,257 @@ wire_api = "${wireApi}"`;
               onClick={() => testChannelDelivery("email")}
             />
           </div>
+          </div>
+          )}
 
-          <div className="divide-y divide-black/[0.05] pt-1">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 pt-0.5">
             {alertsData.rules.map((r) => (
-              <div key={r.id} className="py-2.5 flex items-center justify-between text-[12px]">
-                <div>
-                  <div className="font-medium text-[#1D1D1F]">{r.name}</div>
-                  <div className="text-[11px] text-[#86868B] font-mono-tabular">
-                    阈值: {r.threshold} ({r.window_minutes}m 窗口) · 渠道: {r.channels.join("+")} · {r.auto_freeze ? "自动冻结账号" : "仅告警"}
+              <div key={r.id} className="rounded-xl border border-black/[0.05] bg-[#F5F5F7]/50 px-3.5 py-2.5 flex items-center justify-between text-[12px]">
+                <div className="min-w-0 pr-2">
+                  <div className="font-medium text-[#1D1D1F] truncate">{r.name}</div>
+                  <div className="text-[10.5px] text-[#86868B] font-mono-tabular">
+                    阈值 {r.threshold} / {r.window_minutes}m · {r.auto_freeze ? "自动冻结" : "仅告警"}
                   </div>
                 </div>
-                <span className="rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700">
-                  已启用
+                <span className="shrink-0 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700">
+                  启用中
                 </span>
               </div>
             ))}
           </div>
         </div>
+        )}
       </div>
 
-      {/* Recent Alert Audit Log */}
-      <div className="apple-card p-6">
-        <h3 className="text-[15px] font-semibold text-[#1D1D1F]">实时告警与自动熔断处置流水</h3>
-        <div className="mt-3 space-y-2.5">
-          {alertsData.events.length === 0 ? (
-            <div className="text-[13px] text-[#86868B]">暂无告警记录。可在「全链路账本」点击模拟多 IP 盗刷或点击上方发送测试通知。</div>
-          ) : (
-            alertsData.events.map((ev) => (
-              <div key={ev.id} className="rounded-xl border border-black/[0.06] bg-[#F5F5F7]/50 p-3.5 flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
-                        ev.severity === "critical" ? "bg-red-600 text-white" : "bg-amber-500/20 text-amber-800"
-                      }`}
-                    >
-                      {ev.severity}
-                    </span>
-                    <span className="text-[13px] font-semibold text-[#1D1D1F]">{ev.title}</span>
+      {/* Inbox-Zero Alert Stream with Auto-Archive, Honest Delivery Badges & Pagination */}
+      {showAlerts && (
+      <div className="apple-card p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
+              实时告警处置收件箱
+              <HelpTip
+                term="告警收件箱清零与归档生命周期"
+                what="点击「确认并归档」后，该条告警立即从待处置列表移入「已归档历史」（支持 3.5 秒撤回）；同时后台按保留期自动归档超时告警并定期清理陈旧归档，彻底杜绝列表无限拉长。"
+              />
+            </h3>
+
+            <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[11.5px]">
+              <button
+                type="button"
+                onClick={() => {
+                  setAlertTab("active");
+                  setAlertPage(1);
+                }}
+                className={`rounded-lg px-3 py-1 font-medium transition ${
+                  alertTab === "active" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"
+                }`}
+              >
+                待处置 ({activeEvents.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAlertTab("archived");
+                  setAlertPage(1);
+                }}
+                className={`rounded-lg px-3 py-1 font-medium transition ${
+                  alertTab === "archived" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"
+                }`}
+              >
+                已归档 ({archivedEvents.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setAlertTab("policy")}
+                className={`rounded-lg px-3 py-1 font-medium transition ${
+                  alertTab === "policy" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"
+                }`}
+              >
+                自动归档策略
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {alertTab === "active" && activeEvents.length > 0 && (
+              <ActionButton
+                size="sm"
+                variant="secondary"
+                icon={<Archive className="h-3.5 w-3.5" />}
+                label="一键全部确认归档"
+                busyLabel="归档中..."
+                doneLabel="已全部归档"
+                onClick={handleArchiveAllActive}
+              />
+            )}
+            {alertTab === "archived" && archivedEvents.length > 0 && (
+              <ActionButton
+                size="sm"
+                variant="danger"
+                icon={<Trash2 className="h-3.5 w-3.5" />}
+                label="清空已归档记录"
+                busyLabel="清理中..."
+                doneLabel="已清空"
+                onClick={handlePurgeArchived}
+              />
+            )}
+          </div>
+        </div>
+
+        {alertTab === "policy" ? (
+          <div className="rounded-2xl border border-black/[0.06] bg-[#F5F5F7]/60 p-4 space-y-3 text-[12px]">
+            <label className="flex items-center gap-2 font-medium text-[#1D1D1F] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoArchiveOnAck}
+                onChange={(e) => setAutoArchiveOnAck(e.target.checked)}
+              />
+              点击「确认处置」后立即自动移入归档库（保持待处置收件箱清爽）
+            </label>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block text-[11px] text-[#86868B] mb-1">未处理陈旧告警自动归档天数</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={365}
+                  value={staleDays}
+                  onChange={(e) => setStaleDays(Number(e.target.value) || 7)}
+                  className="w-full rounded-xl border border-black/10 bg-white px-3 py-1.5 font-mono-tabular"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#86868B] mb-1">归档库历史保留天数（到期自动清理）</label>
+                <input
+                  type="number"
+                  min={7}
+                  max={3650}
+                  value={purgeDays}
+                  onChange={(e) => setPurgeDays(Number(e.target.value) || 90)}
+                  className="w-full rounded-xl border border-black/10 bg-white px-3 py-1.5 font-mono-tabular"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <ActionButton
+                size="sm"
+                variant="primary"
+                label="保存并立即执行归档收敛"
+                busyLabel="执行中..."
+                doneLabel="策略已生效"
+                onClick={handleSaveRetentionPolicy}
+              />
+            </div>
+          </div>
+        ) : pagedAlerts.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-black/10 bg-[#F5F5F7]/50 py-8 text-center text-[12.5px] text-[#86868B]">
+            {alertTab === "active"
+              ? "✓ 当前待处置告警已清零（Inbox Zero）。历史已处理记录可在「已归档」页签随时查阅。"
+              : "暂无已归档的历史告警记录。"}
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {pagedAlerts.map((ev) => {
+              const delivState = ev.delivery_state || (ev.channels_dispatched.length > 0 ? "delivered" : "local_only");
+              const delivText =
+                ev.delivery_label ||
+                (ev.channels_dispatched.length > 0 ? `已外发: ${ev.channels_dispatched.join(", ")}` : "仅本地审计");
+              return (
+                <div
+                  key={ev.id}
+                  className="rounded-xl border border-black/[0.06] bg-[#F5F5F7]/50 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                          ev.severity === "critical" ? "bg-red-600 text-white" : "bg-amber-500/20 text-amber-800"
+                        }`}
+                      >
+                        {ev.severity}
+                      </span>
+                      <span className="text-[13px] font-semibold text-[#1D1D1F]">{ev.title}</span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                          delivState === "delivered"
+                            ? "bg-emerald-500/12 text-emerald-700"
+                            : delivState === "error"
+                            ? "bg-red-500/12 text-red-700"
+                            : "bg-black/[0.05] text-[#515154]"
+                        }`}
+                        title="仅当实际配置并成功送达 Teams/SMTP/SMS 时显示绿色已外发"
+                      >
+                        {delivState === "delivered" ? `✓ ${delivText}` : delivText}
+                      </span>
+                    </div>
+                    <div className="mt-1 text-[11.5px] text-[#515154]">{ev.detail}</div>
                   </div>
-                  <div className="mt-1 text-[12px] text-[#515154]">{ev.detail}</div>
+
+                  <div className="flex items-center gap-3 font-mono-tabular text-[11px] text-[#86868B] shrink-0">
+                    <div className="text-right">
+                      <div className="text-[#1D1D1F] font-medium">{ev.auto_action_taken}</div>
+                      <div>{ev.created_at.slice(5, 19).replace("T", " ")}</div>
+                    </div>
+                    {alertTab === "active" ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleAckAndArchive(ev)}
+                        className="rounded-full bg-[#1D1D1F] px-3 py-1 text-[11px] font-sans font-medium text-white hover:bg-black"
+                      >
+                        确认并归档
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handleUndoArchive(ev.id)}
+                        className="rounded-full border border-black/12 bg-white px-2.5 py-1 text-[10.5px] font-sans font-medium text-[#515154] hover:text-[#1D1D1F]"
+                      >
+                        移回待处置
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <div className="text-right font-mono-tabular text-[11px] text-[#86868B] space-y-1">
-                  <div className="text-[#1D1D1F] font-medium">{ev.auto_action_taken}</div>
-                  <div>已投递: {ev.channels_dispatched.join(", ")} · {ev.created_at.slice(11, 19)}</div>
+              );
+            })}
+
+            {totalAlertPages > 1 && (
+              <div className="flex items-center justify-between pt-2 text-[11px] text-[#515154]">
+                <span>
+                  共 {currentAlertList.length} 条 · 第 {safeAlertPage}/{totalAlertPages} 页
+                </span>
+                <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={async () => {
-                      await apiFetch(`/api/v1/alerts/${ev.id}/ack`, { method: "POST" });
-                      await onRefresh();
-                    }}
-                    className="rounded-full bg-white border border-black/10 px-2.5 py-0.5 text-[10px] font-sans font-medium text-[#1D1D1F] hover:bg-emerald-50"
+                    disabled={safeAlertPage <= 1}
+                    onClick={() => setAlertPage((p) => Math.max(1, p - 1))}
+                    className="rounded-lg border border-black/10 bg-white px-2.5 py-1 disabled:opacity-40"
                   >
-                    {(ev as { acted_at?: string }).acted_at ? "✓ 已确认处置" : "确认处置"}
+                    上一页
+                  </button>
+                  <button
+                    type="button"
+                    disabled={safeAlertPage >= totalAlertPages}
+                    onClick={() => setAlertPage((p) => Math.min(totalAlertPages, p + 1))}
+                    className="rounded-lg border border-black/10 bg-white px-2.5 py-1 disabled:opacity-40"
+                  >
+                    下一页
                   </button>
                 </div>
               </div>
-            ))
-          )}
-        </div>
+            )}
+          </div>
+        )}
       </div>
+      )}
+
+      <UndoToastBar
+        message={undoAlert ? `已确认并归档告警「${undoAlert.title.slice(0, 22)}…」` : null}
+        onUndo={async () => {
+          if (undoAlert) await handleUndoArchive(undoAlert.id);
+        }}
+        onDismiss={() => setUndoAlert(null)}
+      />
     </div>
   );
 };

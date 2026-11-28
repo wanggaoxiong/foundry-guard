@@ -475,7 +475,10 @@ class TelemetryEngine:
             ]
             raw_alerts = [
                 dict(r)
-                for r in conn.execute("SELECT * FROM alert_events WHERE created_at >= ?", (cutoff_iso,)).fetchall()
+                for r in conn.execute(
+                    "SELECT * FROM alert_events WHERE created_at >= ? AND COALESCE(archived_at, '') = ''",
+                    (cutoff_iso,),
+                ).fetchall()
             ]
 
         dep_sku_map = {(d["resource_name"], d["deployment_name"]): str(d.get("sku") or "GlobalStandard") for d in dep_rows_all}

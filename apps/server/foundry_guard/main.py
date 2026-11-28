@@ -34,6 +34,7 @@ from .omni_collectors import OmniTelemetryCollector
 from .pricing_and_telemetry import TelemetryEngine
 from .proxy_and_ratelimit import GovernedInferenceProxy
 from .schemas import (
+    AlertRetentionPolicyUpdate,
     AlertRuleUpdateRequest,
     AuthLoginRequest,
     AzCliInstallRequest,
@@ -1220,16 +1221,41 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.get("/api/v1/alerts")
     def get_alerts_and_rules() -> dict[str, Any]:
         b = ctx()
+        b.alerts.apply_retention_sweep()
+
+        def _enrich_alert(row_obj: Any) -> dict[str, Any]:
+            d = dict(row_obj)
+            ch_disp = json.loads(d["channels_dispatched_json"])
+            p_prev = json.loads(d["payload_preview_json"])
+            badge = AlertAndGuardrailEngine.summarize_delivery_badge(ch_disp, p_prev)
+            return {
+                **d,
+                "channels_dispatched": ch_disp,
+                "payload_preview": p_prev,
+                "delivery_state": badge["state"],
+                "delivery_label": badge["label"],
+            }
+
         with b.db.connect() as conn:
             rules = [{**dict(r), "channels": json.loads(r["channels_json"])} for r in conn.execute("SELECT * FROM alert_rules").fetchall()]
             events = [
-                {
-                    **dict(e),
-                    "channels_dispatched": json.loads(e["channels_dispatched_json"]),
-                    "payload_preview": json.loads(e["payload_preview_json"]),
-                }
-                for e in conn.execute("SELECT * FROM alert_events ORDER BY created_at DESC, rowid DESC LIMIT 30").fetchall()
+                _enrich_alert(e)
+                for e in conn.execute(
+                    "SELECT * FROM alert_events WHERE COALESCE(archived_at, '') = '' ORDER BY created_at DESC, rowid DESC LIMIT 50"
+                ).fetchall()
             ]
+            archived_events = [
+                _enrich_alert(e)
+                for e in conn.execute(
+                    "SELECT * FROM alert_events WHERE COALESCE(archived_at, '') != '' ORDER BY archived_at DESC, rowid DESC LIMIT 50"
+                ).fetchall()
+            ]
+            active_total = int(
+                conn.execute("SELECT COUNT(*) AS cnt FROM alert_events WHERE COALESCE(archived_at, '') = ''").fetchone()["cnt"]
+            )
+            archived_total = int(
+                conn.execute("SELECT COUNT(*) AS cnt FROM alert_events WHERE COALESCE(archived_at, '') != ''").fetchone()["cnt"]
+            )
         raw_ch = dict(b.db.get_setting("notification_channels"))
         masked_ch = {
             **raw_ch,
@@ -1243,9 +1269,20 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return {
             "rules": rules,
             "events": events,
+            "archived_events": archived_events,
+            "counts": {"active": active_total, "archived": archived_total},
+            "retention_policy": b.db.get_setting("alert_retention_policy") or {},
             "channels_config": masked_ch,
             "governance_stage": b.db.get_setting("governance_stage"),
         }
+
+    @app.put("/api/v1/alerts/retention")
+    def update_alert_retention_policy(req: AlertRetentionPolicyUpdate) -> dict[str, Any]:
+        b = ctx()
+        payload = {**req.model_dump(), "updated_at": utc_now_iso()}
+        b.db.set_setting("alert_retention_policy", payload)
+        sweep = b.alerts.apply_retention_sweep()
+        return {"policy": payload, "sweep": sweep}
 
     @app.put("/api/v1/alerts/channels")
     def update_alert_channels(cfg: NotificationChannelConfig) -> dict[str, Any]:
@@ -1267,11 +1304,26 @@ def create_app(db_path: str | None = None) -> FastAPI:
         }
 
     @app.post("/api/v1/alerts/{alert_id}/ack")
-    def acknowledge_alert_event(alert_id: str) -> dict[str, Any]:
+    def acknowledge_alert_event(alert_id: str, archive: bool | None = None) -> dict[str, Any]:
         try:
-            return ctx().alerts.acknowledge_alert(alert_id)
+            return ctx().alerts.acknowledge_alert(alert_id, archive=archive)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/v1/alerts/{alert_id}/unarchive")
+    def unarchive_alert_event(alert_id: str) -> dict[str, Any]:
+        try:
+            return ctx().alerts.unarchive_alert(alert_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/v1/alerts/archive-all")
+    def archive_all_active_alert_events() -> dict[str, Any]:
+        return ctx().alerts.archive_all_active_alerts()
+
+    @app.delete("/api/v1/alerts/archived")
+    def purge_archived_alert_events(older_than_days: int = Query(default=0, ge=0, le=3650)) -> dict[str, Any]:
+        return ctx().alerts.purge_archived_alerts(older_than_days=older_than_days)
 
     @app.post("/api/v1/alerts/rules")
     def upsert_alert_rule(req: AlertRuleUpdateRequest) -> dict[str, Any]:

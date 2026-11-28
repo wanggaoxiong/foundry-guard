@@ -1266,6 +1266,57 @@ def test_v40_ide_endpoints_budget_cutoff_ext_dedup_ptu_and_lossless_toml(client:
     assert "@modelcontextprotocol/server-github" in merged_toml
 
 
+def test_v46_alert_ack_auto_archive_unarchive_honest_delivery_and_retention_sweep(client: TestClient) -> None:
+    # 1. Clear any existing active alerts first via 1-click Inbox Zero
+    client.post("/api/v1/alerts/archive-all")
+    clean_state = client.get("/api/v1/alerts").json()
+    assert clean_state["counts"]["active"] == 0
+
+    # 2. Trigger an alert when NO external Teams/SMTP/SMS webhook is configured -> must honestly report local_only, NOT false external delivery!
+    client.post("/api/v1/ledger/simulate?scenario=theft")
+    after_sim = client.get("/api/v1/alerts").json()
+    assert after_sim["counts"]["active"] == 1
+    ev = after_sim["events"][0]
+    assert ev["channels_dispatched"] == []
+    assert ev["delivery_state"] == "local_only"
+    assert "本地审计" in ev["delivery_label"]
+
+    # 3. Acknowledge alert -> auto-archives immediately out of active inbox into archived_events & clears Pulse active alert counter
+    ack_resp = client.post(f"/api/v1/alerts/{ev['id']}/ack")
+    assert ack_resp.status_code == 200
+    assert ack_resp.json()["archived_at"] != ""
+
+    after_ack = client.get("/api/v1/alerts").json()
+    assert after_ack["counts"]["active"] == 0
+    assert any(a["id"] == ev["id"] for a in after_ack["archived_events"])
+    assert client.get("/api/v1/pulse").json()["window_24h"]["alerts_triggered"] == 0
+
+    # 4. 3.5s Undo (`unarchive`) restores the alert back into active inbox
+    unarch = client.post(f"/api/v1/alerts/{ev['id']}/unarchive")
+    assert unarch.status_code == 200
+    assert client.get("/api/v1/alerts").json()["counts"]["active"] == 1
+
+    # 5. Update retention policy & bulk archive + purge archived history
+    ret_put = client.put(
+        "/api/v1/alerts/retention",
+        json={
+            "auto_archive_on_ack": True,
+            "auto_archive_stale_days": 14,
+            "purge_archived_after_days": 60,
+            "max_rotation_logs_keep": 40,
+            "max_benchmark_runs_keep": 20,
+        },
+    )
+    assert ret_put.status_code == 200
+    assert ret_put.json()["policy"]["auto_archive_stale_days"] == 14
+
+    client.post("/api/v1/alerts/archive-all")
+    assert client.get("/api/v1/alerts").json()["counts"]["active"] == 0
+    purged = client.delete("/api/v1/alerts/archived?older_than_days=0").json()
+    assert purged["purged_count"] >= 1
+    assert client.get("/api/v1/alerts").json()["counts"]["archived"] == 0
+
+
 
 
 

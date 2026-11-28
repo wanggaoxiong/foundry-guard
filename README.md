@@ -1,6 +1,6 @@
 # Foundry Guard
 
-**Apple × Figma 极简风格 · Azure Foundry & GitHub Copilot (EMEU/ACR) 五大板块治理、动态全链路拓扑、五维 4D 全链路一本账与 LiteLLM / NewAPI 幂等部署平台 (v4.5)**
+**Apple × Figma 极简风格 · Azure Foundry & GitHub Copilot (EMEU/ACR) 可折叠四域治理、动态 SVG 流向图、告警自动归档收件箱、五维 4D 一本账与 LiteLLM / NewAPI 幂等部署平台 (v4.6)**
 
 Foundry Guard 为企业安全、可观测、零摩擦地使用 **Microsoft Azure Foundry**（并支持可选协同纳管企业 **GitHub Copilot Business/Enterprise 席位与超额 Azure ACR 账单**）提供一站式闭环控制舱，彻底解决 API Key 共享泄露、Token 被盗刷、跨 Region 盲试配额失败、瀑布流界面难理解、以及多网关/Codex 终端配置割裂等痛点。
 

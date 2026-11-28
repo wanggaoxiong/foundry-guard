@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { AlertCircle, Check, Eye, EyeOff, HelpCircle, Info, Loader2, RefreshCw, RotateCcw, X } from "lucide-react";
+import { AlertCircle, Check, Eye, EyeOff, HelpCircle, Loader2, RefreshCw, RotateCcw, X } from "lucide-react";
 import type { CacheMeta } from "../types/api";
 
 interface ActionButtonProps {
@@ -123,7 +123,8 @@ export const ActionButton: React.FC<ActionButtonProps> = ({
 };
 
 /**
- * Contextual Explainability Popover (`ⓘ`) for metrics, parameters & architecture terms.
+ * Contextual Explainability Popover (`?`) for metrics, parameters & architecture terms.
+ * Replaces verbose prose paragraphs with a restrained Apple-style `?` badge.
  */
 export const HelpTip: React.FC<{
   term: string;
@@ -135,7 +136,7 @@ export const HelpTip: React.FC<{
 
   return (
     <span
-      className="relative inline-flex items-center align-middle ml-1"
+      className="relative inline-flex items-center align-middle ml-1.5"
       onMouseEnter={() => setOpen(true)}
       onMouseLeave={() => setOpen(false)}
     >
@@ -146,21 +147,30 @@ export const HelpTip: React.FC<{
           setOpen((v) => !v);
         }}
         aria-label={`了解 ${term}`}
-        className="inline-flex h-4 w-4 items-center justify-center rounded-full text-[#86868B] hover:bg-black/[0.06] hover:text-[#1D1D1F] transition"
+        className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-black/[0.05] text-[#515154] hover:bg-[#0071E3]/15 hover:text-[#0071E3] transition text-[10px] font-semibold"
       >
-        <Info className="h-3 w-3" />
+        ?
       </button>
 
       {open && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="absolute bottom-full left-1/2 z-50 mb-2 w-72 -translate-x-1/2 rounded-2xl border border-black/10 bg-white p-3.5 text-left shadow-xl space-y-1.5 font-sans font-normal normal-case tracking-normal"
+          className="absolute top-full left-1/2 z-50 mt-2 w-72 -translate-x-1/2 rounded-2xl border border-black/10 bg-white p-3.5 text-left shadow-xl space-y-1.5 font-sans font-normal normal-case tracking-normal"
         >
-          <div className="text-[12px] font-semibold text-[#1D1D1F]">{term}</div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12px] font-semibold text-[#1D1D1F]">{term}</span>
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              className="rounded-full p-0.5 text-[#86868B] hover:text-[#1D1D1F]"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
           <p className="text-[11px] leading-relaxed text-[#515154]">{what}</p>
           {basis && (
             <div className="rounded-lg bg-[#F5F5F7] px-2.5 py-1.5 text-[10px] text-[#515154]">
-              <span className="font-semibold text-[#1D1D1F]">计算/数据来源：</span>
+              <span className="font-semibold text-[#1D1D1F]">依据：</span>
               {basis}
             </div>
           )}
@@ -177,81 +187,67 @@ export const HelpTip: React.FC<{
 };
 
 /**
- * Progressive Disclosure Module Guide Banner:
- * Explains What this page does, Where data comes from, and Blast-radius safety for first-time users.
+ * Zero-Clutter Page Header + `?` Popover Guide:
+ * Eliminates horizontal banner clutter; explanations stay hidden inside `?` until explicitly opened.
  */
 export const ModuleGuideBanner: React.FC<{
   storageKey: string;
   title: string;
   summary: string;
   steps: Array<{ label: string; detail: string }>;
-}> = ({ storageKey, title, summary, steps }) => {
-  const fullKey = `fg_guide_expanded_${storageKey}`;
-  const [expanded, setExpanded] = useState<boolean>(() => {
-    try {
-      return window.localStorage.getItem(fullKey) === "1";
-    } catch {
-      return false;
-    }
-  });
-
-  const toggle = (nextOpen: boolean) => {
-    setExpanded(nextOpen);
-    try {
-      if (nextOpen) window.localStorage.setItem(fullKey, "1");
-      else window.localStorage.removeItem(fullKey);
-    } catch {
-      // ignore storage errors
-    }
-  };
-
-  if (!expanded) {
-    return (
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-black/[0.05] bg-white/75 px-4 py-2 text-[12px]">
-        <div className="flex items-center gap-2 min-w-0">
-          <HelpCircle className="h-3.5 w-3.5 text-[#0071E3] shrink-0" />
-          <span className="font-semibold text-[#1D1D1F] shrink-0">{title}</span>
-          <span className="text-[#86868B] truncate hidden sm:inline">· {summary}</span>
-        </div>
-        <button
-          type="button"
-          onClick={() => toggle(true)}
-          className="inline-flex items-center gap-1 rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[11px] font-medium text-[#515154] hover:text-[#1D1D1F] transition shrink-0"
-        >
-          展开原理解析
-        </button>
-      </div>
-    );
-  }
+}> = ({ title, summary, steps }) => {
+  const [open, setOpen] = useState(false);
 
   return (
-    <div className="rounded-2xl border border-[#0071E3]/15 bg-white/95 px-5 py-4 shadow-2xs space-y-3">
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <HelpCircle className="h-4 w-4 text-[#0071E3] shrink-0" />
-          <div>
-            <span className="text-[13px] font-semibold text-[#1D1D1F]">{title}</span>
-            <span className="ml-2 text-[12px] text-[#515154]">{summary}</span>
-          </div>
-        </div>
+    <div className="relative flex items-center justify-between gap-3 px-0.5">
+      <div className="flex items-center gap-2 min-w-0">
+        <h2 className="text-[16px] font-semibold tracking-tight text-[#1D1D1F] truncate">{title}</h2>
         <button
           type="button"
-          onClick={() => toggle(false)}
-          title="收起原理解析"
-          className="rounded-full p-1 text-[#86868B] hover:bg-[#F5F5F7] hover:text-[#1D1D1F]"
+          onClick={() => setOpen((v) => !v)}
+          title="查看本页功能原理与操作指引"
+          aria-label={`查看 ${title} 说明`}
+          className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-[11px] font-semibold transition ${
+            open
+              ? "border-[#0071E3] bg-[#0071E3] text-white"
+              : "border-black/12 bg-white text-[#515154] hover:border-[#0071E3]/40 hover:text-[#0071E3]"
+          }`}
         >
-          <X className="h-3.5 w-3.5" />
+          ?
         </button>
       </div>
 
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-        {steps.map((s, idx) => (
-          <div key={idx} className="rounded-xl bg-[#F5F5F7]/80 px-3 py-2 text-[11px]">
-            <div className="font-semibold text-[#1D1D1F]">{s.label}</div>
-            <div className="mt-0.5 text-[#515154] leading-relaxed">{s.detail}</div>
+      {open && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div className="absolute top-full left-0 z-50 mt-2 w-full max-w-2xl rounded-2xl border border-black/10 bg-white p-4 shadow-2xl space-y-3">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <HelpCircle className="h-4 w-4 text-[#0071E3] shrink-0" />
+                <div>
+                  <div className="text-[13px] font-semibold text-[#1D1D1F]">{title}</div>
+                  <div className="text-[11.5px] text-[#515154] mt-0.5">{summary}</div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOpen(false)}
+                className="rounded-full p-1 text-[#86868B] hover:bg-[#F5F5F7] hover:text-[#1D1D1F]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              {steps.map((s, idx) => (
+                <div key={idx} className="rounded-xl bg-[#F5F5F7]/85 px-3 py-2 text-[11px]">
+                  <div className="font-semibold text-[#1D1D1F]">{s.label}</div>
+                  <div className="mt-0.5 text-[#515154] leading-relaxed">{s.detail}</div>
+                </div>
+              ))}
+            </div>
           </div>
-        ))}
-      </div>
+        </>
+      )}
     </div>
   );
 };

@@ -24,9 +24,14 @@ type LedgerDim = "stream" | "keys" | "models" | "time" | "org" | "copilot";
 export const UnifiedLedgerHubView: React.FC<{
   principals: Principal[];
   availableSubscriptions?: Array<{ subscription_id: string; subscription_name: string }>;
+  initialDim?: LedgerDim;
   onRefreshGlobal: () => Promise<void>;
-}> = ({ principals, availableSubscriptions = [], onRefreshGlobal }) => {
-  const [dim, setDim] = useState<LedgerDim>("keys");
+}> = ({ principals, availableSubscriptions = [], initialDim, onRefreshGlobal }) => {
+  const [dim, setDim] = useState<LedgerDim>(initialDim || "keys");
+
+  useEffect(() => {
+    if (initialDim) setDim(initialDim);
+  }, [initialDim]);
   const [windowHours, setWindowHours] = useState<number>(168);
   const [includeSimulated, setIncludeSimulated] = useState<boolean>(true);
   const [filterRegion, setFilterRegion] = useState<string>("");
@@ -219,14 +224,16 @@ export const UnifiedLedgerHubView: React.FC<{
         </button>
       </div>
 
-      {/* Explainable Simulated Drill Banner + 1-Click Cleanup (Answers "canary-sim & São Paulo/Frankfurt IP 从何而来") */}
+      {/* Compact 1-Line Simulated Drill Pill + ? Popover */}
       {data.simulated_rows_detected > 0 && (
-        <div className="rounded-2xl border border-amber-500/25 bg-amber-50/60 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[12px]">
-          <div className="text-amber-950">
-            <strong>💡 数据来源提示：</strong>当前账本中包含 <strong>{data.simulated_rows_detected} 条内置攻防演练测试记录</strong>（如虚拟身份{" "}
-            <code className="rounded bg-white px-1.5 py-0.5 font-mono-tabular">canary-sim@sandbox.local</code> 及圣保罗{" "}
-            <code className="font-mono-tabular">45.90.12.77</code> / 法兰克福 <code className="font-mono-tabular">185.44.91.2</code> 模拟跨国 IP，由右上角「攻防演练」按钮生成，并非外部入侵）。
-          </div>
+        <div className="rounded-2xl border border-amber-500/20 bg-amber-50/55 px-4 py-2 flex flex-wrap items-center justify-between gap-3 text-[12px]">
+          <span className="text-amber-950 font-medium inline-flex items-center">
+            含 {data.simulated_rows_detected} 条内置演练记录 (`canary-sim` / 跨国测试 IP)
+            <HelpTip
+              term="演练测试记录说明"
+              what="canary-sim@sandbox.local 及圣保罗 45.90.12.77 / 法兰克福 185.44.91.2 均由右上角「攻防演练」按钮生成，用于验证秒级熔断与四维记账，并非外部入侵。"
+            />
+          </span>
           <div className="flex items-center gap-2 shrink-0">
             <label className="inline-flex items-center gap-1.5 text-[11px] text-amber-900 cursor-pointer">
               <input

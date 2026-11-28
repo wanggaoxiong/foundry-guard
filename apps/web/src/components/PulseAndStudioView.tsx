@@ -327,25 +327,24 @@ export const PulseView: React.FC<{
             onNavigateTab={onNavigateTab}
           />
 
-          {/* Explainable Drill / Local Admin Attribution Notice with 1-Click Purge */}
+          {/* Compact 1-Line Drill Attribution Pill + ? Popover */}
           {(pulse.top_callers || []).some(
             (bp) => bp.principal_email === "canary-sim@sandbox.local" || bp.principal_email === "admin@local.foundry"
           ) && (
-            <div className="rounded-2xl border border-amber-500/25 bg-amber-50/75 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[12px]">
-              <div className="text-amber-950 space-y-0.5">
-                <div className="font-semibold">
-                  💡 身份来源说明：为何下方归因中会出现 `canary-sim@sandbox.local` 或 `admin@local.foundry`？
-                </div>
-                <div className="text-[11px] text-amber-900/90">
-                  `canary-sim@sandbox.local` 是点击「攻防与探测演练」生成的模拟金丝雀流水；`admin@local.foundry` 是本机默认管理员受控密钥通过 `:8787/v1` 代理转发至云端东美模型的调用身份（并非本机运行模型）。可随时一键清除模拟记录。
-                </div>
-              </div>
+            <div className="rounded-2xl border border-amber-500/20 bg-amber-50/60 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-[12px]">
+              <span className="text-amber-950 font-medium inline-flex items-center">
+                检测到内置模拟演练记录 (`canary-sim` / 默认管理槽)
+                <HelpTip
+                  term="canary-sim 与 admin@local.foundry 来源"
+                  what="canary-sim@sandbox.local 是点击「攻防演练」生成的模拟金丝雀流水；admin@local.foundry 是本机默认受控密钥经 :8787/v1 转发至云端模型的调用身份（并非本机运行模型）。"
+                />
+              </span>
               <ActionButton
                 size="sm"
                 variant="amber"
-                label="一键清理演练流水"
+                label="清理演练数据"
                 busyLabel="清理中..."
-                doneLabel="已清理干净"
+                doneLabel="已清理"
                 onClick={async () => {
                   await apiFetch("/api/v1/ledger/cleanup-simulated", { method: "DELETE" });
                   await onRefreshPulse();
@@ -716,6 +715,8 @@ export const FoundryStudioView: React.FC<{
   const [searchQuery, setSearchQuery] = useState("");
   const [viewMode, setViewMode] = useState<"cards" | "matrix">("cards");
   const [visibleLimit, setVisibleLimit] = useState(12);
+  const [studioSection, setStudioSection] = useState<"quotas" | "deployments">("quotas");
+  const [depPage, setDepPage] = useState(1);
 
   // Dynamic creation form synced with real discovered resources!
   const defaultRegion = resources[0]?.region || quotas[0]?.region || "eastus";
@@ -832,19 +833,48 @@ export const FoundryStudioView: React.FC<{
     { id: "all", label: `全部 (${quotas.length})` },
   ];
 
-  return (
-    <div className="space-y-6">
-      <ModuleGuideBanner
-        storageKey="foundry_studio"
-        title="模型目录、官方配额矩阵与一键装配中心"
-        summary="告别盲选 Region 报错：先按厂商/区域看清订阅真实剩余 TPM，点击单元格自动带入右侧装配单"
-        steps={[
-          { label: "① 配额数字依据什么？", detail: "直接读取微软官方 ARM Usages API 的订阅级真实限额（总配额 − 已分配容量 = 剩余可用 TPM）。" },
-          { label: "② 告别瀑布流乱序", detail: "已自动剥离 AccountCount 资源个数指标，并按「已部署优先 + 模型厂商 + 能力」分组检索。" },
-          { label: "③ 动作边界说明", detail: "右侧默认在平台控制面沙箱预装配并生成等效 az 命令；如需直写云端可在顶部语音菜单勾选。" },
-        ]}
-      />
+  const depPageSize = 8;
+  const totalDepPages = Math.max(1, Math.ceil(deployments.length / depPageSize));
+  const safeDepPage = Math.min(depPage, totalDepPages);
+  const pagedDeployments = deployments.slice((safeDepPage - 1) * depPageSize, safeDepPage * depPageSize);
 
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <ModuleGuideBanner
+          storageKey="foundry_studio"
+          title="模型目录、区域配额与装配"
+          summary="先按厂商/区域查看订阅真实剩余 TPM，点击单元格自动带入右侧装配单"
+          steps={[
+            { label: "① 配额依据", detail: "读取微软官方 ARM Usages API 的订阅级真实限额。" },
+            { label: "② 分组过滤", detail: "自动剥离 AccountCount 指标，按已部署优先与厂商分组。" },
+            { label: "③ 动作边界", detail: "默认控制面预装配并生成等效 az 命令，不盲改云端。" },
+          ]}
+        />
+
+        <div className="inline-flex rounded-2xl border border-black/[0.06] bg-white p-1 text-[12px] shadow-2xs">
+          <button
+            type="button"
+            onClick={() => setStudioSection("quotas")}
+            className={`rounded-xl px-4 py-1.5 font-medium transition ${
+              studioSection === "quotas" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
+            }`}
+          >
+            区域配额与新建装配
+          </button>
+          <button
+            type="button"
+            onClick={() => setStudioSection("deployments")}
+            className={`rounded-xl px-4 py-1.5 font-medium transition ${
+              studioSection === "deployments" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
+            }`}
+          >
+            已纳管模型部署 ({deployments.length})
+          </button>
+        </div>
+      </div>
+
+      {studioSection === "quotas" && (
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         {/* Left 2 cols: Grouped & Filtered Regional Quota Studio */}
         <div className="apple-card p-6 lg:col-span-2 space-y-4">
@@ -1167,14 +1197,16 @@ export const FoundryStudioView: React.FC<{
           )}
         </div>
       </div>
+      )}
 
-      {/* Active Deployments & Live Scaling */}
+      {/* Active Deployments & Live Scaling (Paginated in Dedicated View) */}
+      {studioSection === "deployments" && (
       <div className="apple-card p-6">
         <div className="flex items-center justify-between">
-          <div>
-            <h3 className="text-[15px] font-semibold text-[#1D1D1F]">当前已纳管模型部署列表 ({deployments.length})</h3>
-            <p className="text-[12px] text-[#86868B]">支持快捷调整管控配额水位，按钮自带执行冷却反馈</p>
-          </div>
+          <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
+            已纳管模型部署列表 ({deployments.length})
+            <HelpTip term="快捷容量调整" what="点击 ±50K 可调整受控网关侧配额水位，按钮自带执行冷却保护。" />
+          </h3>
         </div>
         <div className="mt-4 overflow-x-auto">
           <table className="w-full text-left text-[13px]">
@@ -1188,7 +1220,7 @@ export const FoundryStudioView: React.FC<{
               </tr>
             </thead>
             <tbody className="divide-y divide-black/[0.05]">
-              {deployments.map((d) => (
+              {pagedDeployments.map((d) => (
                 <tr key={d.id}>
                   <td className="py-3 font-medium text-[#1D1D1F]">
                     <div className="flex items-center gap-2">
@@ -1234,8 +1266,34 @@ export const FoundryStudioView: React.FC<{
               ))}
             </tbody>
           </table>
+          {totalDepPages > 1 && (
+            <div className="mt-3 flex items-center justify-between border-t border-black/[0.05] pt-3 text-[11px] text-[#515154]">
+              <span>
+                共 {deployments.length} 个部署 · 第 {safeDepPage}/{totalDepPages} 页
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={safeDepPage <= 1}
+                  onClick={() => setDepPage((p) => Math.max(1, p - 1))}
+                  className="rounded-lg border border-black/10 bg-white px-2.5 py-1 disabled:opacity-40"
+                >
+                  上一页
+                </button>
+                <button
+                  type="button"
+                  disabled={safeDepPage >= totalDepPages}
+                  onClick={() => setDepPage((p) => Math.min(totalDepPages, p + 1))}
+                  className="rounded-lg border border-black/10 bg-white px-2.5 py-1 disabled:opacity-40"
+                >
+                  下一页
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
+      )}
     </div>
   );
 };

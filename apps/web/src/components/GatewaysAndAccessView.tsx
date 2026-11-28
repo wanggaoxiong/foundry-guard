@@ -1,7 +1,6 @@
 import React, { useState } from "react";
 import {
   Activity,
-  ArrowRight,
   Check,
   Copy,
   Eye,
@@ -479,6 +478,9 @@ export const AccessAndKeysView: React.FC<{
   const [copiedBannerKey, setCopiedBannerKey] = useState(false);
   const [oneTimeKeyBanner, setOneTimeKeyBanner] = useState<{ email: string; key: string } | null>(null);
   const [undoInfo, setUndoInfo] = useState<{ msg: string; restore: () => Promise<void> } | null>(null);
+  const [accessLayerTab, setAccessLayerTab] = useState<"layer1" | "layer2" | "rotations">("layer1");
+  const [principalStatusFilter, setPrincipalStatusFilter] = useState<"active" | "frozen">("active");
+  const [principalPage, setPrincipalPage] = useState(1);
 
   const switchSecurityMode = async (resourceId: string, mode: SecurityMode) => {
     const prev = resources.find((r) => r.id === resourceId)?.security_mode;
@@ -697,43 +699,70 @@ export const AccessAndKeysView: React.FC<{
     };
   };
 
+  const activePrincipals = principals.filter((p) => p.status === "active");
+  const frozenPrincipals = principals.filter((p) => p.status !== "active");
+  const visiblePrincipalsPool = principalStatusFilter === "active" ? activePrincipals : frozenPrincipals;
+  const pPageSize = 5;
+  const totalPrincipalPages = Math.max(1, Math.ceil(visiblePrincipalsPool.length / pPageSize));
+  const safePrincipalPage = Math.min(principalPage, totalPrincipalPages);
+  const pagedPrincipals = visiblePrincipalsPool.slice((safePrincipalPage - 1) * pPageSize, safePrincipalPage * pPageSize);
+
   return (
-    <div className="space-y-6">
-      {/* Crystal-Clear Two-Layer Architecture Strip */}
-      <div className="apple-card p-5 space-y-3">
-        <div className="text-[13px] font-semibold text-[#1D1D1F]">为什么有两层权限配置？一张图看懂防盗刷双防线</div>
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-11 items-center text-[12px]">
-          <div className="md:col-span-5 rounded-xl bg-emerald-50/70 border border-emerald-500/20 p-3.5">
-            <div className="font-semibold text-emerald-900">上半区（第 1 层 · 云端上游鉴权）：平台网关 → Azure Foundry</div>
-            <div className="mt-1 text-[11px] text-emerald-800/90">
-              每个 Foundry 资源同一时刻<strong>只有 1 种模式生效</strong>（通过左侧色条与右上角彩色胶囊标识）。优先选 <strong>Entra RBAC</strong> 可彻底禁用云端静态 Key。
-            </div>
-          </div>
-          <div className="md:col-span-1 flex justify-center text-[#86868B]">
-            <ArrowRight className="h-4 w-4 rotate-90 md:rotate-0" />
-          </div>
-          <div className="md:col-span-5 rounded-xl bg-[#0071E3]/[0.06] border border-[#0071E3]/20 p-3.5">
-            <div className="font-semibold text-[#1D1D1F]">下半区（第 2 层 · 员工下游限权）：开发者 / Codex → 平台网关</div>
-            <div className="mt-1 text-[11px] text-[#515154]">
-              员工永不接触真实 Azure Key，每人领用独立的 `fg-vk-...` 受控密钥（库内仅存 SHA-256），精确限制可调模型与日预算。
-            </div>
-          </div>
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <ModuleGuideBanner
+          storageKey="access_keys_two_layer"
+          title="两层权限与密钥治理"
+          summary="第 1 层管平台到微软云的免密/轮换鉴权；第 2 层管研发员工按订阅与模型的最小权限子密钥"
+          steps={[
+            { label: "① 第 1 层云端鉴权", detail: "每个资源三选一互斥生效，推荐 Entra RBAC 免密并禁用云端静态 Key。" },
+            { label: "② 第 2 层子密钥限权", detail: "员工仅持 fg-vk 子密钥（库内 SHA-256 哈希），按订阅/资源勾选可调模型。" },
+            { label: "③ 冻结自动归档", detail: "冻结后的员工账号自动归入「已冻结归档」视图，保持日常列表清爽。" },
+          ]}
+        />
+
+        <div className="inline-flex rounded-2xl border border-black/[0.06] bg-white p-1 text-[12px] shadow-2xs">
+          <button
+            type="button"
+            onClick={() => setAccessLayerTab("layer1")}
+            className={`rounded-xl px-3.5 py-1.5 font-medium transition ${
+              accessLayerTab === "layer1" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
+            }`}
+          >
+            第 1 层 · 云端资源鉴权 ({resources.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setAccessLayerTab("layer2")}
+            className={`rounded-xl px-3.5 py-1.5 font-medium transition ${
+              accessLayerTab === "layer2" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
+            }`}
+          >
+            第 2 层 · 员工子密钥 ({activePrincipals.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setAccessLayerTab("rotations")}
+            className={`rounded-xl px-3.5 py-1.5 font-medium transition ${
+              accessLayerTab === "rotations" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
+            }`}
+          >
+            轮换归档 ({rotations.length})
+          </button>
         </div>
       </div>
 
       {/* Layer 1: Mutually-Exclusive Resource Security Cards */}
+      {accessLayerTab === "layer1" && (
       <div className="apple-card p-6">
         <div className="flex items-center justify-between">
-          <div>
-            <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
-              第 1 层：Foundry 资源云端上游鉴权策略（三选一互斥生效）
-              <HelpTip
-                term="三种云端鉴权模式对比"
-                what="1) Entra RBAC：无静态密钥，每 45m 自动通过 STS 获取短期 Bearer Token，安全性最高；2) Key Vault：云端 Key 存入密钥库托管；3) 自动轮换：必须使用静态 Key 时的兜底方案，定期交替重置 Key1/Key2。"
-              />
-            </h3>
-            <p className="text-[12px] text-[#86868B]">切换模式时，下方状态面板与可执行操作会自动联动，不再混显无关密钥</p>
-          </div>
+          <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
+            Foundry 云端资源上游鉴权策略（三选一互斥）
+            <HelpTip
+              term="三种云端鉴权模式对比"
+              what="1) Entra RBAC：无静态密钥，每 45m 自动通过 STS 续期短期 Bearer Token；2) Key Vault：云端 Key 存入密钥库托管；3) 自动轮换：必须用静态 Key 时定期交替重置 Key1/Key2。"
+            />
+          </h3>
           <Shield className="h-4 w-4 text-[#0071E3]" />
         </div>
 
@@ -895,27 +924,46 @@ export const AccessAndKeysView: React.FC<{
             );
           })}
         </div>
+      </div>
+      )}
 
-        {rotations.length > 0 && (
-          <div className="mt-5 rounded-xl border border-emerald-500/20 bg-emerald-50/40 p-4">
-            <div className="text-[12px] font-semibold text-emerald-800">
-              最近一次 6 步零停机轮换审计记录 ({rotations[0].resource_name}: {rotations[0].previous_slot.toUpperCase()} → {rotations[0].new_slot.toUpperCase()})
+      {/* Dedicated Archived Key Rotation History Tab */}
+      {accessLayerTab === "rotations" && (
+        <div className="apple-card p-6 space-y-3">
+          <h3 className="text-[15px] font-semibold text-[#1D1D1F]">6 步零停机双 Key 轮换审计归档（自动保留最近 50 次）</h3>
+          {rotations.length === 0 ? (
+            <div className="rounded-xl bg-[#F5F5F7]/70 p-6 text-center text-[12.5px] text-[#86868B]">
+              暂无静态 Key 轮换记录（若资源处于 Entra 免密模式则无需轮换静态密钥）。
             </div>
-            <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
-              {rotations[0].steps.map((s) => (
-                <div key={s.step} className="rounded-lg bg-white p-2 text-[11px] border border-emerald-500/15">
-                  <div className="font-semibold text-[#1D1D1F] flex items-center gap-1">
-                    <Check className="h-3 w-3 text-emerald-600" /> {s.step}. {s.name}
+          ) : (
+            <div className="space-y-3">
+              {rotations.map((rot) => (
+                <div key={rot.id} className="rounded-xl border border-emerald-500/20 bg-emerald-50/35 p-4 space-y-2">
+                  <div className="flex items-center justify-between text-[12px] font-semibold text-emerald-900">
+                    <span>
+                      {rot.resource_name}: {rot.previous_slot.toUpperCase()} → {rot.new_slot.toUpperCase()}
+                    </span>
+                    <span className="font-mono-tabular text-[11px] text-[#515154]">{rot.created_at.slice(0, 19).replace("T", " ")}</span>
                   </div>
-                  <div className="mt-0.5 text-[10px] text-[#515154] line-clamp-2">{s.detail}</div>
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+                    {rot.steps.map((s) => (
+                      <div key={s.step} className="rounded-lg bg-white p-2 text-[11px] border border-emerald-500/15">
+                        <div className="font-semibold text-[#1D1D1F] flex items-center gap-1">
+                          <Check className="h-3 w-3 text-emerald-600" /> {s.step}. {s.name}
+                        </div>
+                        <div className="mt-0.5 text-[10px] text-[#515154] line-clamp-2">{s.detail}</div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               ))}
             </div>
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      )}
 
-      {/* Layer 2: Fine-Grained Least-Privilege Principal Matrix */}
+      {/* Layer 2: Fine-Grained Least-Privilege Principal Matrix (Filtered Active vs Frozen Archive + Paginated) */}
+      {accessLayerTab === "layer2" && (
       <div className="apple-card p-6 space-y-4">
         {oneTimeKeyBanner && (
           <div className="rounded-xl border border-emerald-500/30 bg-emerald-50/70 p-4 flex flex-wrap items-center justify-between gap-3 text-[12px]">
@@ -952,16 +1000,40 @@ export const AccessAndKeysView: React.FC<{
         )}
 
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
+          <div className="flex flex-wrap items-center gap-2.5">
             <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
-              第 2 层：员工与业务系统最小权限矩阵 (Downstream Virtual Keys)
+              员工与业务子密钥矩阵
               <HelpTip
-                term="最小权限原则与 SHA-256 哈希存储"
-                what="由于原生 Azure RBAC 只能授权到整个 Foundry 资源（所有模型），平台在此层实现精确到单个模型名、RPM/TPM 与日预算的微隔离。"
-                tip="一旦发现某位员工 Token 异常，点击右侧「冻结权限」可在 10ms 内阻断其调用，完全不影响其他同事。"
+                term="最小权限微隔离与冻结归档"
+                what="原生 Azure RBAC 只能授权到整个资源；此处签发的 fg-vk 子密钥（SHA-256 哈希落盘）可按订阅/资源精确勾选单模型与日预算。冻结后的账号自动归入「已冻结归档」。"
               />
             </h3>
-            <p className="text-[12px] text-[#86868B]">点选下方模型胶囊即可即时增删该身份的模型调用白名单</p>
+            <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[11.5px]">
+              <button
+                type="button"
+                onClick={() => {
+                  setPrincipalStatusFilter("active");
+                  setPrincipalPage(1);
+                }}
+                className={`rounded-lg px-2.5 py-1 font-medium ${
+                  principalStatusFilter === "active" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"
+                }`}
+              >
+                活跃中 ({activePrincipals.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPrincipalStatusFilter("frozen");
+                  setPrincipalPage(1);
+                }}
+                className={`rounded-lg px-2.5 py-1 font-medium ${
+                  principalStatusFilter === "frozen" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"
+                }`}
+              >
+                已冻结归档 ({frozenPrincipals.length})
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -1000,7 +1072,12 @@ export const AccessAndKeysView: React.FC<{
         </div>
 
         <div className="space-y-3">
-          {principals.map((p) => {
+          {pagedPrincipals.length === 0 ? (
+            <div className="rounded-xl bg-[#F5F5F7]/60 py-8 text-center text-[12.5px] text-[#86868B]">
+              {principalStatusFilter === "active" ? "当前暂无活跃子密钥，可在右上角签发新凭证。" : "当前没有已冻结归档的账号。"}
+            </div>
+          ) : (
+          pagedPrincipals.map((p) => {
             const hasWildcard = p.allowed_models.includes("*");
             return (
               <div
@@ -1128,9 +1205,36 @@ export const AccessAndKeysView: React.FC<{
                 </div>
               </div>
             );
-          })}
+          })
+          )}
+          {totalPrincipalPages > 1 && (
+            <div className="flex items-center justify-between pt-2 text-[11px] text-[#515154]">
+              <span>
+                共 {visiblePrincipalsPool.length} 个身份 · 第 {safePrincipalPage}/{totalPrincipalPages} 页
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={safePrincipalPage <= 1}
+                  onClick={() => setPrincipalPage((p) => Math.max(1, p - 1))}
+                  className="rounded-lg border border-black/10 bg-white px-2.5 py-1 disabled:opacity-40"
+                >
+                  上一页
+                </button>
+                <button
+                  type="button"
+                  disabled={safePrincipalPage >= totalPrincipalPages}
+                  onClick={() => setPrincipalPage((p) => Math.min(totalPrincipalPages, p + 1))}
+                  className="rounded-lg border border-black/10 bg-white px-2.5 py-1 disabled:opacity-40"
+                >
+                  下一页
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
+      )}
 
       <UndoToastBar
         message={undoInfo?.msg || null}

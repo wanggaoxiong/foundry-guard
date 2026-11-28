@@ -59,6 +59,7 @@ export const LocalRadarAndVaultView: React.FC = () => {
   const [diffPreview, setDiffPreview] = useState<Array<{ file_path: string; mode_change: string; unified_diff: string }> | null>(null);
   const [commitLabel, setCommitLabel] = useState("收敛散落明文 Key 并加固 0600 权限");
   const [notice, setNotice] = useState<string | null>(null);
+  const [showAllVaultVersions, setShowAllVaultVersions] = useState(false);
 
   const runScan = async (targetScope = scope) => {
     setLoading(true);
@@ -335,7 +336,7 @@ export const LocalRadarAndVaultView: React.FC = () => {
           </div>
         ) : (
           <div className="space-y-2">
-            {report.vault_versions.map((v) => (
+            {(showAllVaultVersions ? report.vault_versions : report.vault_versions.slice(0, 4)).map((v) => (
               <div key={v.version_id} className="rounded-xl border border-black/[0.06] bg-[#F5F5F7]/60 p-3.5 flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <div className="flex items-center gap-2">
@@ -358,6 +359,15 @@ export const LocalRadarAndVaultView: React.FC = () => {
                 </button>
               </div>
             ))}
+            {report.vault_versions.length > 4 && (
+              <button
+                type="button"
+                onClick={() => setShowAllVaultVersions((v) => !v)}
+                className="w-full rounded-xl bg-[#F5F5F7] py-2 text-[11.5px] font-medium text-[#515154] hover:text-[#1D1D1F]"
+              >
+                {showAllVaultVersions ? "收起较早历史快照" : `展开其余 ${report.vault_versions.length - 4} 个归档快照`}
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -651,24 +661,25 @@ export const SettingsAndOnboardingView: React.FC<{
                   <div className="rounded-xl border border-emerald-500/25 bg-emerald-50/80 p-3 text-[11.5px] text-emerald-950 space-y-1">
                     <div className="font-semibold flex items-center gap-1.5">
                       <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
-                      本机 Azure CLI 已处于有效登录态（无需重复扫码授权）
+                      <span>本机 Azure CLI 已登录</span>
+                      <HelpTip
+                        term="企业条件访问与设备码登录说明"
+                        what="企业租户（如 @microsoft.com）普遍开启 Entra 条件访问策略，会拦截用于无头 SSH 服务器的 --use-device-code 流程。在 Mac/桌面端重新授权请点「唤起本机浏览器登录」。"
+                      />
                     </div>
                     <div className="font-mono-tabular text-[11px] text-emerald-800">
-                      当前身份: {String(azProbe?.user_name || "Active Entra Session")} · 默认订阅: {String(azProbe?.subscription_name || "已就绪")}
+                      {String(azProbe?.user_name || "Active Entra Session")} · {String(azProbe?.subscription_name || "已就绪")}
                     </div>
                   </div>
                 ) : (
-                  <div className="rounded-xl border border-amber-500/25 bg-amber-50/75 p-3 text-[11.5px] text-amber-950">
-                    尚未检测到 `az` 登录会话，请优先点击下方「唤起本机浏览器登录」。
+                  <div className="rounded-xl border border-amber-500/25 bg-amber-50/75 p-3 text-[11.5px] text-amber-950 flex items-center justify-between">
+                    <span>尚未检测到 `az` 登录会话，请点击「唤起本机浏览器登录」。</span>
+                    <HelpTip
+                      term="企业账号为何优先用浏览器登录？"
+                      what="企业条件访问策略要求校验浏览器 PKCE 与设备合规状态，直接点「唤起本机浏览器登录」即可一次通过。"
+                    />
                   </div>
                 )}
-
-                <div className="rounded-xl bg-white/80 border border-black/[0.06] p-3 text-[11px] text-[#515154] space-y-1">
-                  <div className="font-semibold text-[#1D1D1F]">💡 为什么“设备码登录”在企业账号（如 `@microsoft.com`）会提示“无权访问此”？</div>
-                  <div>
-                    企业租户普遍开启了 Entra ID 条件访问策略（要求校验受管设备证书与 PKCE 浏览器上下文），会主动拦截用于无界面 SSH 服务器的 `--use-device-code` 流程。本机使用请直接点<strong>「唤起本机浏览器登录」</strong>即可一键通过。
-                  </div>
-                </div>
 
                 {/* Clean Non-Stacking 2x2 Action Grid */}
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">

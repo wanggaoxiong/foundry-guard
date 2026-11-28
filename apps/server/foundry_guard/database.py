@@ -365,7 +365,8 @@ class Database:
                     created_at TEXT NOT NULL,
                     opened_at TEXT NOT NULL DEFAULT '',
                     acted_at TEXT NOT NULL DEFAULT '',
-                    acknowledged_by TEXT NOT NULL DEFAULT ''
+                    acknowledged_by TEXT NOT NULL DEFAULT '',
+                    archived_at TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS platform_settings (
@@ -539,9 +540,13 @@ class Database:
                 ("opened_at", "TEXT NOT NULL DEFAULT ''"),
                 ("acted_at", "TEXT NOT NULL DEFAULT ''"),
                 ("acknowledged_by", "TEXT NOT NULL DEFAULT ''"),
+                ("archived_at", "TEXT NOT NULL DEFAULT ''"),
             ]:
                 if col_name not in a_cols:
                     conn.execute(f"ALTER TABLE alert_events ADD COLUMN {col_name} {col_def}")
+            # Migrate previously acknowledged alerts in pre-v4.6 DBs so they move cleanly out of the active inbox
+            if "archived_at" not in a_cols:
+                conn.execute("UPDATE alert_events SET archived_at = acted_at WHERE acted_at != '' AND archived_at = ''")
 
             # Backfill hashes & migrate any legacy plaintext secrets to encrypted envelopes
             for row in conn.execute("SELECT id, virtual_key, virtual_key_hash FROM principals").fetchall():
@@ -741,6 +746,19 @@ class Database:
                             "assigned_seats_override": 0,
                             "azure_acr_subscription_id": "",
                             "monthly_overage_cap_usd": 500.0,
+                        }
+                    ),
+                    now_iso,
+                ),
+                (
+                    "alert_retention_policy",
+                    json.dumps(
+                        {
+                            "auto_archive_on_ack": True,
+                            "auto_archive_stale_days": 7,
+                            "purge_archived_after_days": 90,
+                            "max_rotation_logs_keep": 50,
+                            "max_benchmark_runs_keep": 30,
                         }
                     ),
                     now_iso,

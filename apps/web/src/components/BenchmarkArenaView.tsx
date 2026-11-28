@@ -83,7 +83,8 @@ export const BenchmarkArenaView: React.FC<{
     const matched = preferred.filter((m) => pool.includes(m));
     return matched.length >= 2 ? matched.slice(0, 4) : pool.slice(0, 4);
   });
-  const [showCatalogRefs, setShowCatalogRefs] = useState(true);
+  const [showCatalogRefs, setShowCatalogRefs] = useState(false);
+  const [arenaSubMode, setArenaSubMode] = useState<"speed" | "cost">("speed");
   const [activeScenarioId, setActiveScenarioId] = useState<string>("custom");
   const [scenarioPresets, setScenarioPresets] = useState<FinopsScenarioPreset[]>(DEFAULT_SCENARIO_PRESETS);
   const [preset, setPreset] = useState<"coding_refactor" | "rag_synthesis" | "agent_tool_call">("coding_refactor");
@@ -205,19 +206,44 @@ export const BenchmarkArenaView: React.FC<{
   };
 
   return (
-    <div className="space-y-6">
-      <ModuleGuideBanner
-        storageKey="benchmark_arena"
-        title="性能实测与同等条件费用评估台 (Benchmark & FinOps Arena)"
-        summary="帮助你回答“选哪个模型最快、配额能扛多少并发、同样业务量每月花多少钱”"
-        steps={[
-          { label: "① 真实流量 + 主动拨测", detail: "既汇总过去 24h 真实请求的 P50/P95 首字延迟，也支持多模型同台测速。" },
-          { label: "② 零成本基线 vs 真实流式探测", detail: "默认采用架构基线零成本测算（不扣 Token）；勾选真实拨测则向云端发送真实流式请求。" },
-          { label: "③ 同等条件横向比价", detail: "统一设定日请求量、输入长度与缓存命中率，直观对比各模型月账单与本机免费算力节省额。" },
-        ]}
-      />
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <ModuleGuideBanner
+          storageKey="benchmark_arena"
+          title="性能测速与月费沙盘"
+          summary="回答“选哪个模型最快、配额能扛多少并发、同样业务量每月花多少钱”"
+          steps={[
+            { label: "① 真实流量 + 主动拨测", detail: "汇总过去 24h 真实请求的 P50/P95 首字延迟，也支持多模型同台测速。" },
+            { label: "② 零成本基线 vs 流式探测", detail: "默认架构基线零成本测算（不扣 Token）；勾选真实拨测则发送轻量流式请求。" },
+            { label: "③ 同等条件横向比价", detail: "一键套用 Evaluate 场景模板或拖动滑块，实时对比各模型月账单。" },
+          ]}
+        />
+
+        <div className="inline-flex rounded-2xl border border-black/[0.06] bg-white p-1 text-[12px] shadow-2xs">
+          <button
+            type="button"
+            onClick={() => setArenaSubMode("speed")}
+            className={`rounded-xl px-4 py-1.5 font-medium transition ${
+              arenaSubMode === "speed" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
+            }`}
+          >
+            TTFT 并发测速竞技场
+          </button>
+          <button
+            type="button"
+            onClick={() => setArenaSubMode("cost")}
+            className={`rounded-xl px-4 py-1.5 font-medium transition ${
+              arenaSubMode === "cost" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
+            }`}
+          >
+            Evaluate 月度费用沙盘
+          </button>
+        </div>
+      </div>
 
       {/* 1. Active Multi-Model Benchmark Runner */}
+      {arenaSubMode === "speed" && (
+      <>
       <div className="apple-card p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
@@ -456,6 +482,10 @@ export const BenchmarkArenaView: React.FC<{
       )}
 
       {/* 3. Equal-Condition What-If Cost & FinOps Simulator */}
+      </>
+      )}
+
+      {arenaSubMode === "cost" && (
       <div className="apple-card p-6 space-y-5">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -583,6 +613,7 @@ export const BenchmarkArenaView: React.FC<{
           </table>
         </div>
       </div>
+      )}
     </div>
   );
 };

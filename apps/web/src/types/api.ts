@@ -8,8 +8,10 @@ export type TabId =
   | "benchmark"
   | "local"
   | "gateways"
+  | "codex"
   | "access"
   | "ledger"
+  | "copilot_acr"
   | "guardrails"
   | "architecture"
   | "settings";
@@ -676,5 +678,30 @@ export interface FinopsScenarioPreset {
   avg_input_tokens: number;
   cache_hit_ratio: number;
   avg_output_tokens: number;
+}
+
+export interface AlertEventItem {
+  id: string;
+  rule_name?: string;
+  severity: string;
+  title: string;
+  detail: string;
+  principal_email?: string | null;
+  channels_dispatched: string[];
+  auto_action_taken: string;
+  created_at: string;
+  acted_at?: string;
+  archived_at?: string;
+  acknowledged_by?: string;
+  delivery_state?: "delivered" | "error" | "local_only";
+  delivery_label?: string;
+}
+
+export interface AlertRetentionPolicy {
+  auto_archive_on_ack: boolean;
+  auto_archive_stale_days: number;
+  purge_archived_after_days: number;
+  max_rotation_logs_keep: number;
+  max_benchmark_runs_keep: number;
 }
 

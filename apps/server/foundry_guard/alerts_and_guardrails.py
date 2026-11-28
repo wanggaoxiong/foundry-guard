@@ -189,7 +189,10 @@ class AlertAndGuardrailEngine:
 
         evt_id = f"alt-{secrets.token_hex(5)}"
         now_iso = utc_now_iso()
+        actually_sent = [ch for ch, st in delivery_results.items() if str(st).startswith("sent_")]
         payload_preview = {
+            "requested_channels": channels,
+            "actually_sent_channels": actually_sent,
             "delivery_results": delivery_results,
             "teams_adaptive_card": teams_card,
         }
@@ -209,13 +212,13 @@ class AlertAndGuardrailEngine:
                     title,
                     clean_detail,
                     principal_email,
-                    json.dumps(channels),
+                    json.dumps(actually_sent),
                     auto_action_taken,
                     json.dumps(payload_preview, ensure_ascii=False),
                     now_iso,
                 ),
             )
-        for ch in channels:
+        for ch in (actually_sent or ["local_audit"]):
             self.db.log_ops_reach(channel=ch, template_key=rule_name, alert_id=evt_id)
 
         return {
@@ -225,27 +228,141 @@ class AlertAndGuardrailEngine:
             "title": title,
             "detail": detail,
             "principal_email": principal_email,
-            "channels": channels,
+            "channels": actually_sent,
+            "requested_channels": channels,
             "auto_action_taken": auto_action_taken,
             "delivery_results": delivery_results,
             "created_at": now_iso,
         }
 
-    def acknowledge_alert(self, alert_id: str, actor_email: str = "admin@local.foundry") -> dict[str, Any]:
+    @staticmethod
+    def summarize_delivery_badge(channels_dispatched: list[str], payload_preview: dict[str, Any]) -> dict[str, str]:
+        """Builds an honest, human-readable delivery status badge from actual per-channel results."""
+        results = payload_preview.get("delivery_results") or {}
+        sent = [ch for ch, st in results.items() if str(st).startswith("sent_")]
+        errors = [ch for ch, st in results.items() if "error" in str(st)]
+        if sent:
+            return {"state": "delivered", "label": f"已外发: {', '.join(sent)}"}
+        if errors:
+            return {"state": "error", "label": f"投递失败: {', '.join(errors)}"}
+        # Legacy rows before v4.6 had no delivery_results or only staged_local
+        return {"state": "local_only", "label": "仅本地审计 (未配外部通道)"}
+
+    def apply_retention_sweep(self) -> dict[str, int]:
+        """Enforces automatic archival & table-bound retention across alerts, rotations, and benchmark runs."""
+        policy = self.db.get_setting("alert_retention_policy") or {}
+        auto_on_ack = bool(policy.get("auto_archive_on_ack", True))
+        stale_days = max(1, int(policy.get("auto_archive_stale_days") or 7))
+        purge_days = max(7, int(policy.get("purge_archived_after_days") or 90))
+        max_rotations = max(10, int(policy.get("max_rotation_logs_keep") or 50))
+        max_benchmarks = max(5, int(policy.get("max_benchmark_runs_keep") or 30))
+
+        now = datetime.now(timezone.utc)
+        now_iso = now.replace(microsecond=0).isoformat()
+        stale_cutoff = (now - timedelta(days=stale_days)).replace(microsecond=0).isoformat()
+        purge_cutoff = (now - timedelta(days=purge_days)).replace(microsecond=0).isoformat()
+
+        with self.db.connect() as conn:
+            acked_archived = 0
+            if auto_on_ack:
+                acked_archived = conn.execute(
+                    "UPDATE alert_events SET archived_at = COALESCE(NULLIF(acted_at, ''), ?) WHERE acted_at != '' AND COALESCE(archived_at, '') = ''",
+                    (now_iso,),
+                ).rowcount
+            stale_archived = conn.execute(
+                "UPDATE alert_events SET archived_at = ? WHERE COALESCE(archived_at, '') = '' AND created_at < ?",
+                (now_iso, stale_cutoff),
+            ).rowcount
+            purged_alerts = conn.execute(
+                "DELETE FROM alert_events WHERE COALESCE(archived_at, '') != '' AND archived_at < ?",
+                (purge_cutoff,),
+            ).rowcount
+            trimmed_rotations = conn.execute(
+                """
+                DELETE FROM rotation_events
+                WHERE id NOT IN (SELECT id FROM rotation_events ORDER BY created_at DESC LIMIT ?)
+                """,
+                (max_rotations,),
+            ).rowcount
+            trimmed_benchmarks = conn.execute(
+                """
+                DELETE FROM benchmark_runs
+                WHERE id NOT IN (SELECT id FROM benchmark_runs ORDER BY created_at DESC LIMIT ?)
+                """,
+                (max_benchmarks,),
+            ).rowcount
+        return {
+            "acked_archived": acked_archived,
+            "stale_archived": stale_archived,
+            "purged_alerts": purged_alerts,
+            "trimmed_rotations": trimmed_rotations,
+            "trimmed_benchmarks": trimmed_benchmarks,
+        }
+
+    def acknowledge_alert(
+        self, alert_id: str, actor_email: str = "admin@local.foundry", archive: bool | None = None
+    ) -> dict[str, Any]:
         now_iso = utc_now_iso()
+        if archive is None:
+            policy = self.db.get_setting("alert_retention_policy") or {}
+            archive = bool(policy.get("auto_archive_on_ack", True))
+        arch_ts = now_iso if archive else ""
         with self.db.connect() as conn:
             row = conn.execute("SELECT * FROM alert_events WHERE id = ?", (alert_id,)).fetchone()
             if not row:
                 raise KeyError(f"Alert {alert_id} not found")
             conn.execute(
-                "UPDATE alert_events SET opened_at = COALESCE(NULLIF(opened_at, ''), ?), acted_at = ?, acknowledged_by = ? WHERE id = ?",
-                (now_iso, now_iso, actor_email, alert_id),
+                """
+                UPDATE alert_events
+                SET opened_at = COALESCE(NULLIF(opened_at, ''), ?),
+                    acted_at = ?,
+                    acknowledged_by = ?,
+                    archived_at = ?
+                WHERE id = ?
+                """,
+                (now_iso, now_iso, actor_email, arch_ts, alert_id),
             )
             conn.execute(
                 "UPDATE telemetry_ops_reach SET opened_at = ?, acted_at = ? WHERE alert_id = ?",
                 (now_iso, now_iso, alert_id),
             )
             return dict(conn.execute("SELECT * FROM alert_events WHERE id = ?", (alert_id,)).fetchone())
+
+    def unarchive_alert(self, alert_id: str) -> dict[str, Any]:
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT * FROM alert_events WHERE id = ?", (alert_id,)).fetchone()
+            if not row:
+                raise KeyError(f"Alert {alert_id} not found")
+            conn.execute("UPDATE alert_events SET archived_at = '', acted_at = '' WHERE id = ?", (alert_id,))
+            return dict(conn.execute("SELECT * FROM alert_events WHERE id = ?", (alert_id,)).fetchone())
+
+    def archive_all_active_alerts(self, actor_email: str = "admin@local.foundry") -> dict[str, int]:
+        now_iso = utc_now_iso()
+        with self.db.connect() as conn:
+            cnt = conn.execute(
+                """
+                UPDATE alert_events
+                SET opened_at = COALESCE(NULLIF(opened_at, ''), ?),
+                    acted_at = COALESCE(NULLIF(acted_at, ''), ?),
+                    acknowledged_by = COALESCE(NULLIF(acknowledged_by, ''), ?),
+                    archived_at = ?
+                WHERE COALESCE(archived_at, '') = ''
+                """,
+                (now_iso, now_iso, actor_email, now_iso),
+            ).rowcount
+        return {"archived_count": cnt}
+
+    def purge_archived_alerts(self, older_than_days: int = 0) -> dict[str, int]:
+        with self.db.connect() as conn:
+            if older_than_days <= 0:
+                cnt = conn.execute("DELETE FROM alert_events WHERE COALESCE(archived_at, '') != ''").rowcount
+            else:
+                cutoff = (datetime.now(timezone.utc) - timedelta(days=older_than_days)).replace(microsecond=0).isoformat()
+                cnt = conn.execute(
+                    "DELETE FROM alert_events WHERE COALESCE(archived_at, '') != '' AND archived_at <= ?",
+                    (cutoff,),
+                ).rowcount
+        return {"purged_count": cnt}
 
     def evaluate_post_invocation(self, invocation: dict[str, Any]) -> list[dict[str, Any]]:
         """Runs active guardrail rules immediately after recording an invocation (Stage-aware + CIDR allowlist-aware)."""

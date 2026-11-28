@@ -55,57 +55,144 @@ export const TrendTimeSeriesCard: React.FC<{
 }> = ({ buckets, meta, window24h: w, pathFilter, useLocalTz }) => {
   const [chartType, setChartType] = useState<"area" | "bar">("area");
   const [metric, setMetric] = useState<"cost" | "tokens" | "calls">("tokens");
+  const [seriesMode, setSeriesMode] = useState<"four_d" | "paths">("four_d");
+  const [hiddenSeries, setHiddenSeries] = useState<Set<string>>(new Set());
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   const showDateInTick = (meta?.window_hours || 24) > 24;
+  // Calls metric doesn't decompose into 4D token categories, so it naturally uses path series
+  const effectiveSeriesMode = metric === "calls" ? "paths" : seriesMode;
 
-  const getVals = (b: TimeSeriesBucket) => {
-    if (metric === "cost") {
-      return {
-        direct: b.direct_cost_usd,
-        builtin: b.builtin_cost_usd,
-        litellm: b.litellm_cost_usd ?? 0,
-        newapi: b.newapi_cost_usd ?? 0,
-        external: b.external_cost_usd,
-        total: b.total_cost_usd,
-      };
+  interface SeriesDef {
+    key: string;
+    label: string;
+    shortLabel: string;
+    color: string;
+    dashed?: string;
+    getVal: (b: TimeSeriesBucket) => number;
+  }
+
+  const seriesDefs: SeriesDef[] = useMemo(() => {
+    if (effectiveSeriesMode === "four_d") {
+      return [
+        {
+          key: "uncached_in",
+          label: "Input (未命中)",
+          shortLabel: "In",
+          color: "#1D1D1F",
+          getVal: (b) => (metric === "cost" ? b.input_cost_usd ?? 0 : b.uncached_input_tokens ?? 0),
+        },
+        {
+          key: "cache_read",
+          label: "Cache Read",
+          shortLabel: "C-Read",
+          color: "#6366F1",
+          getVal: (b) => (metric === "cost" ? b.cache_read_cost_usd ?? 0 : b.cache_read_tokens ?? 0),
+        },
+        {
+          key: "cache_write",
+          label: "Cache Write",
+          shortLabel: "C-Write",
+          color: "#F59E0B",
+          dashed: "4 2",
+          getVal: (b) => (metric === "cost" ? b.cache_write_cost_usd ?? 0 : b.cache_write_tokens ?? 0),
+        },
+        {
+          key: "output",
+          label: "Output 输出",
+          shortLabel: "Out",
+          color: "#0071E3",
+          getVal: (b) => (metric === "cost" ? b.output_cost_usd ?? 0 : b.output_tokens ?? 0),
+        },
+      ];
     }
-    if (metric === "calls") {
-      return {
-        direct: b.direct_calls,
-        builtin: b.builtin_calls,
-        litellm: b.litellm_calls ?? 0,
-        newapi: b.newapi_calls ?? 0,
-        external: b.external_calls,
-        total: b.total_calls,
-      };
-    }
-    return {
-      direct: b.direct_tokens,
-      builtin: b.builtin_tokens,
-      litellm: b.litellm_tokens ?? 0,
-      newapi: b.newapi_tokens ?? 0,
-      external: b.external_tokens,
-      total: b.total_tokens,
-    };
+
+    const allPathDefs: Array<SeriesDef & { showWhen: boolean }> = [
+      {
+        key: "direct",
+        label: "云端直连 (Monitor)",
+        shortLabel: "直连",
+        color: "#10B981",
+        showWhen: pathFilter === "all" || pathFilter === "direct",
+        getVal: (b) => (metric === "cost" ? b.direct_cost_usd : metric === "calls" ? b.direct_calls : b.direct_tokens),
+      },
+      {
+        key: "builtin",
+        label: "内置网关 (:8787)",
+        shortLabel: ":8787",
+        color: "#0071E3",
+        showWhen: pathFilter === "all" || pathFilter === "builtin",
+        getVal: (b) => (metric === "cost" ? b.builtin_cost_usd : metric === "calls" ? b.builtin_calls : b.builtin_tokens),
+      },
+      {
+        key: "litellm",
+        label: "LiteLLM 代理",
+        shortLabel: "LiteLLM",
+        color: "#F59E0B",
+        dashed: "4 2",
+        showWhen: pathFilter === "all" || pathFilter === "litellm" || pathFilter === "external",
+        getVal: (b) =>
+          metric === "cost" ? b.litellm_cost_usd ?? 0 : metric === "calls" ? b.litellm_calls ?? 0 : b.litellm_tokens ?? 0,
+      },
+      {
+        key: "newapi",
+        label: "NewAPI 渠道",
+        shortLabel: "NewAPI",
+        color: "#8B5CF6",
+        dashed: "2 2",
+        showWhen: pathFilter === "all" || pathFilter === "newapi" || pathFilter === "external",
+        getVal: (b) =>
+          metric === "cost" ? b.newapi_cost_usd ?? 0 : metric === "calls" ? b.newapi_calls ?? 0 : b.newapi_tokens ?? 0,
+      },
+    ];
+    return allPathDefs.filter((d) => d.showWhen);
+  }, [effectiveSeriesMode, metric, pathFilter]);
+
+  const activeSeries = useMemo(() => {
+    const visible = seriesDefs.filter((s) => !hiddenSeries.has(s.key));
+    return visible.length > 0 ? visible : seriesDefs;
+  }, [hiddenSeries, seriesDefs]);
+
+  const toggleSeriesKey = (key: string) => {
+    setHiddenSeries((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        const remaining = seriesDefs.filter((s) => s.key !== key && !next.has(s.key));
+        if (remaining.length >= 1) {
+          next.add(key);
+        }
+      }
+      return next;
+    });
   };
+
+  const getVisibleTotal = (b: TimeSeriesBucket) => activeSeries.reduce((acc, s) => acc + s.getVal(b), 0);
+
+  const seriesTotalsMap = useMemo(() => {
+    const m: Record<string, number> = {};
+    for (const s of seriesDefs) {
+      m[s.key] = buckets.reduce((acc, b) => acc + s.getVal(b), 0);
+    }
+    return m;
+  }, [buckets, seriesDefs]);
 
   const { rawPeak, peakIdx, yCeiling } = useMemo(() => {
     let maxV = 0;
     let pIdx = -1;
     buckets.forEach((b, i) => {
-      const v = getVals(b).total;
+      const v = getVisibleTotal(b);
       if (v > maxV) {
         maxV = v;
         pIdx = i;
       }
     });
-    // Nice clean Y-axis ceiling so gridlines land on readable values
     let ceil = maxV > 0 ? maxV * 1.15 : metric === "cost" ? 1 : metric === "calls" ? 10 : 1000;
     if (metric === "calls" && ceil < 4) ceil = 4;
     return { rawPeak: maxV, peakIdx: pIdx, yCeiling: ceil };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [buckets, metric]);
+  }, [buckets, metric, activeSeries]);
 
   const formatMetricCompact = (v: number) => {
     if (metric === "cost") {
@@ -169,28 +256,20 @@ export const TrendTimeSeriesCard: React.FC<{
   };
 
   const hovered = hoverIdx !== null ? buckets[hoverIdx] : null;
-  const hoveredVals = hovered ? getVals(hovered) : null;
 
-  const activeStrokeColor =
-    pathFilter === "direct"
-      ? "#10B981"
-      : pathFilter === "litellm" || pathFilter === "external"
-      ? "#F59E0B"
-      : pathFilter === "newapi"
-      ? "#8B5CF6"
-      : "#0071E3";
+  const activeStrokeColor = activeSeries[0]?.color || "#0071E3";
 
   return (
     <div className="apple-card p-6 space-y-4">
-      {/* Header Row: Context Title + Metric & Chart Switchers */}
+      {/* Header Row: Context Title + 4D/Path Dimension Switcher + Metric & Chart Switchers */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
             <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
               时序趋势与参考标尺 · {PATH_LABEL_MAP[pathFilter]}
               <HelpTip
-                term="带标尺与峰值锚点的时序分析"
-                what="左侧 Y 轴提供精确量级标尺，顶部自动提炼区间合计、峰值发生时段与时段均值，时间轴默认对齐本机时区。"
+                term="四维构成拆解 & 点击图例智能重标定"
+                what="默认按 Input(未命中) / Cache Read / Cache Write / Output 四维细分展示；点击下方任一图例胶囊即可临时隐藏该维度（例如隐藏百万级 Cache Read 后，Y 轴会自动缩放到原价 Input 与 Output 量级，让细微波动一目了然）。"
               />
             </h3>
           </div>
@@ -200,6 +279,35 @@ export const TrendTimeSeriesCard: React.FC<{
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {metric !== "calls" && (
+            <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => {
+                  setSeriesMode("four_d");
+                  setHiddenSeries(new Set());
+                }}
+                className={`rounded-lg px-2.5 py-1 font-medium transition ${
+                  effectiveSeriesMode === "four_d" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154] hover:text-[#1D1D1F]"
+                }`}
+              >
+                四维拆解 (4D)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSeriesMode("paths");
+                  setHiddenSeries(new Set());
+                }}
+                className={`rounded-lg px-2.5 py-1 font-medium transition ${
+                  effectiveSeriesMode === "paths" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154] hover:text-[#1D1D1F]"
+                }`}
+              >
+                四路通道
+              </button>
+            </div>
+          )}
+
           <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[11px]">
             {(
               [
@@ -211,7 +319,10 @@ export const TrendTimeSeriesCard: React.FC<{
               <button
                 key={k}
                 type="button"
-                onClick={() => setMetric(k)}
+                onClick={() => {
+                  setMetric(k);
+                  setHiddenSeries(new Set());
+                }}
                 className={`rounded-lg px-2.5 py-1 font-medium transition ${
                   metric === k ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154] hover:text-[#1D1D1F]"
                 }`}
@@ -244,7 +355,7 @@ export const TrendTimeSeriesCard: React.FC<{
         </div>
       </div>
 
-      {/* Explicit Numeric Reference Strip (Solves "缺乏直观参考数值" AND keeps KPIs 100% path-scoped!) */}
+      {/* Explicit Numeric Reference Strip + Inline 4D Sub-Counts */}
       <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 rounded-2xl bg-[#F5F5F7]/80 p-3">
         <div className="rounded-xl bg-white px-3.5 py-2.5 border border-black/[0.04]">
           <div className="text-[11px] text-[#86868B]">当前视角实付 / 缓存省</div>
@@ -264,19 +375,22 @@ export const TrendTimeSeriesCard: React.FC<{
             <span className="text-[18px] font-semibold text-[#1D1D1F]">{periodSum}</span>
             <span className="text-[11px] text-[#86868B]">{w.total_requests} reqs</span>
           </div>
+          <div className="mt-0.5 font-mono-tabular text-[9.5px] text-[#86868B] truncate">
+            In {formatNumber(w.uncached_input_tokens)} · CR {formatNumber(w.cache_read_tokens)} · CW {formatNumber(w.cache_write_tokens)} · Out {formatNumber(w.output_tokens)}
+          </div>
         </div>
 
         <div className="rounded-xl bg-white px-3.5 py-2.5 border border-black/[0.04]">
-          <div className="text-[11px] text-[#86868B]">最高峰值参考 · {stepUnitLabel}均值</div>
+          <div className="text-[11px] text-[#86868B]">最高可见峰值 · {stepUnitLabel}均值</div>
           <div className="mt-0.5 flex items-baseline gap-1.5 font-mono-tabular">
             <span className="text-[16px] font-semibold text-[#0071E3]">
               {rawPeak > 0 ? formatMetricFull(rawPeak) : "—"}
             </span>
-            <span className="text-[11px] text-[#86868B] truncate">
-              {peakBucket && rawPeak > 0
-                ? `@ ${formatBucketClock(peakBucket.bucket_iso, peakBucket.label, useLocalTz, showDateInTick)} · 均 ${avgPerSlot}`
-                : `均 ${avgPerSlot}`}
-            </span>
+          </div>
+          <div className="mt-0.5 font-mono-tabular text-[10px] text-[#86868B] truncate">
+            {peakBucket && rawPeak > 0
+              ? `@ ${formatBucketClock(peakBucket.bucket_iso, peakBucket.label, useLocalTz, showDateInTick)} · 均 ${avgPerSlot}`
+              : `均 ${avgPerSlot}`}
           </div>
         </div>
 
@@ -291,40 +405,49 @@ export const TrendTimeSeriesCard: React.FC<{
         </div>
       </div>
 
-      {/* Path-Scoped Legend & Hover Readout */}
+      {/* Interactive Click-to-Hide Series Legend Pills & Live Hover Readout */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-tabular">
-        <div className="flex flex-wrap items-center gap-4">
-          {(pathFilter === "all" || pathFilter === "direct") && (
-            <span className="inline-flex items-center gap-1.5 text-[#1D1D1F]">
-              <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" /> 云端直连 (Monitor)
-            </span>
-          )}
-          {(pathFilter === "all" || pathFilter === "builtin") && (
-            <span className="inline-flex items-center gap-1.5 text-[#1D1D1F]">
-              <span className="h-2.5 w-2.5 rounded-full bg-[#0071E3]" /> 内置网关 (:8787)
-            </span>
-          )}
-          {(pathFilter === "all" || pathFilter === "litellm" || pathFilter === "external") && (
-            <span className="inline-flex items-center gap-1.5 text-[#1D1D1F]">
-              <span className="h-2.5 w-2.5 rounded-full bg-amber-500" /> LiteLLM 代理
-            </span>
-          )}
-          {(pathFilter === "all" || pathFilter === "newapi" || pathFilter === "external") && (
-            <span className="inline-flex items-center gap-1.5 text-[#1D1D1F]">
-              <span className="h-2.5 w-2.5 rounded-full bg-violet-500" /> NewAPI 渠道
-            </span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {seriesDefs.map((s) => {
+            const isHidden = hiddenSeries.has(s.key) && activeSeries.some((a) => a.key !== s.key);
+            const sumVal = seriesTotalsMap[s.key] || 0;
+            return (
+              <button
+                key={s.key}
+                type="button"
+                onClick={() => toggleSeriesKey(s.key)}
+                title={isHidden ? `点击恢复显示「${s.label}」` : `点击隐藏「${s.label}」并自动重标定 Y 轴`}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 transition ${
+                  isHidden
+                    ? "border-black/[0.06] bg-[#F5F5F7]/50 text-[#86868B] opacity-50 line-through"
+                    : "border-black/[0.08] bg-white text-[#1D1D1F] shadow-2xs hover:bg-[#F5F5F7]"
+                }`}
+              >
+                <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ backgroundColor: s.color }} />
+                <span className="font-sans font-medium">{s.label}</span>
+                <span className="text-[10.5px] text-[#515154]">{formatMetricCompact(sumVal)}</span>
+              </button>
+            );
+          })}
+          {hiddenSeries.size > 0 && (
+            <button
+              type="button"
+              onClick={() => setHiddenSeries(new Set())}
+              className="rounded-full px-2 py-0.5 text-[10.5px] font-sans text-[#0071E3] hover:underline"
+            >
+              恢复全部维度
+            </button>
           )}
         </div>
 
-        {hovered && hoveredVals ? (
+        {hovered ? (
           <div className="rounded-full bg-[#1D1D1F] px-3 py-1 text-white">
-            {formatBucketClock(hovered.bucket_iso, hovered.label, useLocalTz, true)} ·{" "}
-            {pathFilter === "all"
-              ? `合计 ${formatMetricFull(hoveredVals.total)} (直连 ${formatMetricCompact(hoveredVals.direct)} / :8787 ${formatMetricCompact(hoveredVals.builtin)} / LiteLLM ${formatMetricCompact(hoveredVals.litellm)} / NewAPI ${formatMetricCompact(hoveredVals.newapi)})`
-              : `${PATH_LABEL_MAP[pathFilter]}：${formatMetricFull(hoveredVals.total)}`}
+            {formatBucketClock(hovered.bucket_iso, hovered.label, useLocalTz, true)} · 合计{" "}
+            {formatMetricFull(getVisibleTotal(hovered))} (
+            {activeSeries.map((s) => `${s.shortLabel} ${formatMetricCompact(s.getVal(hovered))}`).join(" / ")})
           </div>
         ) : (
-          <span className="text-[#86868B]">移动光标查看各时段精确数值</span>
+          <span className="text-[#86868B] font-sans">点击左侧图例可隐藏/重标定维度 · 悬停查看明细</span>
         )}
       </div>
 
@@ -333,12 +456,12 @@ export const TrendTimeSeriesCard: React.FC<{
         <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-52 select-none" onMouseLeave={() => setHoverIdx(null)}>
           <defs>
             <linearGradient id="gradSingleActive" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor={activeStrokeColor} stopOpacity="0.22" />
+              <stop offset="0%" stopColor={activeStrokeColor} stopOpacity="0.18" />
               <stop offset="100%" stopColor={activeStrokeColor} stopOpacity="0.0" />
             </linearGradient>
-            <linearGradient id="gradDirectFill" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="#10B981" stopOpacity="0.18" />
-              <stop offset="100%" stopColor="#10B981" stopOpacity="0.0" />
+            <linearGradient id="gradPrimarySeries" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#6366F1" stopOpacity="0.14" />
+              <stop offset="100%" stopColor="#6366F1" stopOpacity="0.0" />
             </linearGradient>
           </defs>
 
@@ -369,41 +492,47 @@ export const TrendTimeSeriesCard: React.FC<{
           })}
 
           {chartType === "area" ? (
-            pathFilter === "all" ? (
-              <>
-                {/* Stacked total envelope + 4 distinct path lines */}
-                <path d={buildPath((b) => getVals(b).total, true)} fill="url(#gradSingleActive)" />
-                <path d={buildPath((b) => getVals(b).direct, true)} fill="url(#gradDirectFill)" />
-                <path d={buildPath((b) => getVals(b).direct, false)} fill="none" stroke="#10B981" strokeWidth="2.2" strokeLinecap="round" />
-                <path d={buildPath((b) => getVals(b).builtin, false)} fill="none" stroke="#0071E3" strokeWidth="2.2" strokeLinecap="round" />
-                <path d={buildPath((b) => getVals(b).litellm, false)} fill="none" stroke="#F59E0B" strokeWidth="2" strokeDasharray="4 2" />
-                <path d={buildPath((b) => getVals(b).newapi, false)} fill="none" stroke="#8B5CF6" strokeWidth="2" strokeDasharray="2 2" />
-              </>
-            ) : (
-              <>
-                <path d={buildPath((b) => getVals(b).total, true)} fill="url(#gradSingleActive)" />
-                <path d={buildPath((b) => getVals(b).total, false)} fill="none" stroke={activeStrokeColor} strokeWidth="2.4" strokeLinecap="round" />
-              </>
-            )
+            <>
+              <path
+                d={buildPath((b) => getVisibleTotal(b), true)}
+                fill={effectiveSeriesMode === "four_d" ? "url(#gradPrimarySeries)" : "url(#gradSingleActive)"}
+              />
+              {activeSeries.map((s) => (
+                <path
+                  key={s.key}
+                  d={buildPath((b) => s.getVal(b), false)}
+                  fill="none"
+                  stroke={s.color}
+                  strokeWidth="2.1"
+                  strokeDasharray={s.dashed}
+                  strokeLinecap="round"
+                />
+              ))}
+            </>
           ) : (
             buckets.map((b, i) => {
-              const v = getVals(b);
               const bw = Math.max(8, (plotW / Math.max(1, buckets.length)) * 0.58);
               const cx = PAD_L + i * stepX - bw / 2;
-              const hDirect = (v.direct / yCeiling) * plotH;
-              const hBuiltin = (v.builtin / yCeiling) * plotH;
-              const hLitellm = (v.litellm / yCeiling) * plotH;
-              const hNewapi = (v.newapi / yCeiling) * plotH;
-              const yDirect = PAD_T + plotH - hDirect;
-              const yBuiltin = yDirect - hBuiltin;
-              const yLitellm = yBuiltin - hLitellm;
-              const yNewapi = yLitellm - hNewapi;
+              let cursorY = PAD_T + plotH;
               return (
                 <g key={b.hour_key}>
-                  {hDirect > 0 && <rect x={cx} y={yDirect} width={bw} height={Math.max(2, hDirect)} rx={2.5} fill="#10B981" />}
-                  {hBuiltin > 0 && <rect x={cx} y={yBuiltin} width={bw} height={Math.max(2, hBuiltin)} rx={2.5} fill="#0071E3" />}
-                  {hLitellm > 0 && <rect x={cx} y={yLitellm} width={bw} height={Math.max(2, hLitellm)} rx={2.5} fill="#F59E0B" />}
-                  {hNewapi > 0 && <rect x={cx} y={yNewapi} width={bw} height={Math.max(2, hNewapi)} rx={2.5} fill="#8B5CF6" />}
+                  {activeSeries.map((s) => {
+                    const val = s.getVal(b);
+                    const segH = (val / yCeiling) * plotH;
+                    if (segH <= 0) return null;
+                    cursorY -= segH;
+                    return (
+                      <rect
+                        key={s.key}
+                        x={cx}
+                        y={cursorY}
+                        width={bw}
+                        height={Math.max(2, segH)}
+                        rx={2.2}
+                        fill={s.color}
+                      />
+                    );
+                  })}
                 </g>
               );
             })
@@ -445,7 +574,7 @@ export const TrendTimeSeriesCard: React.FC<{
                     <line x1={x} y1={PAD_T} x2={x} y2={PAD_T + plotH} stroke="#1D1D1F" strokeOpacity="0.28" strokeWidth="1" />
                     <circle
                       cx={x}
-                      cy={PAD_T + plotH - (getVals(b).total / yCeiling) * plotH}
+                      cy={PAD_T + plotH - (getVisibleTotal(b) / yCeiling) * plotH}
                       r={4.5}
                       fill="#1D1D1F"
                       stroke="#FFFFFF"

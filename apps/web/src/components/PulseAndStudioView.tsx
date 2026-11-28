@@ -135,7 +135,7 @@ export const PulseView: React.FC<{
   }> = [
     {
       id: "all",
-      badge: "4 路去重",
+      badge: "4路去重",
       title: "全景合流总览",
       subtitle: "直连 + :8787 + LiteLLM + NewAPI",
       calls: allCombined.calls,
@@ -146,9 +146,9 @@ export const PulseView: React.FC<{
     },
     {
       id: "direct",
-      badge: "零侵入旁路",
-      title: "路径 1 · 云端直连",
-      subtitle: "Azure Monitor 捕获原生调用",
+      badge: "Monitor",
+      title: "1 · 云端直连",
+      subtitle: "零侵入捕获原生调用",
       calls: s?.azure_monitor_direct.calls || 0,
       tokens: s?.azure_monitor_direct.total_tokens || 0,
       cost: s?.azure_monitor_direct.cost_usd || 0,
@@ -157,9 +157,9 @@ export const PulseView: React.FC<{
     },
     {
       id: "builtin",
-      badge: "毫秒级 5W1H",
-      title: "路径 2 · 内置网关 (:8787)",
-      subtitle: "逐笔身份 · 最小权限 · 单笔长程精算",
+      badge: "5W1H",
+      title: "2 · 内置 :8787",
+      subtitle: "逐笔身份 · 最小权限 · 长程精算",
       calls: s?.builtin_gateway.calls || 0,
       tokens: s?.builtin_gateway.tokens || 0,
       cost: s?.builtin_gateway.cost_usd || 0,
@@ -168,9 +168,9 @@ export const PulseView: React.FC<{
     },
     {
       id: "litellm",
-      badge: "独立代理",
-      title: "路径 3 · LiteLLM 代理",
-      subtitle: "后端 API /spend/logs + Webhook",
+      badge: "API代理",
+      title: "3 · LiteLLM",
+      subtitle: "后端 /spend/logs + Webhook",
       calls: s?.litellm_gateway?.calls || 0,
       tokens: s?.litellm_gateway?.tokens || 0,
       cost: s?.litellm_gateway?.cost_usd || 0,
@@ -179,9 +179,9 @@ export const PulseView: React.FC<{
     },
     {
       id: "newapi",
-      badge: "渠道门户",
-      title: "路径 4 · NewAPI 渠道",
-      subtitle: "多团队额度分发 /api/log 同步",
+      badge: "门户分发",
+      title: "4 · NewAPI",
+      subtitle: "多团队额度 /api/log 同步",
       calls: s?.newapi_gateway?.calls || 0,
       tokens: s?.newapi_gateway?.tokens || 0,
       cost: s?.newapi_gateway?.cost_usd || 0,
@@ -379,30 +379,30 @@ export const PulseView: React.FC<{
                       : "border-black/[0.06] bg-white/75 opacity-80 hover:opacity-100 hover:bg-white"
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2 text-[11px]">
-                    <span className="inline-flex items-center gap-1.5 font-semibold text-[#1D1D1F]">
-                      <span className={`h-2 w-2 rounded-full ${pc.dotCls}`} />
+                  <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[#1D1D1F] whitespace-nowrap truncate">
+                      <span className={`h-2 w-2 shrink-0 rounded-full ${pc.dotCls}`} />
                       {pc.title}
                     </span>
                     <span
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                      className={`shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-medium ${
                         selected ? "bg-[#1D1D1F] text-white" : "bg-[#F5F5F7] text-[#86868B]"
                       }`}
                     >
-                      {selected ? "当前聚焦" : pc.badge}
+                      {selected ? "聚焦" : pc.badge}
                     </span>
                   </div>
 
-                  <div className="mt-2.5 flex items-baseline justify-between gap-2 font-mono-tabular">
-                    <span className="text-2xl font-semibold tracking-tight text-[#1D1D1F]">
-                      {formatUsd(pc.cost)}
-                    </span>
-                    <span className="text-[12px] font-medium text-[#515154]">
-                      {pc.calls} calls · {formatNumber(pc.tokens)} tok
-                    </span>
+                  <div className="mt-2 font-mono-tabular text-[22px] font-semibold leading-tight tracking-tight text-[#1D1D1F]">
+                    {formatUsd(pc.cost)}
                   </div>
 
-                  <div className="mt-1.5 text-[11px] text-[#86868B] truncate">{pc.subtitle}</div>
+                  <div className="mt-1 flex items-center justify-between gap-1 font-mono-tabular text-[11.5px] font-medium text-[#515154] whitespace-nowrap">
+                    <span>{pc.calls} calls</span>
+                    <span className="text-[#86868B]">· {formatNumber(pc.tokens)} tok</span>
+                  </div>
+
+                  <div className="mt-1 text-[10.5px] text-[#86868B] truncate">{pc.subtitle}</div>
                 </button>
               );
             })}

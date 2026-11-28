@@ -165,12 +165,12 @@ export const LiveTopologyDiagram: React.FC<{
 
   const targets = topo.foundry_targets.slice(0, 4);
 
-  // Pure Azure Foundry 4-Path SVG Coordinate System (980 x 284 — zero SaaS Copilot clutter!)
+  // Pure Azure Foundry 4-Path SVG Coordinate System (980 x 292 — extra top breathing room & active model pills!)
   const pathNodes = [
     {
       id: "direct" as PathFilter,
-      y: 28,
-      cy: 52,
+      y: 34,
+      cy: 58,
       color: "#10B981",
       title: "路径 1 · Azure Monitor 旁路",
       tag: "零侵入只读 · 单笔峰值感知",
@@ -181,8 +181,8 @@ export const LiveTopologyDiagram: React.FC<{
     },
     {
       id: "builtin" as PathFilter,
-      y: 90,
-      cy: 114,
+      y: 96,
+      cy: 120,
       color: "#0071E3",
       title: "路径 2 · :8787/v1 受控网关",
       tag: "5W1H · 最小权限 · 单笔长程精算",
@@ -193,8 +193,8 @@ export const LiveTopologyDiagram: React.FC<{
     },
     {
       id: "litellm" as PathFilter,
-      y: 152,
-      cy: 176,
+      y: 158,
+      cy: 182,
       color: "#F59E0B",
       title: pLitellm?.title || "路径 3 · LiteLLM 代理网关",
       tag: "后端 API 代理 · Webhook/Pull",
@@ -205,8 +205,8 @@ export const LiveTopologyDiagram: React.FC<{
     },
     {
       id: "newapi" as PathFilter,
-      y: 214,
-      cy: 238,
+      y: 220,
+      cy: 244,
       color: "#8B5CF6",
       title: pNewapi?.title || "路径 4 · NewAPI 渠道网关",
       tag: "多渠道门户分发 · 游标同步",
@@ -232,23 +232,33 @@ export const LiveTopologyDiagram: React.FC<{
             window_calls: 0,
             window_cost_usd: 0,
             active_paths: [] as string[],
+            active_models: [] as Array<{ model_name: string; calls: number; tokens: number; cost_usd: number }>,
           },
         ];
-  const targetStepY = baseTargets.length >= 4 ? 62 : 74;
-  const targetStartY = baseTargets.length >= 4 ? 28 : 36;
-  const targetSlots = baseTargets.map((ft, idx) => ({
-    ...ft,
-    y: targetStartY + idx * targetStepY,
-    cy: targetStartY + 26 + idx * targetStepY,
-  }));
+
+  // Adaptive vertical layout: active resources expand (72px) to display called model pills; idle resources stay compact (48px)
+  let runningY = 34;
+  const gapY = baseTargets.length >= 4 ? 8 : 12;
+  const targetSlots = baseTargets.map((ft) => {
+    const hasActiveModels = (ft.active_models?.length || 0) > 0 || (ft.window_calls || 0) > 0;
+    const h = hasActiveModels && baseTargets.length <= 3 ? 72 : hasActiveModels ? 62 : 48;
+    const slot = {
+      ...ft,
+      y: runningY,
+      h,
+      cy: runningY + Math.round(h / 2),
+    };
+    runningY += h + gapY;
+    return slot;
+  });
 
   // Client -> 4 Foundry Paths curved edges
   const clientToPathEdges = [
-    { d: "M 218 82 C 275 82, 285 52, 342 52", color: "#10B981", active: pathNodes[0].active || activePathFilter === "direct", dur: "2.6s" },
-    { d: "M 218 82 C 275 82, 285 114, 342 114", color: "#0071E3", active: pathNodes[1].active || activePathFilter === "builtin", dur: "2.1s" },
-    { d: "M 218 196 C 275 196, 285 114, 342 114", color: "#0071E3", active: pathNodes[1].active || activePathFilter === "builtin", dur: "2.4s" },
-    { d: "M 218 196 C 275 196, 285 176, 342 176", color: "#F59E0B", active: pathNodes[2].active || activePathFilter === "litellm", dur: "2.8s" },
-    { d: "M 218 196 C 275 196, 285 238, 342 238", color: "#8B5CF6", active: pathNodes[3].active || activePathFilter === "newapi", dur: "3.0s" },
+    { d: "M 218 88 C 275 88, 285 58, 342 58", color: "#10B981", active: pathNodes[0].active || activePathFilter === "direct", dur: "2.6s" },
+    { d: "M 218 88 C 275 88, 285 120, 342 120", color: "#0071E3", active: pathNodes[1].active || activePathFilter === "builtin", dur: "2.1s" },
+    { d: "M 218 202 C 275 202, 285 120, 342 120", color: "#0071E3", active: pathNodes[1].active || activePathFilter === "builtin", dur: "2.4s" },
+    { d: "M 218 202 C 275 202, 285 182, 342 182", color: "#F59E0B", active: pathNodes[2].active || activePathFilter === "litellm", dur: "2.8s" },
+    { d: "M 218 202 C 275 202, 285 244, 342 244", color: "#8B5CF6", active: pathNodes[3].active || activePathFilter === "newapi", dur: "3.0s" },
   ];
 
   // Path -> Cloud Foundry Resource curved edges (Strictly highlights ONLY the target resources actually receiving traffic!)
@@ -325,9 +335,9 @@ export const LiveTopologyDiagram: React.FC<{
 
       {expandedDiagram && (
         <div className="space-y-2.5">
-          <div className="w-full overflow-x-auto rounded-2xl border border-black/[0.05] bg-gradient-to-b from-[#FBFBFC] to-[#F5F5F7]/70 p-2">
+          <div className="w-full overflow-x-auto rounded-2xl border border-black/[0.05] bg-gradient-to-b from-[#FBFBFC] to-[#F5F5F7]/70 px-2 pt-3 pb-2">
             <svg
-              viewBox="0 0 980 276"
+              viewBox={`0 0 980 ${Math.max(286, runningY + 6)}`}
               className="w-full min-w-[760px] h-auto select-none"
               role="img"
               aria-label="Foundry Guard 动态数据流向架构图"
@@ -360,9 +370,9 @@ export const LiveTopologyDiagram: React.FC<{
               </defs>
 
               {/* Column Headers */}
-              <text x="24" y="16" fontSize="10" fontWeight="600" fill="#86868B">① 调用源 (Clients)</text>
-              <text x="346" y="16" fontSize="10" fontWeight="600" fill="#86868B">② 四路采集与网关通道 (点击过滤)</text>
-              <text x="746" y="16" fontSize="10" fontWeight="600" fill="#86868B">③ Azure Foundry 云端推理资产</text>
+              <text x="24" y="20" fontSize="10.5" fontWeight="600" fill="#86868B">① 调用源 (Clients)</text>
+              <text x="346" y="20" fontSize="10.5" fontWeight="600" fill="#86868B">② 四路采集与网关通道 (点击过滤)</text>
+              <text x="746" y="20" fontSize="10.5" fontWeight="600" fill="#86868B">③ Foundry 资源与实际被调模型</text>
 
               {/* Directed Edges: Client -> Path */}
               {clientToPathEdges.map((edge, idx) => {
@@ -443,7 +453,7 @@ export const LiveTopologyDiagram: React.FC<{
               >
                 <rect
                   x="18"
-                  y="52"
+                  y="58"
                   width="200"
                   height="60"
                   rx="14"
@@ -451,9 +461,9 @@ export const LiveTopologyDiagram: React.FC<{
                   stroke={directCalls > 0 || builtinCalls > 0 ? "#10B981" : "#E5E5EA"}
                   strokeWidth={directCalls > 0 || builtinCalls > 0 ? "1.6" : "1.2"}
                 />
-                <circle cx="36" cy="74" r="4" fill="#0071E3" />
-                <text x="48" y="78" fontSize="12" fontWeight="600" fill="#1D1D1F">Codex CLI / App</text>
-                <text x="36" y="96" fontSize="10" fill="#86868B">直连微软云 或 :8787 受控代理</text>
+                <circle cx="36" cy="80" r="4" fill="#0071E3" />
+                <text x="48" y="84" fontSize="12" fontWeight="600" fill="#1D1D1F">Codex CLI / App</text>
+                <text x="36" y="102" fontSize="10" fill="#86868B">直连微软云 或 :8787 受控代理</text>
               </g>
 
               <g
@@ -468,7 +478,7 @@ export const LiveTopologyDiagram: React.FC<{
               >
                 <rect
                   x="18"
-                  y="166"
+                  y="172"
                   width="200"
                   height="60"
                   rx="14"
@@ -476,9 +486,9 @@ export const LiveTopologyDiagram: React.FC<{
                   stroke={litellmCalls > 0 || newapiCalls > 0 ? "#F59E0B" : "#E5E5EA"}
                   strokeWidth={litellmCalls > 0 || newapiCalls > 0 ? "1.6" : "1.2"}
                 />
-                <circle cx="36" cy="188" r="4" fill="#F59E0B" />
-                <text x="48" y="192" fontSize="12" fontWeight="600" fill="#1D1D1F">Claude / IDE / 业务系统</text>
-                <text x="36" y="210" fontSize="10" fill="#86868B">LiteLLM 代理 · NewAPI 门户分发</text>
+                <circle cx="36" cy="194" r="4" fill="#F59E0B" />
+                <text x="48" y="198" fontSize="12" fontWeight="600" fill="#1D1D1F">Claude / IDE / 业务系统</text>
+                <text x="36" y="216" fontSize="10" fill="#86868B">LiteLLM 代理 · NewAPI 门户分发</text>
               </g>
 
               {/* CENTER COLUMN NODES: 4 Distinct Foundry Paths */}
@@ -546,17 +556,32 @@ export const LiveTopologyDiagram: React.FC<{
                 );
               })}
 
-              {/* RIGHT COLUMN NODES: Real Azure Foundry Cloud Resources */}
+              {/* RIGHT COLUMN NODES: Real Azure Foundry Cloud Resources + Active Called Model Pills */}
               {targetSlots.map((ft) => {
                 const resActive = (ft.window_calls || 0) > 0;
+                const activeModels = ft.active_models || [];
+                const modelSummaryChip =
+                  activeModels.length === 1
+                    ? `⚡ ${activeModels[0].model_name} (${activeModels[0].calls} calls)`
+                    : activeModels.length > 1
+                    ? `⚡ ${activeModels[0].model_name} (${activeModels[0].calls}) +${activeModels.length - 1}`
+                    : "";
+                const fullModelsInspector =
+                  activeModels.length > 0
+                    ? `实际调用模型：${activeModels
+                        .map((m) => `${m.model_name} (${m.calls} calls · ${formatUsd(m.cost_usd)})`)
+                        .join("；")}`
+                    : "当前时间窗内无活跃模型调用";
+
                 return (
                   <g
                     key={ft.id}
                     className="cursor-pointer"
+                    opacity={resActive ? 1 : 0.82}
                     onClick={() =>
                       setSelectedInfo({
                         title: `Azure Foundry 云资产：${ft.name} (${ft.region})`,
-                        body: `所属订阅：${ft.subscription_name || "当前默认订阅"} · 区间调用 ${ft.window_calls || 0} 次 (${formatUsd(ft.window_cost_usd || 0)}) · 云端部署 ${ft.deployments_count} 个模型 · 鉴权：${ft.security_mode}。`,
+                        body: `${fullModelsInspector} ｜ 所属订阅：${ft.subscription_name || "当前默认订阅"} · 共部署 ${ft.deployments_count} 个模型。`,
                         actionTab: "studio",
                       })
                     }
@@ -564,21 +589,21 @@ export const LiveTopologyDiagram: React.FC<{
                     <rect
                       x="742"
                       y={ft.y}
-                      width="220"
-                      height="52"
+                      width="222"
+                      height={ft.h}
                       rx="14"
                       fill="#FFFFFF"
                       stroke={resActive ? "#10B981" : "#D1E4FF"}
-                      strokeWidth={resActive ? "1.8" : "1.3"}
+                      strokeWidth={resActive ? "1.8" : "1.2"}
                     />
-                    <circle cx="758" cy={ft.y + 20} r="4" fill={resActive ? "#10B981" : "#0071E3"} />
-                    <text x="770" y={ft.y + 23} fontSize="11.2" fontWeight="600" fill="#1D1D1F">
+                    <circle cx="758" cy={ft.y + 19} r="4" fill={resActive ? "#10B981" : "#0071E3"} />
+                    <text x="770" y={ft.y + 22} fontSize="11.2" fontWeight="600" fill="#1D1D1F">
                       {ft.name.length > 15 ? `${ft.name.slice(0, 14)}…` : ft.name}
                     </text>
                     {resActive && (
                       <text
-                        x="950"
-                        y={ft.y + 23}
+                        x="952"
+                        y={ft.y + 22}
                         textAnchor="end"
                         fontSize="10"
                         fontWeight="600"
@@ -588,11 +613,26 @@ export const LiveTopologyDiagram: React.FC<{
                         {formatUsd(ft.window_cost_usd || 0)}
                       </text>
                     )}
-                    <text x="770" y={ft.y + 40} fontSize="9.6" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#515154">
+                    <text x="770" y={ft.y + 37} fontSize="9.5" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#515154">
                       {resActive
-                        ? `${ft.region} · ${ft.window_calls} calls · ${ft.deployments_count} 模型`
-                        : `${ft.region} · ${ft.deployments_count} 模型`}
+                        ? `${ft.region} · ${ft.window_calls} calls · 部署 ${ft.deployments_count}`
+                        : `${ft.region} · 已部署 ${ft.deployments_count} 模型`}
                     </text>
+                    {resActive && modelSummaryChip && ft.h >= 62 && (
+                      <g>
+                        <rect x="754" y={ft.y + 44} width="198" height="20" rx="7" fill="#ECFDF5" stroke="#A7F3D0" strokeWidth="1" />
+                        <text
+                          x="762"
+                          y={ft.y + 57.5}
+                          fontSize="9.8"
+                          fontWeight="600"
+                          fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                          fill="#065F46"
+                        >
+                          {modelSummaryChip.length > 27 ? `${modelSummaryChip.slice(0, 26)}…` : modelSummaryChip}
+                        </text>
+                      </g>
+                    )}
                   </g>
                 );
               })}

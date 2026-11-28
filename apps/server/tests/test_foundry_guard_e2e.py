@@ -1727,6 +1727,58 @@ def test_v48_separate_litellm_newapi_paths_and_single_request_max_prompt_cliff_a
     assert abs(eastus2_target["window_cost_usd"] - eastus2_acct_cost) < 0.02
 
 
+def test_v49_topology_active_models_and_4d_timeseries_bucket_parity(client: TestClient) -> None:
+    # 1. Ingest a 4D cached Claude call with cache_read + cache_write + uncached_input + output on swedencentral
+    client.post(
+        "/api/v1/telemetry/ingest",
+        json={
+            "principal_email": "alice@contoso.com",
+            "region": "swedencentral",
+            "resource_name": "foundry-sweden-hub",
+            "deployment_name": "claude-sonnet-4.5",
+            "model_name": "claude-sonnet-4.5",
+            "usage": {
+                "uncached_input_tokens": 20000,
+                "cache_read_tokens": 80000,
+                "cache_write_tokens": 10000,
+                "output_tokens": 5000,
+            },
+        },
+    )
+
+    # 2. Verify Live Topology target exposes sorted active_models with exact model names & call counts
+    topo = client.get("/api/v1/topology/live?window_hours=24").json()
+    sweden_target = next(t for t in topo["foundry_targets"] if t["name"] == "foundry-sweden-hub")
+    assert "active_models" in sweden_target
+    assert len(sweden_target["active_models"]) >= 1
+    claude_entry = next(m for m in sweden_target["active_models"] if m["model_name"] == "claude-sonnet-4.5")
+    assert claude_entry["calls"] >= 1
+    assert claude_entry["tokens"] >= 115000
+    assert claude_entry["cost_usd"] > 0
+
+    # 3. Verify timeseries_24h exposes complete 4D token & 4D cost buckets matching window_24h sums!
+    for pf in ("all", "builtin", "direct"):
+        pulse = client.get(f"/api/v1/pulse?path_filter={pf}&window_hours=24").json()
+        ts = pulse["timeseries_24h"]
+        assert len(ts) >= 1
+        sum_in = sum(b["uncached_input_tokens"] for b in ts)
+        sum_cr = sum(b["cache_read_tokens"] for b in ts)
+        sum_cw = sum(b["cache_write_tokens"] for b in ts)
+        sum_out = sum(b["output_tokens"] for b in ts)
+        for b in ts:
+            assert (
+                b["uncached_input_tokens"] + b["cache_read_tokens"] + b["cache_write_tokens"] + b["output_tokens"]
+                == b["total_tokens"]
+            )
+            sub_cost = b["input_cost_usd"] + b["cache_read_cost_usd"] + b["cache_write_cost_usd"] + b["output_cost_usd"]
+            assert abs(sub_cost - b["total_cost_usd"]) < 0.002
+        assert sum_in == pulse["window_24h"]["uncached_input_tokens"]
+        assert sum_cr == pulse["window_24h"]["cache_read_tokens"]
+        assert sum_cw == pulse["window_24h"]["cache_write_tokens"]
+        assert sum_out == pulse["window_24h"]["output_tokens"]
+
+
+
 
 
 

@@ -735,7 +735,7 @@ class UnifiedLedgerAndTopologyEngine:
                 for r in conn.execute("SELECT bucket_id, service_tier, max_prompt_tokens FROM cloud_direct_bucket_tiers").fetchall()
             }
             for lr in conn.execute(
-                "SELECT resource_name, deployment_name, client_tool, total_tokens, cost_usd, status_code, prompt_preview FROM request_ledger WHERE timestamp >= ?",
+                "SELECT resource_name, deployment_name, model_name, client_tool, total_tokens, cost_usd, status_code, prompt_preview FROM request_ledger WHERE timestamp >= ?",
                 (cutoff_iso,),
             ).fetchall():
                 if int(lr["status_code"]) >= 400:
@@ -753,22 +753,27 @@ class UnifiedLedgerAndTopologyEngine:
                 else:
                     p_kind = "builtin"
                 st = res_stats.setdefault(
-                    r_name, {"calls": 0, "tokens": 0, "cost_usd": 0.0, "paths": set(), "forwarded_direct": 0}
+                    r_name, {"calls": 0, "tokens": 0, "cost_usd": 0.0, "paths": set(), "forwarded_direct": 0, "models": {}}
                 )
                 st["calls"] += 1
                 st["tokens"] += int(lr["total_tokens"])
                 st["cost_usd"] += float(lr["cost_usd"])
                 st["paths"].add(p_kind)
+                m_key = str(lr["model_name"] or lr["deployment_name"])
+                ms = st["models"].setdefault(m_key, {"model_name": m_key, "calls": 0, "tokens": 0, "cost_usd": 0.0})
+                ms["calls"] += 1
+                ms["tokens"] += int(lr["total_tokens"])
+                ms["cost_usd"] += float(lr["cost_usd"])
                 if str(lr["prompt_preview"] or "").startswith("[Live ") or p_kind in ("litellm", "newapi"):
                     st["forwarded_direct"] += 1
 
             for dr in conn.execute(
-                "SELECT bucket_id, resource_name, model_name, requests_count, prompt_tokens, cache_read_tokens, output_tokens, total_tokens FROM cloud_direct_metrics WHERE bucket_timestamp >= ?",
+                "SELECT bucket_id, resource_name, deployment_name, model_name, requests_count, prompt_tokens, cache_read_tokens, output_tokens, total_tokens FROM cloud_direct_metrics WHERE bucket_timestamp >= ?",
                 (cutoff_iso,),
             ).fetchall():
                 r_name = str(dr["resource_name"])
                 st = res_stats.setdefault(
-                    r_name, {"calls": 0, "tokens": 0, "cost_usd": 0.0, "paths": set(), "forwarded_direct": 0}
+                    r_name, {"calls": 0, "tokens": 0, "cost_usd": 0.0, "paths": set(), "forwarded_direct": 0, "models": {}}
                 )
                 net_reqs = max(0, int(dr["requests_count"]) - st["forwarded_direct"])
                 st["forwarded_direct"] = max(0, st["forwarded_direct"] - int(dr["requests_count"]))
@@ -794,12 +799,31 @@ class UnifiedLedgerAndTopologyEngine:
                 st["tokens"] += int(dr["total_tokens"])
                 st["cost_usd"] += float(c_direct["cost_usd"])
                 st["paths"].add("direct")
+                m_key = str(dr["model_name"] or dr["deployment_name"])
+                ms = st["models"].setdefault(m_key, {"model_name": m_key, "calls": 0, "tokens": 0, "cost_usd": 0.0})
+                ms["calls"] += eff_net
+                ms["tokens"] += int(dr["total_tokens"])
+                ms["cost_usd"] += float(c_direct["cost_usd"])
 
         foundry_targets = []
         for r in inv["resources"]:
             if subscription_id and r.get("subscription_id") != subscription_id:
                 continue
-            st = res_stats.get(r["name"], {"calls": 0, "tokens": 0, "cost_usd": 0.0, "paths": set()})
+            st = res_stats.get(r["name"], {"calls": 0, "tokens": 0, "cost_usd": 0.0, "paths": set(), "models": {}})
+            active_models = sorted(
+                [
+                    {
+                        "model_name": mv["model_name"],
+                        "calls": int(mv["calls"]),
+                        "tokens": int(mv["tokens"]),
+                        "cost_usd": round(float(mv["cost_usd"]), 4),
+                    }
+                    for mv in st["models"].values()
+                    if mv["calls"] > 0 or mv["tokens"] > 0
+                ],
+                key=lambda x: (x["cost_usd"], x["tokens"], x["calls"]),
+                reverse=True,
+            )
             foundry_targets.append(
                 {
                     "id": r["id"],
@@ -814,6 +838,7 @@ class UnifiedLedgerAndTopologyEngine:
                     "window_tokens": int(st["tokens"]),
                     "window_cost_usd": round(float(st["cost_usd"]), 4),
                     "active_paths": sorted(st["paths"]),
+                    "active_models": active_models,
                 }
             )
         foundry_targets.sort(

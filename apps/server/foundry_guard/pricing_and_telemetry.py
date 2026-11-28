@@ -1101,6 +1101,14 @@ class TelemetryEngine:
                     "litellm_cost_usd": 0.0,
                     "newapi_cost_usd": 0.0,
                     "external_cost_usd": 0.0,
+                    "uncached_input_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0,
+                    "input_cost_usd": 0.0,
+                    "cache_read_cost_usd": 0.0,
+                    "cache_write_cost_usd": 0.0,
+                    "output_cost_usd": 0.0,
                 }
             )
 
@@ -1111,6 +1119,16 @@ class TelemetryEngine:
                 return ts_buckets[idx]
             return None
 
+        def _acc_4d(b_slot: dict[str, Any], row_obj: dict[str, Any]) -> None:
+            b_slot["uncached_input_tokens"] += int(row_obj.get("uncached_input_tokens") or 0)
+            b_slot["cache_read_tokens"] += int(row_obj.get("cache_read_tokens") or 0)
+            b_slot["cache_write_tokens"] += int(row_obj.get("cache_write_tokens") or 0)
+            b_slot["output_tokens"] += int(row_obj.get("output_tokens") or 0)
+            b_slot["input_cost_usd"] += float(row_obj.get("input_cost_usd") or 0.0)
+            b_slot["cache_read_cost_usd"] += float(row_obj.get("cache_read_cost_usd") or 0.0)
+            b_slot["cache_write_cost_usd"] += float(row_obj.get("cache_write_cost_usd") or 0.0)
+            b_slot["output_cost_usd"] += float(row_obj.get("output_cost_usd") or 0.0)
+
         if inc_builtin:
             for r in builtin_rows:
                 b_slot = _assign_bucket(str(r["timestamp"]))
@@ -1118,6 +1136,7 @@ class TelemetryEngine:
                     b_slot["builtin_calls"] += 1
                     b_slot["builtin_tokens"] += int(r["total_tokens"])
                     b_slot["builtin_cost_usd"] += float(r["cost_usd"])
+                    _acc_4d(b_slot, r)
 
         if inc_litellm:
             for r in litellm_rows:
@@ -1129,6 +1148,7 @@ class TelemetryEngine:
                     b_slot["external_calls"] += 1
                     b_slot["external_tokens"] += int(r["total_tokens"])
                     b_slot["external_cost_usd"] += float(r["cost_usd"])
+                    _acc_4d(b_slot, r)
 
         if inc_newapi:
             for r in newapi_rows:
@@ -1140,6 +1160,7 @@ class TelemetryEngine:
                     b_slot["external_calls"] += 1
                     b_slot["external_tokens"] += int(r["total_tokens"])
                     b_slot["external_cost_usd"] += float(r["cost_usd"])
+                    _acc_4d(b_slot, r)
 
         if inc_direct:
             for d in net_direct_rows:
@@ -1148,6 +1169,7 @@ class TelemetryEngine:
                     b_slot["direct_calls"] += d["requests_count"]
                     b_slot["direct_tokens"] += int(d["total_tokens"])
                     b_slot["direct_cost_usd"] += float(d["cost_usd"])
+                    _acc_4d(b_slot, d)
 
         timeseries_24h = []
         peak_tok_b: dict[str, Any] | None = None
@@ -1161,6 +1183,10 @@ class TelemetryEngine:
             b["litellm_cost_usd"] = round(b["litellm_cost_usd"], 4)
             b["newapi_cost_usd"] = round(b["newapi_cost_usd"], 4)
             b["external_cost_usd"] = round(b["external_cost_usd"], 4)
+            b["input_cost_usd"] = round(b["input_cost_usd"], 4)
+            b["cache_read_cost_usd"] = round(b["cache_read_cost_usd"], 4)
+            b["cache_write_cost_usd"] = round(b["cache_write_cost_usd"], 4)
+            b["output_cost_usd"] = round(b["output_cost_usd"], 4)
             b["total_calls"] = b["direct_calls"] + b["builtin_calls"] + b["external_calls"]
             b["total_tokens"] = b["direct_tokens"] + b["builtin_tokens"] + b["external_tokens"]
             b["total_cost_usd"] = round(b["direct_cost_usd"] + b["builtin_cost_usd"] + b["external_cost_usd"], 4)

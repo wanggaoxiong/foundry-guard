@@ -115,6 +115,14 @@ export interface TimeSeriesBucket {
   litellm_cost_usd?: number;
   newapi_cost_usd?: number;
   external_cost_usd: number;
+  uncached_input_tokens?: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  output_tokens?: number;
+  input_cost_usd?: number;
+  cache_read_cost_usd?: number;
+  cache_write_cost_usd?: number;
+  output_cost_usd?: number;
   total_calls: number;
   total_tokens: number;
   total_cost_usd: number;
@@ -499,6 +507,12 @@ export interface LiveTopologyData {
     window_tokens?: number;
     window_cost_usd?: number;
     active_paths?: string[];
+    active_models?: Array<{
+      model_name: string;
+      calls: number;
+      tokens: number;
+      cost_usd: number;
+    }>;
   }>;
   github_copilot_track: {
     enabled: boolean;

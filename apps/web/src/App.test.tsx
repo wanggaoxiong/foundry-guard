@@ -55,12 +55,14 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
     expect(topoSource).toContain("liveRefreshSig");
     expect(topoSource).toContain("sLive.azure_monitor_direct");
     expect(topoSource).toContain("active_paths");
+    expect(topoSource).toContain("active_models");
     expect(topoSource).toContain("LiteLLM 代理网关");
     expect(topoSource).toContain("NewAPI 渠道网关");
     expect(topoSource).not.toContain("GitHub Billing API 席位");
 
     const pulseSource = RAW_TSX_MODULES["./components/PulseAndStudioView.tsx"] || "";
     expect(pulseSource).toContain("pulse={pulse}");
+    expect(pulseSource).toContain("whitespace-nowrap");
 
     const guardrailsSource = RAW_TSX_MODULES["./components/LedgerAndGuardrailsView.tsx"] || "";
     expect(guardrailsSource).toContain("确认并归档");
@@ -82,6 +84,12 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
     const chartsSource = RAW_TSX_MODULES["./components/AnalyticsCharts.tsx"] || "";
     expect(chartsSource).toContain("context_cliff_tokens");
     expect(chartsSource).toContain("long_context_multiplier");
+    expect(chartsSource).toContain("四维拆解 (4D)");
+    expect(chartsSource).toContain("toggleSeriesKey");
+    expect(chartsSource).toContain("hiddenSeries");
+    expect(chartsSource).toContain("uncached_input_tokens");
+    expect(chartsSource).toContain("cache_read_tokens");
+    expect(chartsSource).toContain("cache_write_tokens");
 
     const settingsView = RAW_TSX_MODULES["./components/LocalAndSettingsView.tsx"] || "";
     expect(settingsView).toContain("唤起本机浏览器登录");

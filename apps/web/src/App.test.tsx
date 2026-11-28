@@ -93,5 +93,18 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
 
     const settingsView = RAW_TSX_MODULES["./components/LocalAndSettingsView.tsx"] || "";
     expect(settingsView).toContain("唤起本机浏览器登录");
+
+    const benchSource = RAW_TSX_MODULES["./components/BenchmarkArenaView.tsx"] || "";
+    expect(benchSource).toContain("resolvePresetCachePct");
+    expect(benchSource).toContain("realtime_voice");
+    expect(benchSource).not.toContain("Math.round(sp.cache_hit_ratio * 100)");
+
+    const accessSource = RAW_TSX_MODULES["./components/GatewaysAndAccessView.tsx"] || "";
+    expect(accessSource).toContain("overflow-hidden");
+    expect(accessSource).toContain("● Entra 免密");
+    expect(accessSource).not.toContain("● 当前生效：Entra 免密 (推荐)");
+    expect(accessSource).toContain("/migrate-auth");
+    expect(accessSource).toContain("/probe-connectivity");
+    expect(accessSource).toContain("drill_rollback");
   });
 });

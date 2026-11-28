@@ -329,6 +329,24 @@ class Database:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS auth_migration_runs (
+                    id TEXT PRIMARY KEY,
+                    resource_id TEXT NOT NULL,
+                    resource_name TEXT NOT NULL,
+                    from_mode TEXT NOT NULL,
+                    to_mode TEXT NOT NULL,
+                    execution_mode TEXT NOT NULL,
+                    probe_model TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    rolled_back INTEGER NOT NULL DEFAULT 0,
+                    pre_probe_json TEXT NOT NULL,
+                    post_probe_json TEXT NOT NULL,
+                    rollback_probe_json TEXT NOT NULL DEFAULT '{}',
+                    steps_json TEXT NOT NULL,
+                    remediation_cli TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS gateway_nodes (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,

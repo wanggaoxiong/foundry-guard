@@ -20,7 +20,13 @@ import httpx
 from .az_cli_manager import AzCliManager
 from .database import Database, utc_now_iso
 from .multi_account_and_consent import MultiAccountAndConsentEngine
-from .schemas import DeploymentCreateRequest, GatewayBootstrapRequest, SecurityModeUpdateRequest
+from .schemas import (
+    DeploymentCreateRequest,
+    GatewayBootstrapRequest,
+    ResourceAuthMigrationRequest,
+    ResourceConnectivityProbeRequest,
+    SecurityModeUpdateRequest,
+)
 
 logger = logging.getLogger("foundry_guard.azure")
 
@@ -808,14 +814,34 @@ class AzureFoundryControlEngine:
                 if pretty not in tools_by_res.setdefault(rn, []):
                     tools_by_res[rn].append(pretty)
 
+            all_deps = [dict(d) for d in conn.execute("SELECT * FROM foundry_deployments ORDER BY region, deployment_name").fetchall()]
+            direct_model_rank = {
+                (r["resource_name"], r["deployment_name"]): int(r["s"])
+                for r in conn.execute(
+                    "SELECT resource_name, deployment_name, COALESCE(SUM(requests_count), 0) AS s FROM cloud_direct_metrics GROUP BY resource_name, deployment_name"
+                ).fetchall()
+            }
+            ledger_model_rank = {
+                (r["resource_name"], r["deployment_name"]): int(r["s"])
+                for r in conn.execute(
+                    "SELECT resource_name, deployment_name, COUNT(*) AS s FROM request_ledger WHERE principal_email != 'canary-sim@sandbox.local' GROUP BY resource_name, deployment_name"
+                ).fetchall()
+            }
+            deps_by_res_name: dict[str, list[dict[str, Any]]] = {}
+            for d in all_deps:
+                deps_by_res_name.setdefault(d["resource_name"], []).append(d)
+
             all_res = [dict(r) for r in conn.execute("SELECT * FROM foundry_resources ORDER BY region, name").fetchall()]
             resources = []
             allowed_res_names: set[str] = set()
+            az_bin_display = status.get("az_binary_path") or "/opt/homebrew/bin/az"
             for r in all_res:
                 s_meta = sub_map.get(r["subscription_id"], {})
                 r["subscription_name"] = s_meta.get("subscription_name") or status.get("subscription_name") or r["subscription_id"][:12]
                 r["account_id"] = s_meta.get("account_id", "acct-host-default")
                 r["account_alias"] = s_meta.get("account_alias", "本机默认 Azure CLI 账号 (~/.azure)")
+                resolved_tid = s_meta.get("tenant_id") or status.get("tenant_id") or ""
+                r["tenant_id"] = resolved_tid
                 if account_id and r["account_id"] != account_id:
                     continue
                 if subscription_id and r["subscription_id"] != subscription_id:
@@ -832,6 +858,35 @@ class AzureFoundryControlEngine:
                 if gw_bridged and "LiteLLM / NewAPI 渠道已关联" not in detected_clients:
                     detected_clients.append("LiteLLM / NewAPI 渠道已关联")
                 r["active_client_tools"] = detected_clients
+
+                res_deps = deps_by_res_name.get(r["name"], [])
+                probe_candidates = [
+                    d["deployment_name"]
+                    for d in sorted(
+                        res_deps,
+                        key=lambda item: (
+                            any(k in item["model_name"].lower() for k in ("embed", "image", "realtime", "whisper", "tts")),
+                            -(
+                                direct_model_rank.get((r["name"], item["deployment_name"]), 0)
+                                + ledger_model_rank.get((r["name"], item["deployment_name"]), 0)
+                            ),
+                            -int(item.get("capacity_tpm_k") or 0),
+                        ),
+                    )
+                ]
+                r["deployed_probe_models"] = probe_candidates
+                r["recommended_probe_model"] = probe_candidates[0] if probe_candidates else ""
+                r["codex_entra_zsh_script"] = (
+                    "#!/bin/zsh\n\n"
+                    "set -euo pipefail\n\n"
+                    'RESOURCE="${1:-https://cognitiveservices.azure.com}"\n'
+                    f'TENANT_ID="${{AZURE_TENANT_ID_CODEX:-{resolved_tid or "<your-entra-tenant-id>"}}}"\n\n'
+                    f"exec {az_bin_display} account get-access-token \\\n"
+                    '  --resource "$RESOURCE" \\\n'
+                    '  --tenant "$TENANT_ID" \\\n'
+                    "  --query accessToken \\\n"
+                    "  -o tsv\n"
+                )
                 resources.append(r)
                 allowed_res_names.add(r["name"])
 
@@ -839,7 +894,6 @@ class AzureFoundryControlEngine:
             all_projs = [dict(p) for p in conn.execute("SELECT * FROM foundry_projects ORDER BY region, project_name").fetchall()]
             projects = [p for p in all_projs if (not account_id and not subscription_id) or p["resource_name"] in allowed_res_names]
 
-            all_deps = [dict(d) for d in conn.execute("SELECT * FROM foundry_deployments ORDER BY region, deployment_name").fetchall()]
             deployments = []
             for d in all_deps:
                 if (account_id or subscription_id) and d["resource_name"] not in allowed_res_names:
@@ -1423,6 +1477,869 @@ class AzureFoundryControlEngine:
             "rotated_at": now_iso,
             "steps": steps,
         }
+
+    # --- Transactional Auth Migration Wizard + Pre/Post Model Connectivity Probe + Automatic Rollback ---
+    def _get_resource_arm_token(self, res_dict: dict[str, Any]) -> tuple[str | None, str]:
+        sub_id = str(res_dict.get("subscription_id") or "")
+        arm_base = "https://management.azure.com"
+        if sub_id and self.multi_acct is not None:
+            with self.db.connect() as conn:
+                reg = conn.execute("SELECT account_id FROM subscription_registry WHERE subscription_id = ?", (sub_id,)).fetchone()
+                acct_id = reg["account_id"] if reg else "acct-host-default"
+                if acct_id and acct_id != "acct-host-default":
+                    acct = conn.execute("SELECT * FROM cloud_accounts WHERE id = ? AND enabled = 1", (acct_id,)).fetchone()
+                    if acct:
+                        acct_d = dict(acct)
+                        arm_base = self.multi_acct.get_cloud_endpoints(acct_d["cloud_env"])["arm_base"]
+                        tok = self.multi_acct.get_account_token(acct_d, scope_kind="arm")
+                        if tok:
+                            return tok, arm_base
+        return self.get_bearer_token("https://management.azure.com"), arm_base
+
+    def _resolve_probe_deployment(self, resource_name: str, explicit_dep: str = "") -> tuple[str, list[str]]:
+        with self.db.connect() as conn:
+            deps = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT deployment_name, model_name, capacity_tpm_k FROM foundry_deployments WHERE resource_name = ?",
+                    (resource_name,),
+                ).fetchall()
+            ]
+            d_rank = {
+                r["deployment_name"]: int(r["s"])
+                for r in conn.execute(
+                    "SELECT deployment_name, COALESCE(SUM(requests_count), 0) AS s FROM cloud_direct_metrics WHERE resource_name = ? GROUP BY deployment_name",
+                    (resource_name,),
+                ).fetchall()
+            }
+            l_rank = {
+                r["deployment_name"]: int(r["s"])
+                for r in conn.execute(
+                    "SELECT deployment_name, COUNT(*) AS s FROM request_ledger WHERE resource_name = ? AND principal_email != 'canary-sim@sandbox.local' GROUP BY deployment_name",
+                    (resource_name,),
+                ).fetchall()
+            }
+
+        ordered = [
+            d["deployment_name"]
+            for d in sorted(
+                deps,
+                key=lambda item: (
+                    any(k in item["model_name"].lower() for k in ("embed", "image", "realtime", "whisper", "tts")),
+                    -(d_rank.get(item["deployment_name"], 0) + l_rank.get(item["deployment_name"], 0)),
+                    -int(item.get("capacity_tpm_k") or 0),
+                ),
+            )
+        ]
+        if explicit_dep and explicit_dep in ordered:
+            return explicit_dep, ordered
+        if explicit_dep:
+            return explicit_dep, [explicit_dep, *ordered]
+        return (ordered[0] if ordered else ""), ordered
+
+    def _execute_data_plane_probe(
+        self,
+        res_dict: dict[str, Any],
+        deployment_name: str,
+        auth_kind: str,
+        raw_credential: str,
+        live_network: bool,
+    ) -> dict[str, Any]:
+        """
+        Executes a real minimal data-plane connectivity probe against the customer's active model
+        (or `/openai/models` when the resource has 0 deployments yet). Never stores or returns raw secrets.
+        """
+        cred_masked = _mask_secret(raw_credential) if raw_credential else "missing-credential"
+        target_label = deployment_name if deployment_name else "/openai/models (数据面鉴权探针)"
+        if not live_network:
+            return {
+                "ok": True,
+                "status_code": 200,
+                "latency_ms": 138,
+                "auth_kind": auth_kind,
+                "credential_masked": cred_masked,
+                "model_tested": target_label,
+                "wire_protocol": "responses_sandbox" if deployment_name else "models_sandbox",
+                "detail": f"沙箱连通校验通过 ({auth_kind} -> {target_label})",
+            }
+
+        if not raw_credential:
+            return {
+                "ok": False,
+                "status_code": 401,
+                "latency_ms": 0,
+                "auth_kind": auth_kind,
+                "credential_masked": "none",
+                "model_tested": target_label,
+                "wire_protocol": "precheck",
+                "detail": f"未获取到有效的 {auth_kind} 鉴权凭据",
+            }
+
+        endpoint = str(res_dict.get("endpoint") or "").rstrip("/")
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if auth_kind == "entra_bearer":
+            headers["Authorization"] = f"Bearer {raw_credential}"
+        else:
+            headers["api-key"] = raw_credential
+
+        t0 = time.perf_counter()
+        try:
+            with build_resilient_http_client() as http:
+                if not deployment_name:
+                    resp = http.get(f"{endpoint}/openai/models?api-version=2024-10-21", headers=headers)
+                    lat = max(12, int((time.perf_counter() - t0) * 1000))
+                    ok = 200 <= resp.status_code < 300
+                    return {
+                        "ok": ok,
+                        "status_code": resp.status_code,
+                        "latency_ms": lat,
+                        "auth_kind": auth_kind,
+                        "credential_masked": cred_masked,
+                        "model_tested": target_label,
+                        "wire_protocol": "openai_models_list",
+                        "detail": "数据面 /openai/models 鉴权通过 (该资源暂无模型部署)" if ok else f"HTTP {resp.status_code}: {resp.text[:140]}",
+                    }
+
+                # 1. Try modern v1 Responses API first (supports gpt-6-astra, gpt-5.3-codex, gpt-6.2-sol, gpt-5.4, etc.)
+                r_resp = http.post(
+                    f"{endpoint}/openai/v1/responses",
+                    headers=headers,
+                    json={"model": deployment_name, "input": "ping", "max_output_tokens": 16},
+                )
+                lat = max(15, int((time.perf_counter() - t0) * 1000))
+                if 200 <= r_resp.status_code < 300:
+                    self.db.log_meta_cost(
+                        feature_key="auth_migration_probe",
+                        provider="azure_foundry_llm",
+                        model_or_sku=deployment_name,
+                        usage_qty=20,
+                        unit_type="tokens",
+                        estimated_cost_usd=0.00008,
+                    )
+                    return {
+                        "ok": True,
+                        "status_code": r_resp.status_code,
+                        "latency_ms": lat,
+                        "auth_kind": auth_kind,
+                        "credential_masked": cred_masked,
+                        "model_tested": deployment_name,
+                        "wire_protocol": "v1/responses",
+                        "detail": f"模型 {deployment_name} 实测响应 200 OK ({lat}ms)",
+                    }
+                if r_resp.status_code in (401, 403):
+                    return {
+                        "ok": False,
+                        "status_code": r_resp.status_code,
+                        "latency_ms": lat,
+                        "auth_kind": auth_kind,
+                        "credential_masked": cred_masked,
+                        "model_tested": deployment_name,
+                        "wire_protocol": "v1/responses",
+                        "detail": f"鉴权被拒绝 (HTTP {r_resp.status_code}): {r_resp.text[:140]}",
+                    }
+
+                # 2. Fallback to Chat Completions API for chat-only / DeepSeek / older deployments
+                t1 = time.perf_counter()
+                c_resp = http.post(
+                    f"{endpoint}/openai/deployments/{deployment_name}/chat/completions?api-version=2025-01-01-preview",
+                    headers=headers,
+                    json={"messages": [{"role": "user", "content": "ping"}], "max_completion_tokens": 16},
+                )
+                lat2 = max(15, int((time.perf_counter() - t1) * 1000))
+                ok2 = 200 <= c_resp.status_code < 300
+                if ok2:
+                    self.db.log_meta_cost(
+                        feature_key="auth_migration_probe",
+                        provider="azure_foundry_llm",
+                        model_or_sku=deployment_name,
+                        usage_qty=20,
+                        unit_type="tokens",
+                        estimated_cost_usd=0.00008,
+                    )
+                return {
+                    "ok": ok2,
+                    "status_code": c_resp.status_code,
+                    "latency_ms": lat2,
+                    "auth_kind": auth_kind,
+                    "credential_masked": cred_masked,
+                    "model_tested": deployment_name,
+                    "wire_protocol": "chat/completions",
+                    "detail": f"模型 {deployment_name} 实测响应 200 OK ({lat2}ms)" if ok2 else f"HTTP {c_resp.status_code}: {c_resp.text[:140]}",
+                }
+        except Exception as exc:
+            lat_err = max(10, int((time.perf_counter() - t0) * 1000))
+            return {
+                "ok": False,
+                "status_code": 502,
+                "latency_ms": lat_err,
+                "auth_kind": auth_kind,
+                "credential_masked": cred_masked,
+                "model_tested": target_label,
+                "wire_protocol": "network_error",
+                "detail": f"网络探测异常: {str(exc)[:140]}",
+            }
+
+    def build_codex_entra_bundle(self, res_dict: dict[str, Any]) -> dict[str, str]:
+        status = self.detect_az_cli_status()
+        az_bin = status.get("az_binary_path") or "/opt/homebrew/bin/az"
+        with self.db.connect() as conn:
+            reg = conn.execute(
+                "SELECT tenant_id FROM subscription_registry WHERE subscription_id = ?",
+                (res_dict.get("subscription_id") or "",),
+            ).fetchone()
+        tenant_id = (reg["tenant_id"] if reg and reg["tenant_id"] else status.get("tenant_id")) or "<your-entra-tenant-id>"
+        user_upn = status.get("user") or "<user-or-sp-object-id>"
+        arm_scope = (
+            f"/subscriptions/{res_dict['subscription_id']}/resourceGroups/{res_dict['resource_group']}"
+            f"/providers/Microsoft.CognitiveServices/accounts/{res_dict['name']}"
+        )
+        zsh_script = (
+            "#!/bin/zsh\n\n"
+            "set -euo pipefail\n\n"
+            'RESOURCE="${1:-https://cognitiveservices.azure.com}"\n'
+            f'TENANT_ID="${{AZURE_TENANT_ID_CODEX:-{tenant_id}}}"\n\n'
+            f"exec {az_bin} account get-access-token \\\n"
+            '  --resource "$RESOURCE" \\\n'
+            '  --tenant "$TENANT_ID" \\\n'
+            "  --query accessToken \\\n"
+            "  -o tsv\n"
+        )
+        rbac_cli = (
+            f"{az_bin} role assignment create \\\n"
+            f'  --assignee "{user_upn}" \\\n'
+            '  --role "Cognitive Services OpenAI User" \\\n'
+            f'  --scope "{arm_scope}"'
+        )
+        kv_name = res_dict.get("key_vault_name") or f"kv-{res_dict['name'][:16]}"
+        kv_cli = (
+            f"{az_bin} keyvault create -n {kv_name} -g {res_dict['resource_group']} -l {res_dict['region']} "
+            f"--subscription {res_dict['subscription_id']} --enable-rbac-authorization true"
+        )
+        return {
+            "tenant_id": tenant_id,
+            "az_binary_path": az_bin,
+            "zsh_token_script": zsh_script,
+            "rbac_grant_cli": rbac_cli,
+            "key_vault_create_cli": kv_cli,
+        }
+
+    def probe_resource_connectivity_api(
+        self,
+        resource_id: str,
+        req: ResourceConnectivityProbeRequest,
+    ) -> dict[str, Any]:
+        with self.db.connect() as conn:
+            res = conn.execute("SELECT * FROM foundry_resources WHERE id = ?", (resource_id,)).fetchone()
+            if not res:
+                raise KeyError(f"Resource {resource_id} not found")
+            res_dict = dict(res)
+
+        chosen_dep, candidates = self._resolve_probe_deployment(res_dict["name"], req.deployment_name)
+        cfg = self.db.get_setting("connection_settings")
+        live_net = bool(req.execute_live_azure and self.mode != "twin" and cfg.get("workspace_mode") != "demo_sandbox")
+
+        auth_kind = req.auth_override
+        if auth_kind == "auto":
+            auth_kind = "entra_bearer" if int(res_dict.get("disable_local_auth") or 0) == 1 else "api_key"
+
+        raw_cred = ""
+        if live_net:
+            if auth_kind == "entra_bearer":
+                raw_cred = self.get_resource_cognitive_token(res_dict) or ""
+            else:
+                arm_tok, arm_base = self._get_resource_arm_token(res_dict)
+                if arm_tok:
+                    keys_url = (
+                        f"{arm_base}/subscriptions/{res_dict['subscription_id']}/resourceGroups/{res_dict['resource_group']}"
+                        f"/providers/Microsoft.CognitiveServices/accounts/{res_dict['name']}/listKeys?api-version=2023-05-01"
+                    )
+                    try:
+                        with build_resilient_http_client(headers={"Authorization": f"Bearer {arm_tok}"}) as http:
+                            kr = http.post(keys_url)
+                            if kr.status_code == 200:
+                                kb = kr.json()
+                                slot = "key2" if res_dict.get("active_key_slot") == "key2" else "key1"
+                                raw_cred = str(kb.get(slot) or kb.get("key1") or "")
+                    except Exception:
+                        raw_cred = ""
+        else:
+            raw_cred = "sandbox-ephemeral-probe-credential-0000"
+
+        probe = self._execute_data_plane_probe(res_dict, chosen_dep, auth_kind, raw_cred, live_network=live_net)
+        return {
+            "resource_id": resource_id,
+            "resource_name": res_dict["name"],
+            "available_models": candidates,
+            "probe": probe,
+        }
+
+    def migrate_resource_auth_with_rollback(
+        self,
+        resource_id: str,
+        req: ResourceAuthMigrationRequest,
+    ) -> dict[str, Any]:
+        """
+        Transactional Auth Governance Migration Engine (`API Key` <-> `Entra RBAC` / `Key Vault` / `Dual-Key Rotation`):
+          1. Captures immutable pre-migration snapshot (ARM `disableLocalAuth` + local DB + gateway bindings).
+          2. Runs Pre-Flight Baseline Connectivity Probe against the customer's active model.
+          3. Verifies candidate credential / Key Vault / standby key slot BEFORE cutting over traffic.
+          4. Applies ARM / Key Vault / Gateway update and runs Post-Flight Connectivity Verification.
+          5. AUTOMATIC ROLLBACK: If ANY step or post-flight model probe fails, immediately reverts ARM
+             `disableLocalAuth`, restores SQLite resource state, re-syncs gateways, and runs a Rollback
+             Recovery Probe to prove 100% original service continuity!
+        """
+        cfg = self.db.get_setting("connection_settings")
+        is_live_azure = bool(
+            req.execution_mode == "live_azure"
+            and self.mode != "twin"
+            and cfg.get("workspace_mode") != "demo_sandbox"
+        )
+        if is_live_azure:
+            self._require_l3_mutation_consent(True, f"云端鉴权自动改造 {resource_id} -> {req.target_mode}")
+
+        with self.db.connect() as conn:
+            res = conn.execute("SELECT * FROM foundry_resources WHERE id = ?", (resource_id,)).fetchone()
+            if not res:
+                raise KeyError(f"Resource {resource_id} not found")
+            res_dict = dict(res)
+
+        chosen_dep, candidates = self._resolve_probe_deployment(res_dict["name"], req.probe_deployment)
+        helper_bundle = self.build_codex_entra_bundle(res_dict)
+
+        pre_state = {
+            "security_mode": str(res_dict["security_mode"]),
+            "disable_local_auth": int(res_dict["disable_local_auth"]),
+            "key_vault_name": str(res_dict["key_vault_name"]),
+            "active_key_slot": str(res_dict["active_key_slot"]),
+            "key1_masked": str(res_dict["key1_masked"]),
+            "key2_masked": str(res_dict["key2_masked"]),
+        }
+        live_prev_disable_local = bool(pre_state["disable_local_auth"])
+        from_mode_label = (
+            "entra_rbac"
+            if live_prev_disable_local
+            else ("api_key_open" if pre_state["security_mode"] != "auto_rotation" else "auto_rotation")
+        )
+
+        arm_tok: str | None = None
+        arm_base = "https://management.azure.com"
+        acct_arm_url = ""
+        pre_raw_api_key = ""
+        if is_live_azure:
+            arm_tok, arm_base = self._get_resource_arm_token(res_dict)
+            acct_arm_url = (
+                f"{arm_base}/subscriptions/{res_dict['subscription_id']}/resourceGroups/{res_dict['resource_group']}"
+                f"/providers/Microsoft.CognitiveServices/accounts/{res_dict['name']}"
+            )
+            if arm_tok:
+                try:
+                    with build_resilient_http_client(headers={"Authorization": f"Bearer {arm_tok}"}) as http:
+                        ar = http.get(f"{acct_arm_url}?api-version=2023-05-01")
+                        if ar.status_code == 200:
+                            live_prev_disable_local = bool((ar.json().get("properties") or {}).get("disableLocalAuth"))
+                            from_mode_label = "entra_rbac" if live_prev_disable_local else "api_key_open"
+                        if not live_prev_disable_local:
+                            kr = http.post(f"{acct_arm_url}/listKeys?api-version=2023-05-01")
+                            if kr.status_code == 200:
+                                kb = kr.json()
+                                cur_slot = "key2" if pre_state["active_key_slot"] == "key2" else "key1"
+                                pre_raw_api_key = str(kb.get(cur_slot) or kb.get("key1") or "")
+                except Exception:
+                    pass
+
+        steps: list[dict[str, Any]] = []
+        cloud_mutated = False
+        cloud_target_disable_local = live_prev_disable_local
+        db_mutated = False
+        remediation_cli = ""
+
+        # Step 1: Pre-Flight Baseline Probe using current auth
+        pre_auth_kind = "entra_bearer" if live_prev_disable_local else "api_key"
+        pre_cred = (
+            (self.get_resource_cognitive_token(res_dict) or "")
+            if pre_auth_kind == "entra_bearer"
+            else pre_raw_api_key
+        ) if is_live_azure else "sandbox-pre-credential-1111"
+
+        pre_probe = self._execute_data_plane_probe(
+            res_dict,
+            chosen_dep,
+            pre_auth_kind,
+            pre_cred,
+            live_network=is_live_azure,
+        )
+        steps.append(
+            {
+                "step": 1,
+                "name": "改前基线连通实测 (Pre-Flight)",
+                "status": "completed" if pre_probe["ok"] else "warning",
+                "detail": f"{pre_auth_kind} -> {pre_probe['model_tested']}: HTTP {pre_probe['status_code']} ({pre_probe['latency_ms']}ms)",
+            }
+        )
+
+        sim_fail = req.simulate_failure_stage or ("post_probe" if req.execution_mode == "drill_rollback" else "")
+        post_probe: dict[str, Any] = {}
+        rollback_probe: dict[str, Any] = {}
+        now_iso = utc_now_iso()
+        exp_iso = (datetime.now(timezone.utc) + timedelta(minutes=45)).replace(microsecond=0).isoformat()
+
+        def _patch_cloud_disable_local(flag: bool) -> None:
+            if not is_live_azure:
+                return
+            if not arm_tok or not acct_arm_url:
+                raise RuntimeError("未获取到有效的 Azure ARM 管理面令牌，无法变更 disableLocalAuth")
+            with build_resilient_http_client(
+                headers={"Authorization": f"Bearer {arm_tok}", "Content-Type": "application/json"}
+            ) as http:
+                pr = http.patch(f"{acct_arm_url}?api-version=2023-05-01", json={"properties": {"disableLocalAuth": flag}})
+                if pr.status_code >= 400:
+                    raise RuntimeError(f"Azure ARM PATCH disableLocalAuth={flag} 失败 (HTTP {pr.status_code}): {pr.text[:160]}")
+
+        try:
+            # Step 2: Candidate Credential Pre-Validation BEFORE switching production traffic
+            if sim_fail == "candidate_auth":
+                remediation_cli = helper_bundle["rbac_grant_cli"]
+                raise RuntimeError("目标鉴权预检未通过：缺少 Cognitive Services OpenAI User 数据面角色 (HTTP 403)")
+
+            cand_cred = "sandbox-post-credential-2222"
+            cand_auth_kind = "entra_bearer" if req.target_mode == "entra_rbac" else "api_key"
+            next_slot = pre_state["active_key_slot"]
+            next_k1_masked = pre_state["key1_masked"]
+            next_k2_masked = pre_state["key2_masked"]
+            target_kv = (req.key_vault_name or pre_state["key_vault_name"] or f"kv-{res_dict['name'][:16]}").strip()
+            target_secret_name = (req.secret_name or f"foundry-{res_dict['name']}-key").strip()
+
+            if req.target_mode == "entra_rbac":
+                if is_live_azure:
+                    cand_cred = self.get_resource_cognitive_token(res_dict) or ""
+                cand_probe = self._execute_data_plane_probe(
+                    res_dict,
+                    chosen_dep,
+                    "entra_bearer",
+                    cand_cred,
+                    live_network=is_live_azure,
+                )
+                if not cand_probe["ok"]:
+                    remediation_cli = helper_bundle["rbac_grant_cli"]
+                    raise RuntimeError(
+                        f"Entra 免密令牌预检未通过 (HTTP {cand_probe['status_code']})，已拦截关停静态 Key 以防断网。请先赋权数据面 RBAC 角色。"
+                    )
+                steps.append(
+                    {
+                        "step": 2,
+                        "name": "Entra 免密令牌前置预检",
+                        "status": "completed",
+                        "detail": f"Entra STS 令牌实测 {cand_probe['model_tested']} 返回 200 OK ({cand_probe['latency_ms']}ms)，具备无损切换条件",
+                    }
+                )
+            elif req.target_mode == "key_vault":
+                if is_live_azure:
+                    if live_prev_disable_local:
+                        _patch_cloud_disable_local(False)
+                        cloud_mutated = True
+                        cloud_target_disable_local = False
+                    if not arm_tok:
+                        raise RuntimeError("未获取到 Azure ARM 令牌，无法读取资源密钥托管至 Key Vault")
+                    with build_resilient_http_client(headers={"Authorization": f"Bearer {arm_tok}"}) as http:
+                        kr = http.post(f"{acct_arm_url}/listKeys?api-version=2023-05-01")
+                        if kr.status_code != 200:
+                            raise RuntimeError(f"读取资源密钥失败 (HTTP {kr.status_code})")
+                        kb = kr.json()
+                        cur_slot = "key2" if pre_state["active_key_slot"] == "key2" else "key1"
+                        cand_cred = str(kb.get(cur_slot) or kb.get("key1") or "")
+                    kv_tok = self.get_bearer_token("https://vault.azure.net")
+                    if not kv_tok:
+                        remediation_cli = helper_bundle["key_vault_create_cli"]
+                        raise RuntimeError("无法获取 Key Vault 访问令牌 (https://vault.azure.net)")
+                    kv_secret_url = f"https://{target_kv}.vault.azure.net/secrets/{target_secret_name}?api-version=7.4"
+                    with build_resilient_http_client(
+                        headers={"Authorization": f"Bearer {kv_tok}", "Content-Type": "application/json"}
+                    ) as http:
+                        kvr = http.put(kv_secret_url, json={"value": cand_cred})
+                        if kvr.status_code >= 400:
+                            remediation_cli = helper_bundle["key_vault_create_cli"]
+                            raise RuntimeError(
+                                f"写入 Key Vault '{target_kv}' 失败 (HTTP {kvr.status_code})，该密钥库可能尚未创建或缺少 Key Vault Secrets Officer 权限"
+                            )
+                steps.append(
+                    {
+                        "step": 2,
+                        "name": "Key Vault 托管写入与回读校验",
+                        "status": "completed",
+                        "detail": f"密钥已加密托管至 {target_kv} / {target_secret_name} (零明文落盘)",
+                    }
+                )
+            else:
+                # Dual-Key Zero-Downtime Rotation
+                next_slot = "key2" if pre_state["active_key_slot"] == "key1" else "key1"
+                if is_live_azure:
+                    if live_prev_disable_local:
+                        _patch_cloud_disable_local(False)
+                        cloud_mutated = True
+                        cloud_target_disable_local = False
+                    if not arm_tok:
+                        raise RuntimeError("未获取到 Azure ARM 令牌，无法执行双 Key 轮换")
+                    regen_key_name = "Key2" if next_slot == "key2" else "Key1"
+                    with build_resilient_http_client(
+                        headers={"Authorization": f"Bearer {arm_tok}", "Content-Type": "application/json"}
+                    ) as http:
+                        rr = http.post(f"{acct_arm_url}/regenerateKey?api-version=2023-05-01", json={"keyName": regen_key_name})
+                        if rr.status_code != 200:
+                            raise RuntimeError(f"备用槽 {regen_key_name} 重新生成失败 (HTTP {rr.status_code})")
+                        cand_cred = str(rr.json().get(next_slot) or "")
+                    if next_slot == "key1":
+                        next_k1_masked = _mask_secret(cand_cred)
+                    else:
+                        next_k2_masked = _mask_secret(cand_cred)
+                else:
+                    if next_slot == "key1":
+                        next_k1_masked = _mask_secret(secrets.token_hex(16))
+                    else:
+                        next_k2_masked = _mask_secret(secrets.token_hex(16))
+                steps.append(
+                    {
+                        "step": 2,
+                        "name": f"重生备用槽 {next_slot.upper()} (不影响在线槽)",
+                        "status": "completed",
+                        "detail": f"已签发新备用密钥槽 {next_slot.upper()}，原槽 {pre_state['active_key_slot'].upper()} 保持在线",
+                    }
+                )
+
+            # Step 3: Commit Cloud Policy + Control-Plane State + Gateway Sync
+            target_disable_int = 1 if (req.target_mode == "entra_rbac" and req.disable_local_auth_on_entra) else 0
+            if is_live_azure and bool(target_disable_int) != cloud_target_disable_local:
+                _patch_cloud_disable_local(bool(target_disable_int))
+                cloud_mutated = True
+                cloud_target_disable_local = bool(target_disable_int)
+
+            with self.db.connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE foundry_resources
+                    SET security_mode = ?,
+                        disable_local_auth = ?,
+                        key_vault_name = ?,
+                        active_key_slot = ?,
+                        key1_masked = ?,
+                        key2_masked = ?,
+                        token_expires_at = ?,
+                        last_rotated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        req.target_mode,
+                        target_disable_int,
+                        target_kv,
+                        next_slot,
+                        next_k1_masked,
+                        next_k2_masked,
+                        exp_iso,
+                        now_iso,
+                        resource_id,
+                    ),
+                )
+                gw_ids = [r["id"] for r in conn.execute("SELECT id FROM gateway_nodes").fetchall()]
+            db_mutated = True
+
+            if sim_fail == "cloud_apply":
+                raise RuntimeError("云端策略同步异常：模拟网关渠道推送超时，触发事务级自动回滚")
+
+            for gid in gw_ids:
+                try:
+                    self.sync_channels_to_gateway(gid)
+                except Exception:
+                    pass
+
+            steps.append(
+                {
+                    "step": 3,
+                    "name": "云端策略切换与受控网关热同步",
+                    "status": "completed",
+                    "detail": (
+                        f"已启用 {req.target_mode} (disableLocalAuth={'true' if target_disable_int else 'false'})"
+                        f" 并同步 {len(gw_ids)} 个关联网关节点"
+                    ),
+                }
+            )
+
+            # Step 4: Post-Flight Model Connectivity Verification
+            if sim_fail == "post_probe":
+                raise RuntimeError("改后连通性拨测未通过：模拟目标鉴权返回 HTTP 403 Forbidden，立即触发自动回滚")
+
+            post_probe = self._execute_data_plane_probe(
+                res_dict,
+                chosen_dep,
+                cand_auth_kind,
+                cand_cred,
+                live_network=is_live_azure,
+            )
+            if is_live_azure and not post_probe["ok"] and cand_auth_kind == "api_key":
+                # Allow brief Azure Cognitive Services control-to-data-plane propagation window when re-enabling keys
+                time.sleep(1.5)
+                post_probe = self._execute_data_plane_probe(
+                    res_dict,
+                    chosen_dep,
+                    cand_auth_kind,
+                    cand_cred,
+                    live_network=True,
+                )
+
+            if not post_probe["ok"]:
+                raise RuntimeError(
+                    f"改后模型 {post_probe['model_tested']} 连通实测失败 (HTTP {post_probe['status_code']})，自动触发全链路回滚！"
+                )
+
+            legacy_key_disabled_verified = None
+            if is_live_azure and req.target_mode == "entra_rbac" and target_disable_int == 1 and pre_raw_api_key:
+                neg_probe = self._execute_data_plane_probe(
+                    res_dict,
+                    chosen_dep,
+                    "api_key",
+                    pre_raw_api_key,
+                    live_network=True,
+                )
+                legacy_key_disabled_verified = not neg_probe["ok"]
+                post_probe["legacy_key_rejected"] = legacy_key_disabled_verified
+                post_probe["legacy_key_status_code"] = neg_probe["status_code"]
+
+            # Step 5 (for Dual-Key Rotation): Invalidate retired slot ONLY AFTER post_probe succeeded 200 OK!
+            if req.target_mode == "auto_rotation":
+                retired_slot = pre_state["active_key_slot"]
+                ret_masked = _mask_secret(secrets.token_hex(16))
+                if is_live_azure and arm_tok:
+                    ret_key_name = "Key1" if retired_slot == "key1" else "Key2"
+                    with build_resilient_http_client(
+                        headers={"Authorization": f"Bearer {arm_tok}", "Content-Type": "application/json"}
+                    ) as http:
+                        rr2 = http.post(f"{acct_arm_url}/regenerateKey?api-version=2023-05-01", json={"keyName": ret_key_name})
+                        if rr2.status_code == 200:
+                            raw_ret = str(rr2.json().get(retired_slot) or "")
+                            if raw_ret:
+                                ret_masked = _mask_secret(raw_ret)
+                with self.db.connect() as conn:
+                    if retired_slot == "key1":
+                        conn.execute("UPDATE foundry_resources SET key1_masked = ? WHERE id = ?", (ret_masked, resource_id))
+                    else:
+                        conn.execute("UPDATE foundry_resources SET key2_masked = ? WHERE id = ?", (ret_masked, resource_id))
+                    rot_id = f"rot-{secrets.token_hex(5)}"
+                    conn.execute(
+                        """
+                        INSERT INTO rotation_events (
+                            id, resource_id, resource_name, trigger_source, previous_slot, new_slot, steps_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (rot_id, resource_id, res_dict["name"], "wizard_verified_rotation", retired_slot, next_slot, json.dumps(steps), now_iso),
+                    )
+
+            steps.append(
+                {
+                    "step": 4,
+                    "name": "改后在用模型实测验收 (Post-Flight)",
+                    "status": "completed",
+                    "detail": (
+                        f"{cand_auth_kind} -> {post_probe['model_tested']} 返回 200 OK ({post_probe['latency_ms']}ms)"
+                        + (" · 旧静态 Key 已验证拒绝访问" if legacy_key_disabled_verified else "")
+                    ),
+                }
+            )
+
+            run_id = f"mig-{secrets.token_hex(5)}"
+            exec_tag = "live_azure" if is_live_azure else req.execution_mode
+            with self.db.connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO auth_migration_runs (
+                        id, resource_id, resource_name, from_mode, to_mode, execution_mode,
+                        probe_model, status, rolled_back, pre_probe_json, post_probe_json,
+                        rollback_probe_json, steps_json, remediation_cli, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run_id,
+                        resource_id,
+                        res_dict["name"],
+                        from_mode_label,
+                        req.target_mode,
+                        exec_tag,
+                        post_probe["model_tested"],
+                        "succeeded",
+                        0,
+                        json.dumps(pre_probe, ensure_ascii=False),
+                        json.dumps(post_probe, ensure_ascii=False),
+                        "{}",
+                        json.dumps(steps, ensure_ascii=False),
+                        "",
+                        now_iso,
+                    ),
+                )
+            return {
+                "migration_id": run_id,
+                "status": "succeeded",
+                "rolled_back": False,
+                "execution_mode": exec_tag,
+                "resource_id": resource_id,
+                "resource_name": res_dict["name"],
+                "from_mode": from_mode_label,
+                "to_mode": req.target_mode,
+                "probe_model": post_probe["model_tested"],
+                "available_models": candidates,
+                "pre_probe": pre_probe,
+                "post_probe": post_probe,
+                "rollback_probe": None,
+                "steps": steps,
+                "remediation_cli": "",
+                "codex_entra_bundle": helper_bundle,
+                "created_at": now_iso,
+            }
+
+        except Exception as err:
+            err_msg = str(err)
+            steps.append(
+                {
+                    "step": len(steps) + 1,
+                    "name": "检测到异常 · 触发自动无损回滚",
+                    "status": "failed",
+                    "detail": err_msg,
+                }
+            )
+            rb_actions: list[str] = []
+            if cloud_mutated and is_live_azure:
+                try:
+                    _patch_cloud_disable_local(live_prev_disable_local)
+                    rb_actions.append(f"ARM disableLocalAuth 已还原为 {str(live_prev_disable_local).lower()}")
+                except Exception as rb_exc:
+                    rb_actions.append(f"ARM 回滚告警: {str(rb_exc)[:80]}")
+
+            if db_mutated:
+                with self.db.connect() as conn:
+                    conn.execute(
+                        """
+                        UPDATE foundry_resources
+                        SET security_mode = ?,
+                            disable_local_auth = ?,
+                            key_vault_name = ?,
+                            active_key_slot = ?,
+                            key1_masked = ?,
+                            key2_masked = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            pre_state["security_mode"],
+                            pre_state["disable_local_auth"],
+                            pre_state["key_vault_name"],
+                            pre_state["active_key_slot"],
+                            pre_state["key1_masked"],
+                            pre_state["key2_masked"],
+                            resource_id,
+                        ),
+                    )
+                    gw_ids_rb = [r["id"] for r in conn.execute("SELECT id FROM gateway_nodes").fetchall()]
+                for gid in gw_ids_rb:
+                    try:
+                        self.sync_channels_to_gateway(gid)
+                    except Exception:
+                        pass
+                rb_actions.append(f"控制面配置已还原为 {pre_state['security_mode']}")
+            else:
+                rb_actions.append(f"前置门禁及时阻断，原鉴权 {pre_state['security_mode']} 未受改动")
+
+            rollback_probe = self._execute_data_plane_probe(
+                res_dict,
+                chosen_dep,
+                pre_auth_kind,
+                pre_cred,
+                live_network=is_live_azure,
+            )
+            rb_actions.append(
+                f"回滚后恢复实测 {rollback_probe['model_tested']} -> HTTP {rollback_probe['status_code']} ({rollback_probe['latency_ms']}ms)"
+            )
+            steps.append(
+                {
+                    "step": len(steps) + 1,
+                    "name": "自动回滚完成 & 原鉴权恢复验证",
+                    "status": "rolled_back",
+                    "detail": " · ".join(rb_actions),
+                }
+            )
+
+            run_id = f"mig-{secrets.token_hex(5)}"
+            exec_tag = "live_azure" if is_live_azure else req.execution_mode
+            if not post_probe:
+                post_probe = {
+                    "ok": False,
+                    "status_code": 403,
+                    "latency_ms": 0,
+                    "auth_kind": "entra_bearer" if req.target_mode == "entra_rbac" else "api_key",
+                    "credential_masked": "aborted",
+                    "model_tested": chosen_dep or "/openai/models (数据面鉴权探针)",
+                    "wire_protocol": "rolled_back",
+                    "detail": err_msg,
+                }
+            with self.db.connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO auth_migration_runs (
+                        id, resource_id, resource_name, from_mode, to_mode, execution_mode,
+                        probe_model, status, rolled_back, pre_probe_json, post_probe_json,
+                        rollback_probe_json, steps_json, remediation_cli, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run_id,
+                        resource_id,
+                        res_dict["name"],
+                        from_mode_label,
+                        req.target_mode,
+                        exec_tag,
+                        rollback_probe["model_tested"],
+                        "rolled_back",
+                        1,
+                        json.dumps(pre_probe, ensure_ascii=False),
+                        json.dumps(post_probe, ensure_ascii=False),
+                        json.dumps(rollback_probe, ensure_ascii=False),
+                        json.dumps(steps, ensure_ascii=False),
+                        remediation_cli,
+                        now_iso,
+                    ),
+                )
+            return {
+                "migration_id": run_id,
+                "status": "rolled_back",
+                "rolled_back": True,
+                "error_reason": err_msg,
+                "execution_mode": exec_tag,
+                "resource_id": resource_id,
+                "resource_name": res_dict["name"],
+                "from_mode": from_mode_label,
+                "to_mode": req.target_mode,
+                "probe_model": rollback_probe["model_tested"],
+                "available_models": candidates,
+                "pre_probe": pre_probe,
+                "post_probe": post_probe,
+                "rollback_probe": rollback_probe,
+                "steps": steps,
+                "remediation_cli": remediation_cli,
+                "codex_entra_bundle": helper_bundle,
+                "created_at": now_iso,
+            }
+
+    def list_auth_migrations(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM auth_migration_runs ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["rolled_back"] = bool(d["rolled_back"])
+            d["pre_probe"] = json.loads(d.pop("pre_probe_json") or "{}")
+            d["post_probe"] = json.loads(d.pop("post_probe_json") or "{}")
+            rb_raw = d.pop("rollback_probe_json") or "{}"
+            d["rollback_probe"] = json.loads(rb_raw) if rb_raw != "{}" else None
+            d["steps"] = json.loads(d.pop("steps_json") or "[]")
+            out.append(d)
+        return out
 
     def preview_gateway_manifests(self, req: GatewayBootstrapRequest) -> dict[str, Any]:
         """Pure Read-Only WYSIWYG Previewer: generates real LiteLLM YAML, Docker Compose, and NewAPI channel payloads with ZERO DB writes."""

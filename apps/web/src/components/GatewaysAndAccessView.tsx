@@ -16,7 +16,14 @@ import {
   X,
 } from "lucide-react";
 import { apiFetch, copyTextSafely, formatUsd } from "../lib/api";
-import type { FoundryResource, Principal, SecurityMode, Watermark } from "../types/api";
+import type {
+  AuthMigrationReceipt,
+  ConnectivityProbeResult,
+  FoundryResource,
+  Principal,
+  SecurityMode,
+  Watermark,
+} from "../types/api";
 import { ActionButton, HelpTip, MaskedSecretInput, ModuleGuideBanner, UndoToastBar } from "./ActionPrimitives";
 
 interface GatewayNode {
@@ -466,11 +473,21 @@ export const AccessAndKeysView: React.FC<{
     created_at: string;
     steps: Array<{ step: number; name: string; detail: string }>;
   }>;
+  authMigrations?: AuthMigrationReceipt[];
   availableModels: string[];
   deployments?: Watermark[];
   onRefreshInventory: () => Promise<void>;
   onRefreshPrincipals: () => Promise<void>;
-}> = ({ resources, principals, rotations, availableModels, deployments = [], onRefreshInventory, onRefreshPrincipals }) => {
+}> = ({
+  resources,
+  principals,
+  rotations,
+  authMigrations = [],
+  availableModels,
+  deployments = [],
+  onRefreshInventory,
+  onRefreshPrincipals,
+}) => {
   const [newEmail, setNewEmail] = useState("");
   const [newName, setNewName] = useState("");
   const [newTeam, setNewTeam] = useState("AI Product");
@@ -481,6 +498,62 @@ export const AccessAndKeysView: React.FC<{
   const [accessLayerTab, setAccessLayerTab] = useState<"layer1" | "layer2" | "rotations">("layer1");
   const [principalStatusFilter, setPrincipalStatusFilter] = useState<"active" | "frozen">("active");
   const [principalPage, setPrincipalPage] = useState(1);
+
+  // Transactional Auth Migration & Pre/Post Active Model Connectivity Workbench state
+  const [wizardResId, setWizardResId] = useState<string | null>(null);
+  const [wizardTargetMode, setWizardTargetMode] = useState<SecurityMode>("entra_rbac");
+  const [wizardExecMode, setWizardExecMode] = useState<"live_azure" | "dry_run" | "drill_rollback">("live_azure");
+  const [wizardModel, setWizardModel] = useState<string>("");
+  const [wizardKvName, setWizardKvName] = useState<string>("");
+  const [showZshHelper, setShowZshHelper] = useState<boolean>(false);
+  const [copiedSnippet, setCopiedSnippet] = useState<string | null>(null);
+  const [cardProbeResults, setCardProbeResults] = useState<Record<string, ConnectivityProbeResult>>({});
+  const [migrationReceipt, setMigrationReceipt] = useState<AuthMigrationReceipt | null>(null);
+
+  const openMigrationWizard = (res: FoundryResource, preferredMode?: SecurityMode) => {
+    setWizardResId(res.id);
+    const nextMode =
+      preferredMode ||
+      (res.disable_local_auth === 0 ? "entra_rbac" : res.security_mode === "entra_rbac" ? "auto_rotation" : "entra_rbac");
+    setWizardTargetMode(nextMode);
+    setWizardModel(res.recommended_probe_model || res.deployed_probe_models?.[0] || "");
+    setWizardKvName(res.key_vault_name || `kv-${res.name.slice(0, 16)}`);
+    setMigrationReceipt(null);
+  };
+
+  const runQuickConnectivityProbe = async (res: FoundryResource, customModel?: string) => {
+    const dep = customModel !== undefined ? customModel : res.recommended_probe_model || "";
+    const out = await apiFetch<{ probe: ConnectivityProbeResult }>(
+      `/api/v1/foundry/resources/${res.id}/probe-connectivity`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          deployment_name: dep,
+          auth_override: "auto",
+          execute_live_azure: true,
+        }),
+      }
+    );
+    setCardProbeResults((prev) => ({ ...prev, [res.id]: out.probe }));
+  };
+
+  const executeTransactionalMigration = async (res: FoundryResource) => {
+    const receipt = await apiFetch<AuthMigrationReceipt>(
+      `/api/v1/foundry/resources/${res.id}/migrate-auth`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          target_mode: wizardTargetMode,
+          probe_deployment: wizardModel,
+          key_vault_name: wizardKvName,
+          disable_local_auth_on_entra: true,
+          execution_mode: wizardExecMode,
+        }),
+      }
+    );
+    setMigrationReceipt(receipt);
+    await onRefreshInventory();
+  };
 
   const switchSecurityMode = async (resourceId: string, mode: SecurityMode) => {
     const prev = resources.find((r) => r.id === resourceId)?.security_mode;
@@ -496,7 +569,7 @@ export const AccessAndKeysView: React.FC<{
     await onRefreshInventory();
     if (prev && prev !== mode) {
       setUndoInfo({
-        msg: `已将上游鉴权切换为 ${mode}`,
+        msg: `已将控制面默认鉴权标记为 ${mode}（如需云端实改与前后实测请使用下方改造台）`,
         restore: async () => {
           await apiFetch(`/api/v1/foundry/resources/${resourceId}/security-mode`, {
             method: "PATCH",
@@ -511,16 +584,6 @@ export const AccessAndKeysView: React.FC<{
         },
       });
     }
-  };
-
-  const triggerKeyRotation = async (resourceId: string) => {
-    await apiFetch(`/api/v1/foundry/resources/${resourceId}/rotate-keys`, { method: "POST" });
-    await onRefreshInventory();
-  };
-
-  const triggerStsRefresh = async (resourceId: string) => {
-    await apiFetch(`/api/v1/foundry/resources/${resourceId}/refresh-sts-token`, { method: "POST" });
-    await onRefreshInventory();
   };
 
   const togglePrincipalModel = async (p: Principal, model: string) => {
@@ -677,27 +740,37 @@ export const AccessAndKeysView: React.FC<{
     await onRefreshPrincipals();
   };
 
-  const modeBadgeStyle = (mode: SecurityMode) => {
-    if (mode === "entra_rbac") {
+  const modeBadgeStyle = (res: FoundryResource) => {
+    const mode = res.security_mode;
+    if (mode === "entra_rbac" && res.disable_local_auth === 1) {
       return {
         border: "border-l-4 border-l-emerald-500 border-black/[0.06]",
         badgeBg: "bg-emerald-500/12 text-emerald-800",
-        badgeText: "● 当前生效：Entra 免密 (推荐)",
+        badgeText: "● Entra 免密",
+      };
+    }
+    if (mode === "entra_rbac" && res.disable_local_auth === 0) {
+      return {
+        border: "border-l-4 border-l-amber-500 border-black/[0.06]",
+        badgeBg: "bg-amber-500/15 text-amber-900",
+        badgeText: "● 静态Key未关",
       };
     }
     if (mode === "key_vault") {
       return {
         border: "border-l-4 border-l-[#0071E3] border-black/[0.06]",
         badgeBg: "bg-[#0071E3]/12 text-[#0071E3]",
-        badgeText: "● 当前生效：Key Vault 隔离",
+        badgeText: "● Key Vault",
       };
     }
     return {
       border: "border-l-4 border-l-amber-500 border-black/[0.06]",
       badgeBg: "bg-amber-500/15 text-amber-900",
-      badgeText: "● 当前生效：双 Key 自动轮换",
+      badgeText: "● 双Key轮换",
     };
   };
+
+  const wizardResource = resources.find((r) => r.id === wizardResId) || null;
 
   const activePrincipals = principals.filter((p) => p.status === "active");
   const frozenPrincipals = principals.filter((p) => p.status !== "active");
@@ -747,60 +820,68 @@ export const AccessAndKeysView: React.FC<{
               accessLayerTab === "rotations" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
             }`}
           >
-            轮换归档 ({rotations.length})
+            轮换与改造归档 ({rotations.length + authMigrations.length})
           </button>
         </div>
       </div>
 
-      {/* Layer 1: Mutually-Exclusive Resource Security Cards */}
+      {/* Layer 1: Mutually-Exclusive Resource Security Cards + Transactional Migration & Auto-Rollback Workbench */}
       {accessLayerTab === "layer1" && (
-      <div className="apple-card p-6">
-        <div className="flex items-center justify-between">
+      <div className="apple-card p-6 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
-            Foundry 云端资源上游鉴权策略（三选一互斥）
+            Foundry 云端资源上游鉴权策略（三选一互斥 · 支持前后实测与失败自动回滚）
             <HelpTip
-              term="三种云端鉴权模式对比"
-              what="1) Entra RBAC：无静态密钥，每 45m 自动通过 STS 续期短期 Bearer Token；2) Key Vault：云端 Key 存入密钥库托管；3) 自动轮换：必须用静态 Key 时定期交替重置 Key1/Key2。"
+              term="零锁死鉴权改造与失败自动回滚"
+              what="可将存量 API Key 一键自动改造为 Entra 免密、Key Vault 托管或双 Key 零停机轮换。改造前自动用该资源在用模型测通基线，新鉴权预检与改后实测 200 OK 方可落盘；任一环节失败立即自动回滚云端 ARM 与本地配置并验证原链路恢复。"
             />
           </h3>
           <Shield className="h-4 w-4 text-[#0071E3]" />
         </div>
 
-        <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
           {resources.map((r) => {
-            const st = modeBadgeStyle(r.security_mode);
+            const st = modeBadgeStyle(r);
+            const quickProbe = cardProbeResults[r.id];
+            const isWizardOpen = wizardResId === r.id;
             return (
-              <div key={r.id} className={`rounded-2xl border bg-white p-4 flex flex-col justify-between space-y-3.5 shadow-2xs ${st.border}`}>
-                <div className="space-y-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="text-[14px] font-semibold text-[#1D1D1F]">{r.name}</div>
-                      <div className="text-[11px] font-mono-tabular text-[#86868B]">
+              <div
+                key={r.id}
+                className={`overflow-hidden rounded-2xl border bg-white p-4 flex flex-col justify-between space-y-3.5 shadow-2xs transition ${
+                  isWizardOpen ? "ring-2 ring-[#0071E3]" : ""
+                } ${st.border}`}
+              >
+                <div className="space-y-3 min-w-0">
+                  <div className="flex items-start justify-between gap-2 min-w-0">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[14px] font-semibold text-[#1D1D1F] truncate" title={r.name}>
+                        {r.name}
+                      </div>
+                      <div className="text-[11px] font-mono-tabular text-[#86868B] truncate">
                         {r.subscription_name ? `${r.subscription_name} · ` : ""}Region: {r.region} · RG: {r.resource_group}
                       </div>
-                      <div className="mt-0.5 text-[10px] font-mono-tabular text-[#86868B] truncate max-w-[260px]" title={r.endpoint}>
+                      <div className="mt-0.5 text-[10px] font-mono-tabular text-[#86868B] w-full truncate" title={r.endpoint}>
                         {r.endpoint}
                       </div>
                     </div>
-                    <span className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${st.badgeBg}`}>
+                    <span className={`shrink-0 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${st.badgeBg}`}>
                       {st.badgeText}
                     </span>
                   </div>
 
-                  {/* Active Client Tools Footprint Sniffer */}
-                  <div className="rounded-xl bg-[#F5F5F7]/85 px-3 py-2 text-[10.5px]">
+                  {/* Active Client Tools & Recommended Active Model Sniffer */}
+                  <div className="rounded-xl bg-[#F5F5F7]/85 px-3 py-2 text-[10.5px] space-y-1">
                     <div className="flex items-center justify-between text-[#86868B]">
-                      <span>当前活跃接入工具感知</span>
+                      <span>活跃工具与在用模型感知</span>
                       <HelpTip
-                        term="资源活跃调用方感知"
-                        what="只读比对本机 ~/.codex、~/.claude 配置指向的 Endpoint、真实网关请求客户端及 Azure Monitor 直连指标，识别哪些工具正在消费该 Foundry 资源。"
-                        tip="注：企业 EMEU GitHub Copilot 走 GitHub SaaS 官方通道而非此处 Foundry Endpoint，请在「全链路一本账 → GitHub Copilot 与 ACR 专账」查看。"
+                        term="资源活跃调用方与默认探测模型"
+                        what="自动识别消费该资源的客户端工具及近期调用量最高的模型，作为鉴权改造前后连通性实测的默认模型。"
                       />
                     </div>
-                    <div className="mt-1 flex flex-wrap gap-1">
+                    <div className="flex flex-wrap gap-1">
                       {(r.active_client_tools && r.active_client_tools.length > 0
                         ? r.active_client_tools
-                        : ["暂未捕获客户端配置或真实请求"]
+                        : ["暂未捕获客户端请求"]
                       ).map((toolLabel) => (
                         <span
                           key={toolLabel}
@@ -813,10 +894,19 @@ export const AccessAndKeysView: React.FC<{
                           {toolLabel}
                         </span>
                       ))}
+                      {r.recommended_probe_model ? (
+                        <span className="rounded-md bg-emerald-500/10 px-2 py-0.5 text-[10px] font-mono-tabular font-medium text-emerald-800">
+                          在用模型: {r.recommended_probe_model}
+                        </span>
+                      ) : (
+                        <span className="rounded-md bg-black/[0.04] px-2 py-0.5 text-[10px] text-[#86868B]">
+                          暂无模型部署 (支持数据面探针)
+                        </span>
+                      )}
                     </div>
                   </div>
 
-                  {/* Mode Switcher Tabs */}
+                  {/* Mode Switcher Tabs -> Clicking opens Verified Migration Wizard */}
                   <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#F5F5F7] p-1 text-[11px]">
                     {(
                       [
@@ -828,8 +918,11 @@ export const AccessAndKeysView: React.FC<{
                       <button
                         key={m}
                         type="button"
-                        onClick={() => void switchSecurityMode(r.id, m)}
-                        className={`rounded-lg py-1.5 font-medium transition ${
+                        onClick={() => {
+                          openMigrationWizard(r, m);
+                          void switchSecurityMode(r.id, m);
+                        }}
+                        className={`rounded-lg py-1.5 font-medium transition whitespace-nowrap ${
                           r.security_mode === m
                             ? m === "entra_rbac"
                               ? "bg-emerald-600 text-white shadow-xs"
@@ -844,25 +937,35 @@ export const AccessAndKeysView: React.FC<{
                     ))}
                   </div>
 
-                  {/* Mutually-Exclusive Active Details Box (No Conflicting KEY1/KEY2 noise!) */}
+                  {/* Mutually-Exclusive Active Details Box */}
                   {r.security_mode === "entra_rbac" && (
                     <div className="rounded-xl bg-emerald-50/60 border border-emerald-500/15 p-3 text-[11px] space-y-1">
                       <div className="font-semibold text-emerald-900 flex items-center gap-1.5">
-                        <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" /> 静态 KEY1 / KEY2 已禁用 (disableLocalAuth=true)
+                        <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                        <span className="truncate">
+                          {r.disable_local_auth === 1
+                            ? "静态 KEY1/KEY2 云端已禁用 (disableLocalAuth=true)"
+                            : "本地策略为 Entra · 云端静态 Key 仍开启 (建议一键关停)"}
+                        </span>
                       </div>
                       <div className="font-mono-tabular text-emerald-800/90">
-                        STS 自动续期周期：每 {r.token_renewal_minutes} 分钟（早于 60m 过期窗口）
+                        STS 自动续期：每 {r.token_renewal_minutes}m · 支持导出 Codex `az get-access-token` 脚本
                       </div>
                     </div>
                   )}
 
                   {r.security_mode === "key_vault" && (
                     <div className="rounded-xl bg-[#0071E3]/[0.05] border border-[#0071E3]/15 p-3 text-[11px] space-y-1">
-                      <div className="font-semibold text-[#1D1D1F]">密钥托管于 Azure Key Vault</div>
-                      <div className="font-mono-tabular text-[#515154]">
+                      <div className="font-semibold text-[#1D1D1F] flex items-center justify-between gap-1">
+                        <span>密钥托管于 Azure Key Vault</span>
+                        {r.disable_local_auth === 0 && (
+                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] text-amber-900">云端静态Key开启</span>
+                        )}
+                      </div>
+                      <div className="font-mono-tabular text-[#515154] truncate">
                         Vault: {r.key_vault_name} · Secret: foundry-{r.name}-key
                       </div>
-                      <div className="text-[#86868B]">应用与网关仅通过受控引用读取，研发零明文接触。</div>
+                      <div className="text-[#86868B]">支持将现有 API Key 自动改造成 Entra 免密或双 Key 轮换。</div>
                     </div>
                   )}
 
@@ -870,95 +973,393 @@ export const AccessAndKeysView: React.FC<{
                     <div className="rounded-xl bg-amber-50/70 border border-amber-500/20 p-3 text-[11px] font-mono-tabular space-y-1">
                       <div className="font-sans font-semibold text-amber-950 flex justify-between">
                         <span>双槽位交替零停机轮换</span>
-                        <span>当前承载流量: {r.active_key_slot.toUpperCase()}</span>
+                        <span>在线槽: {r.active_key_slot.toUpperCase()}</span>
                       </div>
-                      <div className={r.active_key_slot === "key1" ? "text-[#1D1D1F] font-semibold" : "text-[#86868B]"}>
+                      <div className={`truncate ${r.active_key_slot === "key1" ? "text-[#1D1D1F] font-semibold" : "text-[#86868B]"}`}>
                         KEY1 {r.active_key_slot === "key1" ? "(在用)" : "(备用)"}: {r.key1_masked}
                       </div>
-                      <div className={r.active_key_slot === "key2" ? "text-[#1D1D1F] font-semibold" : "text-[#86868B]"}>
+                      <div className={`truncate ${r.active_key_slot === "key2" ? "text-[#1D1D1F] font-semibold" : "text-[#86868B]"}`}>
                         KEY2 {r.active_key_slot === "key2" ? "(在用)" : "(备用)"}: {r.key2_masked}
                       </div>
-                      <div className="text-[#515154]">自动轮换策略：每 {r.rotation_interval_days} 天</div>
+                    </div>
+                  )}
+
+                  {quickProbe && (
+                    <div
+                      className={`rounded-xl border px-3 py-2 text-[11px] font-mono-tabular ${
+                        quickProbe.ok
+                          ? "border-emerald-500/25 bg-emerald-50/70 text-emerald-900"
+                          : "border-red-500/25 bg-red-50/70 text-red-800"
+                      }`}
+                    >
+                      {quickProbe.ok ? "✓ 连通实测通过" : "⚠ 连通探测异常"} · {quickProbe.model_tested} · HTTP{" "}
+                      {quickProbe.status_code} ({quickProbe.latency_ms}ms)
                     </div>
                   )}
                 </div>
 
-                {/* Contextual Primary Action Button matching ONLY the active mode */}
-                <div className="pt-1">
-                  {r.security_mode === "entra_rbac" ? (
-                    <ActionButton
-                      size="full"
-                      variant="secondary"
-                      label="刷新并验证 Entra STS 访问令牌"
-                      busyLabel="正在请求 Entra STS..."
-                      doneLabel="STS 令牌已续期"
-                      actionHint="调用 az account get-access-token / Entra OAuth 验证并刷新 60 分钟短期访问令牌"
-                      icon={<RefreshCw className="h-3.5 w-3.5 text-emerald-600" />}
-                      onClick={() => triggerStsRefresh(r.id)}
-                    />
-                  ) : r.security_mode === "key_vault" ? (
-                    <ActionButton
-                      size="full"
-                      variant="blue"
-                      label="校验 Key Vault 托管连接与轮换备用槽"
-                      busyLabel="同步 Key Vault..."
-                      doneLabel="Key Vault 已同步"
-                      actionHint="生成新备用密钥写入 Key Vault 新版本并校验连通性"
-                      icon={<RotateCw className="h-3.5 w-3.5" />}
-                      onClick={() => triggerKeyRotation(r.id)}
-                    />
-                  ) : (
-                    <ActionButton
-                      size="full"
-                      variant="primary"
-                      label={`立即执行 6 步零停机切换 (${r.active_key_slot.toUpperCase()} → ${r.active_key_slot === "key1" ? "KEY2" : "KEY1"})`}
-                      busyLabel="正在执行 6 步零停机轮换..."
-                      doneLabel="已完成切换并销毁旧 Key"
-                      actionHint="重生备用槽 -> 写入 Key Vault -> 热重载网关 -> 200 OK 探活 -> 重置旧槽使泄露密钥立即失效"
-                      icon={<RotateCw className="h-3.5 w-3.5" />}
-                      onClick={() => triggerKeyRotation(r.id)}
-                    />
-                  )}
+                {/* Dual Action Bar: Quick Model Connectivity Test + Guided Migration / Rollback Wizard */}
+                <div className="pt-1 grid grid-cols-2 gap-2">
+                  <ActionButton
+                    size="full"
+                    variant="secondary"
+                    label="实测模型连通"
+                    busyLabel="拨测中..."
+                    doneLabel="已测通"
+                    icon={<Activity className="h-3.5 w-3.5 text-emerald-600" />}
+                    onClick={() => runQuickConnectivityProbe(r)}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => (isWizardOpen ? setWizardResId(null) : openMigrationWizard(r))}
+                    className={`inline-flex w-full items-center justify-center gap-1.5 rounded-full px-3 py-2 text-[12px] font-medium transition ${
+                      isWizardOpen
+                        ? "bg-[#1D1D1F] text-white"
+                        : "bg-[#0071E3] text-white hover:bg-[#0077ED]"
+                    }`}
+                  >
+                    <RotateCw className="h-3.5 w-3.5" />
+                    <span>{isWizardOpen ? "收起改造台" : "鉴权改造向导"}</span>
+                  </button>
                 </div>
               </div>
             );
           })}
         </div>
+
+        {/* Inline Transactional Auth Migration, Pre/Post Probe & Auto-Rollback Workbench */}
+        {wizardResource && (
+          <div className="rounded-2xl border border-[#0071E3]/25 bg-[#F5F5F7]/75 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="rounded-full bg-[#0071E3] px-2.5 py-0.5 text-[10.5px] font-semibold text-white">
+                    事务级自动回滚保护已开启
+                  </span>
+                  <h4 className="text-[14px] font-semibold text-[#1D1D1F]">
+                    {wizardResource.name} · 鉴权无损改造与前后模型连通性实测台
+                  </h4>
+                </div>
+                <p className="mt-0.5 text-[11.5px] text-[#515154]">
+                  自动执行「Step 1 改前在用模型实测 → Step 2 目标凭据预检 → Step 3 云端 ARM/KeyVault 切换 → Step 4 改后模型实测」；任一步骤异常立即自动回滚至原状态并验证恢复。
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowZshHelper((v) => !v)}
+                  className="rounded-full border border-black/12 bg-white px-3 py-1 text-[11.5px] font-medium text-[#1D1D1F] hover:bg-white/80"
+                >
+                  {showZshHelper ? "隐藏 Codex 免密脚本" : "生成 Codex 免密脚本 (.zsh)"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWizardResId(null)}
+                  aria-label="关闭鉴权改造台"
+                  className="rounded-full p-1.5 text-[#515154] hover:bg-black/5"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 text-[12px]">
+              <div>
+                <label className="block text-[11px] text-[#515154] mb-1 font-medium">目标鉴权形态</label>
+                <select
+                  value={wizardTargetMode}
+                  onChange={(e) => setWizardTargetMode(e.target.value as SecurityMode)}
+                  className="w-full rounded-xl border border-black/12 bg-white px-3 py-2"
+                >
+                  <option value="entra_rbac">1. Entra 免密 (自动关停云端静态 Key)</option>
+                  <option value="key_vault">2. Azure Key Vault 密钥库托管隔离</option>
+                  <option value="auto_rotation">3. 双 Key 槽位零停机轮换 (KEY1⇄KEY2)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-[#515154] mb-1 font-medium">前后连通实测模型 (当前账号在用)</label>
+                <select
+                  value={wizardModel}
+                  onChange={(e) => setWizardModel(e.target.value)}
+                  className="w-full rounded-xl border border-black/12 bg-white px-3 py-2 font-mono-tabular"
+                >
+                  {(wizardResource.deployed_probe_models && wizardResource.deployed_probe_models.length > 0 ? (
+                    wizardResource.deployed_probe_models.map((m) => (
+                      <option key={m} value={m}>
+                        {m} {m === wizardResource.recommended_probe_model ? "(近期活跃推荐)" : ""}
+                      </option>
+                    ))
+                  ) : (
+                    <option value="">/openai/models (该资源无部署·测数据面鉴权)</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-[#515154] mb-1 font-medium">执行与回滚验证模式</label>
+                <select
+                  value={wizardExecMode}
+                  onChange={(e) => setWizardExecMode(e.target.value as typeof wizardExecMode)}
+                  className="w-full rounded-xl border border-black/12 bg-white px-3 py-2"
+                >
+                  <option value="live_azure">真实云端改造 + 前后实测 (失败自动回滚)</option>
+                  <option value="dry_run">安全沙箱预演 (零云端 ARM 改动)</option>
+                  <option value="drill_rollback">故障注入演练：模拟授权失败触发自动回滚</option>
+                </select>
+              </div>
+
+              {wizardTargetMode === "key_vault" ? (
+                <div>
+                  <label className="block text-[11px] text-[#515154] mb-1 font-medium">目标 Azure Key Vault 名称</label>
+                  <input
+                    value={wizardKvName}
+                    onChange={(e) => setWizardKvName(e.target.value)}
+                    placeholder="如 kv-foundry-prod"
+                    className="w-full rounded-xl border border-black/12 bg-white px-3 py-2 font-mono-tabular"
+                  />
+                </div>
+              ) : (
+                <div className="flex items-end">
+                  <ActionButton
+                    size="full"
+                    variant="blue"
+                    label="开始自动改造与前后实测"
+                    busyLabel="正在执行改造与实测..."
+                    doneLabel="流程执行完毕"
+                    icon={<ShieldCheck className="h-3.5 w-3.5" />}
+                    onClick={() => executeTransactionalMigration(wizardResource)}
+                  />
+                </div>
+              )}
+            </div>
+
+            {wizardTargetMode === "key_vault" && (
+              <div className="flex justify-end">
+                <ActionButton
+                  variant="blue"
+                  label="开始托管至 Key Vault 并执行前后实测"
+                  busyLabel="正在写入 Key Vault 并拨测..."
+                  doneLabel="流程执行完毕"
+                  icon={<ShieldCheck className="h-3.5 w-3.5" />}
+                  onClick={() => executeTransactionalMigration(wizardResource)}
+                />
+              </div>
+            )}
+
+            {/* Codex Entra STS Token Helper Script Drawer */}
+            {showZshHelper && (
+              <div className="rounded-2xl bg-[#1D1D1F] p-4 text-white space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+                  <span className="font-semibold text-emerald-400">
+                    本机 Codex 免密短期令牌获取脚本 (`get-foundry-entra-token.zsh` · 已自动填入当前租户 ID)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const txt =
+                        migrationReceipt?.codex_entra_bundle?.zsh_token_script ||
+                        wizardResource.codex_entra_zsh_script ||
+                        "";
+                      if (await copyTextSafely(txt)) setCopiedSnippet("zsh");
+                    }}
+                    className="inline-flex items-center gap-1 rounded-full bg-white/15 px-3 py-1 text-[11px] hover:bg-white/25"
+                  >
+                    {copiedSnippet === "zsh" ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                    {copiedSnippet === "zsh" ? "已复制脚本" : "复制 zsh 脚本"}
+                  </button>
+                </div>
+                <pre className="overflow-x-auto text-[11px] font-mono-tabular text-white/90">
+                  {migrationReceipt?.codex_entra_bundle?.zsh_token_script || wizardResource.codex_entra_zsh_script}
+                </pre>
+              </div>
+            )}
+
+            {/* Before -> Steps -> After / Automatic Rollback Verification Receipt */}
+            {migrationReceipt && migrationReceipt.resource_id === wizardResource.id && (
+              <div
+                className={`rounded-2xl border p-4 space-y-3 bg-white ${
+                  migrationReceipt.rolled_back ? "border-amber-500/40" : "border-emerald-500/35"
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+                  <span
+                    className={`font-semibold ${
+                      migrationReceipt.rolled_back ? "text-amber-900" : "text-emerald-900"
+                    }`}
+                  >
+                    {migrationReceipt.rolled_back
+                      ? "↺ 检测到新鉴权未就绪 · 已自动无损回滚至原策略并验证原链路 200 OK 恢复！"
+                      : `✓ 鉴权改造成功 (${migrationReceipt.from_mode} → ${migrationReceipt.to_mode}) · 前后在用模型实测全部 200 OK！`}
+                  </span>
+                  <span className="rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[10.5px] font-mono-tabular text-[#515154]">
+                    模式: {migrationReceipt.execution_mode} · 实测目标: {migrationReceipt.probe_model}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 lg:grid-cols-3 text-[11.5px]">
+                  <div className="rounded-xl border border-black/[0.06] bg-[#F5F5F7]/60 p-3 space-y-1">
+                    <div className="text-[10.5px] font-semibold text-[#86868B]">① 改造前基线实测 (Before)</div>
+                    <div className="font-mono-tabular font-semibold text-[#1D1D1F]">
+                      {migrationReceipt.pre_probe.auth_kind} · HTTP {migrationReceipt.pre_probe.status_code} (
+                      {migrationReceipt.pre_probe.latency_ms}ms)
+                    </div>
+                    <div className="text-[11px] text-[#515154]">{migrationReceipt.pre_probe.detail}</div>
+                  </div>
+
+                  <div className="rounded-xl border border-black/[0.06] bg-[#F5F5F7]/60 p-3 space-y-1">
+                    <div className="text-[10.5px] font-semibold text-[#86868B]">② 云端切换与门禁流水线</div>
+                    <div className="space-y-1">
+                      {migrationReceipt.steps.map((s) => (
+                        <div key={s.step} className="text-[10.5px] text-[#1D1D1F] flex items-start gap-1">
+                          <span
+                            className={
+                              s.status === "failed"
+                                ? "text-amber-600 font-bold"
+                                : s.status === "rolled_back"
+                                ? "text-[#0071E3] font-bold"
+                                : "text-emerald-600 font-bold"
+                            }
+                          >
+                            {s.status === "failed" ? "!" : s.status === "rolled_back" ? "↺" : "✓"}
+                          </span>
+                          <span className="leading-snug">
+                            <strong>{s.name}</strong>：{s.detail}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div
+                    className={`rounded-xl border p-3 space-y-1 ${
+                      migrationReceipt.rolled_back
+                        ? "border-emerald-500/25 bg-emerald-50/45"
+                        : "border-emerald-500/25 bg-emerald-50/60"
+                    }`}
+                  >
+                    <div className="text-[10.5px] font-semibold text-emerald-900">
+                      {migrationReceipt.rolled_back ? "③ 自动回滚后恢复实测 (Recovered)" : "③ 改造后新鉴权验收 (After)"}
+                    </div>
+                    {migrationReceipt.rolled_back && migrationReceipt.rollback_probe ? (
+                      <>
+                        <div className="font-mono-tabular font-semibold text-emerald-900">
+                          原 {migrationReceipt.rollback_probe.auth_kind} · HTTP{" "}
+                          {migrationReceipt.rollback_probe.status_code} ({migrationReceipt.rollback_probe.latency_ms}ms)
+                        </div>
+                        <div className="text-[11px] text-emerald-800">{migrationReceipt.rollback_probe.detail}</div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="font-mono-tabular font-semibold text-emerald-900">
+                          新 {migrationReceipt.post_probe.auth_kind} · HTTP {migrationReceipt.post_probe.status_code} (
+                          {migrationReceipt.post_probe.latency_ms}ms)
+                        </div>
+                        <div className="text-[11px] text-emerald-800">{migrationReceipt.post_probe.detail}</div>
+                        {migrationReceipt.post_probe.legacy_key_rejected && (
+                          <div className="text-[10.5px] font-semibold text-emerald-700">
+                            ✓ 反向核验通过：旧静态 API Key 请求已被云端拒绝 (HTTP {migrationReceipt.post_probe.legacy_key_status_code})
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {migrationReceipt.remediation_cli && (
+                  <div className="rounded-xl bg-[#1D1D1F] p-3 text-white space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-amber-300 font-semibold">一键修复指引 CLI（执行赋权/建库后即可再次发起无损改造）：</span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (await copyTextSafely(migrationReceipt.remediation_cli)) setCopiedSnippet("rem");
+                        }}
+                        className="rounded-full bg-white/15 px-2.5 py-0.5 text-[10.5px] hover:bg-white/25"
+                      >
+                        {copiedSnippet === "rem" ? "已复制命令" : "复制修复命令"}
+                      </button>
+                    </div>
+                    <pre className="overflow-x-auto text-[10.5px] font-mono-tabular text-white/90">
+                      {migrationReceipt.remediation_cli}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
       )}
 
-      {/* Dedicated Archived Key Rotation History Tab */}
+      {/* Dedicated Archived Key Rotation & Transactional Auth Migration History Tab */}
       {accessLayerTab === "rotations" && (
-        <div className="apple-card p-6 space-y-3">
-          <h3 className="text-[15px] font-semibold text-[#1D1D1F]">6 步零停机双 Key 轮换审计归档（自动保留最近 50 次）</h3>
-          {rotations.length === 0 ? (
-            <div className="rounded-xl bg-[#F5F5F7]/70 p-6 text-center text-[12.5px] text-[#86868B]">
-              暂无静态 Key 轮换记录（若资源处于 Entra 免密模式则无需轮换静态密钥）。
-            </div>
-          ) : (
+        <div className="apple-card p-6 space-y-5">
+          {authMigrations.length > 0 && (
             <div className="space-y-3">
-              {rotations.map((rot) => (
-                <div key={rot.id} className="rounded-xl border border-emerald-500/20 bg-emerald-50/35 p-4 space-y-2">
-                  <div className="flex items-center justify-between text-[12px] font-semibold text-emerald-900">
-                    <span>
-                      {rot.resource_name}: {rot.previous_slot.toUpperCase()} → {rot.new_slot.toUpperCase()}
-                    </span>
-                    <span className="font-mono-tabular text-[11px] text-[#515154]">{rot.created_at.slice(0, 19).replace("T", " ")}</span>
+              <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
+                鉴权改造与自动回滚审计归档（含前后模型连通实测回执）
+              </h3>
+              <div className="space-y-2.5">
+                {authMigrations.map((m) => (
+                  <div
+                    key={m.id || m.migration_id}
+                    className={`rounded-xl border p-3.5 text-[12px] space-y-1.5 ${
+                      m.rolled_back ? "border-amber-500/25 bg-amber-50/40" : "border-emerald-500/20 bg-emerald-50/35"
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+                      <span>
+                        {m.resource_name}: {m.from_mode} → {m.to_mode}{" "}
+                        {m.rolled_back ? "(异常已自动无损回滚)" : "(改造与实测通过)"}
+                      </span>
+                      <span className="font-mono-tabular text-[11px] text-[#515154]">
+                        {m.probe_model} · {m.created_at.slice(0, 19).replace("T", " ")}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-mono-tabular text-[#515154]">
+                      改前 HTTP {m.pre_probe?.status_code} ({m.pre_probe?.latency_ms}ms) →{" "}
+                      {m.rolled_back && m.rollback_probe
+                        ? `自动回滚恢复 HTTP ${m.rollback_probe.status_code} (${m.rollback_probe.latency_ms}ms)`
+                        : `改后 HTTP ${m.post_probe?.status_code} (${m.post_probe?.latency_ms}ms)`}
+                    </div>
                   </div>
-                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
-                    {rot.steps.map((s) => (
-                      <div key={s.step} className="rounded-lg bg-white p-2 text-[11px] border border-emerald-500/15">
-                        <div className="font-semibold text-[#1D1D1F] flex items-center gap-1">
-                          <Check className="h-3 w-3 text-emerald-600" /> {s.step}. {s.name}
-                        </div>
-                        <div className="mt-0.5 text-[10px] text-[#515154] line-clamp-2">{s.detail}</div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
           )}
+
+          <div className="space-y-3">
+            <h3 className="text-[15px] font-semibold text-[#1D1D1F]">6 步零停机双 Key 轮换审计归档（自动保留最近 50 次）</h3>
+            {rotations.length === 0 ? (
+              <div className="rounded-xl bg-[#F5F5F7]/70 p-6 text-center text-[12.5px] text-[#86868B]">
+                暂无静态 Key 轮换记录（若资源处于 Entra 免密模式则无需轮换静态密钥）。
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {rotations.map((rot) => (
+                  <div key={rot.id} className="rounded-xl border border-emerald-500/20 bg-emerald-50/35 p-4 space-y-2">
+                    <div className="flex items-center justify-between text-[12px] font-semibold text-emerald-900">
+                      <span>
+                        {rot.resource_name}: {rot.previous_slot.toUpperCase()} → {rot.new_slot.toUpperCase()}
+                      </span>
+                      <span className="font-mono-tabular text-[11px] text-[#515154]">{rot.created_at.slice(0, 19).replace("T", " ")}</span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+                      {rot.steps.map((s) => (
+                        <div key={s.step} className="rounded-lg bg-white p-2 text-[11px] border border-emerald-500/15">
+                          <div className="font-semibold text-[#1D1D1F] flex items-center gap-1">
+                            <Check className="h-3 w-3 text-emerald-600" /> {s.step}. {s.name}
+                          </div>
+                          <div className="mt-0.5 text-[10px] text-[#515154] line-clamp-2">{s.detail}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 

@@ -60,39 +60,60 @@ CALIBRATED_PROFILES: dict[str, tuple[int, float]] = {
 FINOPS_SCENARIO_PRESETS = [
     {
         "id": "codex_team_dev",
+        "modality": "text",
         "label": "👨‍💻 研发团队 Codex / IDE 编程",
         "subtitle": "50 人研发团队多文件重构与代码评审（高 Prompt 缓存命中）",
         "daily_requests": 4500,
         "avg_input_tokens": 18000,
         "cache_hit_pct": 78,
+        "cache_hit_ratio": 0.78,
         "avg_output_tokens": 1100,
     },
     {
         "id": "enterprise_rag_kb",
+        "modality": "text",
         "label": "📚 企业知识库 RAG 智能问答",
         "subtitle": "内网制度与技术文档检索回答（中等上下文 · 中等缓存复用）",
         "daily_requests": 12000,
         "avg_input_tokens": 8500,
         "cache_hit_pct": 55,
+        "cache_hit_ratio": 0.55,
         "avg_output_tokens": 650,
     },
     {
         "id": "multi_agent_reasoning",
+        "modality": "text",
         "label": "🤖 多步 Agent 深度规划与工具调用",
         "subtitle": "长链路自主工具编排与思考推理（超长上下文 + 高缓存复用）",
         "daily_requests": 2000,
         "avg_input_tokens": 36000,
         "cache_hit_pct": 85,
+        "cache_hit_ratio": 0.85,
         "avg_output_tokens": 2400,
     },
     {
         "id": "batch_doc_extraction",
+        "modality": "text",
         "label": "📄 批量合同 / 单据结构化提取",
         "subtitle": "非交互高吞吐单据解析流水线（低缓存命中 · 输出精炼 JSON）",
         "daily_requests": 25000,
         "avg_input_tokens": 5200,
         "cache_hit_pct": 15,
+        "cache_hit_ratio": 0.15,
         "avg_output_tokens": 420,
+    },
+    {
+        "id": "realtime_voice_agent",
+        "modality": "realtime_voice",
+        "label": "🎙️ 实时语音客服 / AI 语音坐席",
+        "subtitle": "WebRTC 全双工低延迟打断对话（按通话分钟与音频流独立核算，对比级联 STT+TTS）",
+        "daily_requests": 800,
+        "avg_input_tokens": 6000,
+        "cache_hit_pct": 60,
+        "cache_hit_ratio": 0.60,
+        "avg_output_tokens": 2600,
+        "daily_voice_sessions": 800,
+        "avg_session_minutes": 3.5,
     },
 ]
 
@@ -350,6 +371,121 @@ class BenchmarkAndFinOpsEngine:
                 r["model_name"] for r in conn.execute("SELECT DISTINCT model_name FROM foundry_deployments").fetchall()
             }
 
+        local_ai_state = self.local_vault.discover_local_models()
+        has_local_runtime = len(local_ai_state.get("running_services", [])) > 0
+
+        if req.modality == "realtime_voice":
+            sessions = max(1, req.daily_voice_sessions)
+            mins_per_session = max(0.2, req.avg_session_minutes)
+            daily_mins = sessions * mins_per_session
+            # Official Azure OpenAI Realtime audio token density: ~1,500 audio input tok/min + ~750 audio output tok/min + ~4,000 text system prompt/session
+            sys_prompt_tok = 4000.0
+            sys_cached = sys_prompt_tok * req.cache_hit_ratio
+            sys_uncached = sys_prompt_tok * max(0.0, 1.0 - req.cache_hit_ratio)
+
+            voice_comparisons: list[dict[str, Any]] = []
+            rt_models = [p for p in pricing_rows if "realtime" in p["model_name"].lower()]
+            if not rt_models:
+                rt_models = [{"model_name": "gpt-realtime-2.1", "input_per_1m": 4.0, "cache_read_per_1m": 0.4, "output_per_1m": 16.0}]
+
+            for rtm in rt_models:
+                mn = rtm["model_name"]
+                # Audio stream rates ($32/1M audio in, $0.40/1M cached audio/text, $64/1M audio out) + text instruction rates
+                audio_in_per_min = (1500.0 * 32.0) / 1_000_000.0
+                audio_out_per_min = (750.0 * 64.0) / 1_000_000.0
+                sys_cost_actual = (sys_uncached * float(rtm["input_per_1m"]) + sys_cached * float(rtm["cache_read_per_1m"])) / 1_000_000.0
+                sys_cost_no_cache = (sys_prompt_tok * float(rtm["input_per_1m"])) / 1_000_000.0
+                # Multi-turn audio context reuse (~35% audio prefix cache savings when cache_hit_ratio > 0)
+                audio_cache_discount = 1.0 - (0.35 * req.cache_hit_ratio)
+                per_session_actual = (audio_in_per_min * audio_cache_discount + audio_out_per_min) * mins_per_session + sys_cost_actual
+                per_session_no_cache = (audio_in_per_min + audio_out_per_min) * mins_per_session + sys_cost_no_cache
+                daily_usd = per_session_actual * sessions
+                monthly_usd = daily_usd * 30.0
+                monthly_no_cache = per_session_no_cache * sessions * 30.0
+                cost_per_min = per_session_actual / mins_per_session
+                voice_comparisons.append(
+                    {
+                        "model_name": mn,
+                        "modality": "realtime_voice",
+                        "tier": "cloud_foundry",
+                        "is_deployed": mn in deployed_set,
+                        "fit_badge": "原生 WebRTC 全双工 · <100ms 随时打断与情绪感知",
+                        "cost_per_minute_usd": round(cost_per_min, 4),
+                        "per_1k_calls_usd": round(per_session_actual * 1000.0, 2),
+                        "daily_cost_usd": round(daily_usd, 2),
+                        "monthly_cost_usd": round(monthly_usd, 2),
+                        "monthly_without_cache_usd": round(monthly_no_cache, 2),
+                        "monthly_cache_savings_usd": round(max(0.0, monthly_no_cache - monthly_usd), 2),
+                        "reference_ttft_ms": 95 if "2.1" in mn else 115,
+                        "reference_output_tps": 140.0,
+                        "required_peak_tpm": int(((2250 * mins_per_session + sys_prompt_tok) * sessions) / 480),
+                    }
+                )
+
+            # Cascaded STT + Text LLM + TTS architectural alternatives so customers see exact cost vs latency trade-offs
+            for casc_id, base_llm, in_r, cr_r, out_r, ttft, fit_note in [
+                (
+                    "Whisper STT + gpt-5.4-mini + Neural TTS (级联方案)",
+                    "gpt-5.4-mini",
+                    0.40,
+                    0.04,
+                    1.60,
+                    680,
+                    "级联转写合成 · 成本省 75% · 适合标准语音播报与外呼",
+                ),
+                (
+                    "Whisper STT + gpt-6.2-sol + Neural TTS (强推理级联)",
+                    "gpt-6.2-sol",
+                    2.00,
+                    0.20,
+                    8.00,
+                    820,
+                    "级联强逻辑编排 · 适合复杂业务查库与多工具坐席",
+                ),
+            ]:
+                stt_tts_per_min = 0.006 + 0.012  # $0.006/min STT + $0.012/min Neural TTS
+                llm_in_per_sess = 3500.0 * mins_per_session
+                llm_out_per_sess = 450.0 * mins_per_session
+                llm_actual = (
+                    llm_in_per_sess * max(0.0, 1.0 - req.cache_hit_ratio) * in_r
+                    + llm_in_per_sess * req.cache_hit_ratio * cr_r
+                    + llm_out_per_sess * out_r
+                ) / 1_000_000.0
+                llm_no_cache = (llm_in_per_sess * in_r + llm_out_per_sess * out_r) / 1_000_000.0
+                per_sess = stt_tts_per_min * mins_per_session + llm_actual
+                per_sess_nc = stt_tts_per_min * mins_per_session + llm_no_cache
+                d_usd = per_sess * sessions
+                m_usd = d_usd * 30.0
+                m_nc = per_sess_nc * sessions * 30.0
+                voice_comparisons.append(
+                    {
+                        "model_name": casc_id,
+                        "modality": "realtime_voice",
+                        "tier": "cascaded_pipeline",
+                        "is_deployed": base_llm in deployed_set,
+                        "fit_badge": fit_note,
+                        "cost_per_minute_usd": round(per_sess / mins_per_session, 4),
+                        "per_1k_calls_usd": round(per_sess * 1000.0, 2),
+                        "daily_cost_usd": round(d_usd, 2),
+                        "monthly_cost_usd": round(m_usd, 2),
+                        "monthly_without_cache_usd": round(m_nc, 2),
+                        "monthly_cache_savings_usd": round(max(0.0, m_nc - m_usd), 2),
+                        "reference_ttft_ms": ttft,
+                        "reference_output_tps": 96.0,
+                        "required_peak_tpm": int(((llm_in_per_sess + llm_out_per_sess) * sessions) / 480),
+                    }
+                )
+
+            voice_comparisons.sort(key=lambda x: (x["tier"] != "cloud_foundry", not x["is_deployed"], x["monthly_cost_usd"]))
+            return {
+                "modality": "realtime_voice",
+                "daily_voice_minutes": round(daily_mins, 1),
+                "assumptions": req.model_dump(),
+                "presets": FINOPS_SCENARIO_PRESETS,
+                "local_runtime_detected": has_local_runtime,
+                "comparisons": voice_comparisons,
+            }
+
         uncached_ratio = max(0.0, 1.0 - req.cache_hit_ratio - req.cache_write_ratio)
         u_in = req.avg_input_tokens * uncached_ratio
         c_read = req.avg_input_tokens * req.cache_hit_ratio
@@ -359,12 +495,22 @@ class BenchmarkAndFinOpsEngine:
         comparisons: list[dict[str, Any]] = []
         for p in pricing_rows:
             mn = p["model_name"]
-            if any(k in mn.lower() for k in ("embed", "image")):
+            # Strictly isolate Realtime audio, Embedding, and Image models out of pure Text/Code/RAG What-If tables!
+            if any(k in mn.lower() for k in ("embed", "image", "realtime", "whisper", "tts", "transcribe")):
                 continue
             in_r = float(p["input_per_1m"])
             cr_r = float(p["cache_read_per_1m"])
             cw_r = float(p["cache_write_per_1m"])
             out_r = float(p["output_per_1m"])
+            cliff = int(p.get("context_cliff_tokens") or 0)
+            mult = float(p.get("long_context_multiplier") or 1.0)
+            is_long_ctx = bool(cliff > 0 and req.avg_input_tokens > cliff and mult > 1.0)
+            if is_long_ctx:
+                out_mult = 1.5 if abs(mult - 2.0) < 0.05 else mult
+                in_r *= mult
+                cr_r *= mult
+                cw_r *= mult
+                out_r *= out_mult
 
             per_call_actual = (u_in * in_r + c_read * cr_r + c_write * cw_r + out_t * out_r) / 1_000_000.0
             per_call_no_cache = (req.avg_input_tokens * in_r + out_t * out_r) / 1_000_000.0
@@ -377,8 +523,11 @@ class BenchmarkAndFinOpsEngine:
             comparisons.append(
                 {
                     "model_name": mn,
+                    "modality": "text",
                     "tier": "cloud_foundry",
                     "is_deployed": mn in deployed_set,
+                    "is_long_context": is_long_ctx,
+                    "fit_badge": f"触发 >{cliff // 1000}K 单笔长程阶梯 ({mult}x)" if is_long_ctx else "",
                     "per_1k_calls_usd": round(per_call_actual * 1000.0, 2),
                     "daily_cost_usd": round(daily_usd, 2),
                     "monthly_cost_usd": round(monthly_usd, 2),
@@ -391,8 +540,6 @@ class BenchmarkAndFinOpsEngine:
             )
 
         # Add Local Edge zero-API-cost reference row (HONEST detection: only mark is_deployed=True if Ollama/Foundry Local is actually running!)
-        local_ai_state = self.local_vault.discover_local_models()
-        has_local_runtime = len(local_ai_state.get("running_services", [])) > 0
         flagship_monthly = next(
             (c["monthly_cost_usd"] for c in comparisons if c["model_name"] in ("gpt-6.2-terra", "gpt-6.2-sol")),
             500.0,
@@ -400,8 +547,11 @@ class BenchmarkAndFinOpsEngine:
         comparisons.append(
             {
                 "model_name": "Foundry Local / Ollama (本机端侧算力)",
+                "modality": "text",
                 "tier": "local_edge",
                 "is_deployed": has_local_runtime,
+                "is_long_context": False,
+                "fit_badge": "零 API 账单 · 适合轻量敏感单测",
                 "per_1k_calls_usd": 0.0,
                 "daily_cost_usd": 0.0,
                 "monthly_cost_usd": 0.0,
@@ -415,6 +565,7 @@ class BenchmarkAndFinOpsEngine:
 
         comparisons.sort(key=lambda x: (not x["is_deployed"], x["monthly_cost_usd"]))
         return {
+            "modality": "text",
             "assumptions": req.model_dump(),
             "presets": FINOPS_SCENARIO_PRESETS,
             "local_runtime_detected": has_local_runtime,

@@ -1778,6 +1778,208 @@ def test_v49_topology_active_models_and_4d_timeseries_bucket_parity(client: Test
         assert sum_out == pulse["window_24h"]["output_tokens"]
 
 
+def test_v50_whatif_preset_recalc_realtime_track_and_transactional_auth_auto_rollback(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from foundry_guard import security_and_azure
+
+    # 1. Verify What-If presets have BOTH cache_hit_pct & cache_hit_ratio (no NaN%!), recalculate dynamically,
+    #    apply >272K long-context multiplier, and strictly separate gpt-realtime-2.1 into the realtime_voice track!
+    ov = client.get("/api/v1/benchmark/overview").json()
+    presets = ov["scenario_presets"]
+    assert len(presets) >= 5
+    for sp in presets:
+        assert isinstance(sp["cache_hit_pct"], int)
+        assert 0.0 <= float(sp["cache_hit_ratio"]) <= 1.0
+
+    codex_preset = next(p for p in presets if p["id"] == "codex_team_dev")
+    batch_preset = next(p for p in presets if p["id"] == "batch_doc_extraction")
+
+    sim_codex = client.post(
+        "/api/v1/benchmark/cost-sim",
+        json={
+            "modality": "text",
+            "daily_requests": codex_preset["daily_requests"],
+            "avg_input_tokens": codex_preset["avg_input_tokens"],
+            "cache_hit_ratio": codex_preset["cache_hit_ratio"],
+            "avg_output_tokens": codex_preset["avg_output_tokens"],
+        },
+    ).json()
+    sim_batch = client.post(
+        "/api/v1/benchmark/cost-sim",
+        json={
+            "modality": "text",
+            "daily_requests": batch_preset["daily_requests"],
+            "avg_input_tokens": batch_preset["avg_input_tokens"],
+            "cache_hit_ratio": batch_preset["cache_hit_ratio"],
+            "avg_output_tokens": batch_preset["avg_output_tokens"],
+        },
+    ).json()
+
+    text_models = {r["model_name"] for r in sim_codex["comparisons"]}
+    assert "gpt-realtime-2.1" not in text_models
+    assert "gpt-realtime" not in text_models
+    c_sol = next(r["monthly_cost_usd"] for r in sim_codex["comparisons"] if r["model_name"] == "gpt-6.2-sol")
+    b_sol = next(r["monthly_cost_usd"] for r in sim_batch["comparisons"] if r["model_name"] == "gpt-6.2-sol")
+    assert c_sol != b_sol
+
+    # Verify >272K single-request long-context cliff inside What-If simulator
+    sim_long = client.post(
+        "/api/v1/benchmark/cost-sim",
+        json={
+            "modality": "text",
+            "daily_requests": 1000,
+            "avg_input_tokens": 300000,
+            "cache_hit_ratio": 0.70,
+            "avg_output_tokens": 1000,
+        },
+    ).json()
+    astra_long = next(r for r in sim_long["comparisons"] if r["model_name"] == "gpt-6-astra")
+    assert astra_long["is_long_context"] is True
+
+    # Verify dedicated Realtime Voice modality track
+    sim_voice = client.post(
+        "/api/v1/benchmark/cost-sim",
+        json={
+            "modality": "realtime_voice",
+            "daily_voice_sessions": 800,
+            "avg_session_minutes": 3.5,
+            "cache_hit_ratio": 0.60,
+        },
+    ).json()
+    assert sim_voice["modality"] == "realtime_voice"
+    voice_names = [r["model_name"] for r in sim_voice["comparisons"]]
+    assert any("gpt-realtime" in n for n in voice_names)
+    assert any("Whisper STT" in n for n in voice_names)
+    assert all(r["cost_per_minute_usd"] > 0 for r in sim_voice["comparisons"])
+
+    # 2. Verify Live Transactional Auth Migration (`API Key -> Entra RBAC`) + Automatic Rollback on Failure!
+    raw_secret_key1 = "raw-live-foundry-key1-secret-55667788"
+    cloud_state = {"disableLocalAuth": False, "arm_patches": []}
+
+    class _FakeHttpResp:
+        def __init__(self, status_code: int, payload: dict) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeMigrationHttpClient:
+        def __init__(self, headers: dict[str, str] | None = None) -> None:
+            self.headers = headers or {}
+
+        def __enter__(self) -> "_FakeMigrationHttpClient":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def get(self, url: str, **kwargs: object) -> _FakeHttpResp:
+            if "Microsoft.CognitiveServices/accounts/" in url:
+                return _FakeHttpResp(200, {"properties": {"disableLocalAuth": cloud_state["disableLocalAuth"]}})
+            return _FakeHttpResp(200, {"data": [{"id": "gpt-5.4"}]})
+
+        def patch(self, url: str, json: dict | None = None, **kwargs: object) -> _FakeHttpResp:  # noqa: A002
+            flag = bool(((json or {}).get("properties") or {}).get("disableLocalAuth"))
+            cloud_state["disableLocalAuth"] = flag
+            cloud_state["arm_patches"].append(flag)
+            return _FakeHttpResp(200, {"properties": {"disableLocalAuth": flag}})
+
+        def post(self, url: str, headers: dict[str, str] | None = None, json: dict | None = None, **kwargs: object) -> _FakeHttpResp:  # noqa: A002
+            hdrs = {**self.headers, **(headers or {})}
+            if "/listKeys" in url:
+                return _FakeHttpResp(200, {"key1": raw_secret_key1, "key2": "raw-live-key2-99001122"})
+            if "/openai/v1/responses" in url:
+                if "api-key" in hdrs:
+                    if cloud_state["disableLocalAuth"]:
+                        return _FakeHttpResp(401, {"error": {"message": "Local auth is disabled"}})
+                    return _FakeHttpResp(200, {"id": "resp-ok-key"})
+                if "Authorization" in hdrs:
+                    return _FakeHttpResp(200, {"id": "resp-ok-entra"})
+            return _FakeHttpResp(200, {})
+
+    bundle = client.app.state.demo_bundle
+    orig_mode = bundle.azure_ctl.mode
+    bundle.azure_ctl.mode = "live"
+    bundle.db.set_setting("connection_settings", {**bundle.db.get_setting("connection_settings"), "workspace_mode": "azure_live"})
+    client.put(
+        "/api/v1/architecture/consent",
+        json={
+            "l1_read_only_inventory": True,
+            "l1_azure_monitor_metrics": True,
+            "l2_live_benchmark_probes": True,
+            "l3_allow_resource_mutations": True,
+            "confirmed_by": "test-admin@contoso.com",
+        },
+    )
+    # Start res-sweden-01 in key_vault / API-Key-open state (disable_local_auth=0)
+    client.patch(
+        "/api/v1/foundry/resources/res-sweden-01/security-mode",
+        json={"security_mode": "key_vault", "disable_local_auth": False},
+    )
+    monkeypatch.setattr(bundle.azure_ctl, "get_bearer_token", lambda *_a, **_kw: "fake-arm-token-xyz")
+    monkeypatch.setattr(bundle.azure_ctl, "get_resource_cognitive_token", lambda *_a, **_kw: "fake-entra-cog-token-xyz")
+    monkeypatch.setattr(security_and_azure, "build_resilient_http_client", lambda headers=None: _FakeMigrationHttpClient(headers))
+
+    try:
+        # 2a. Failure in post_probe AFTER ARM PATCH -> MUST automatically roll back ARM disableLocalAuth=False AND DB state, and verify recovery 200 OK!
+        rb_res = client.post(
+            "/api/v1/foundry/resources/res-sweden-01/migrate-auth",
+            json={
+                "target_mode": "entra_rbac",
+                "probe_deployment": "claude-sonnet-4.5",
+                "execution_mode": "live_azure",
+                "simulate_failure_stage": "post_probe",
+            },
+        )
+        assert rb_res.status_code == 200
+        rb_json = rb_res.json()
+        assert rb_json["status"] == "rolled_back"
+        assert rb_json["rolled_back"] is True
+        assert cloud_state["arm_patches"] == [True, False]
+        assert cloud_state["disableLocalAuth"] is False
+        assert rb_json["pre_probe"]["ok"] is True
+        assert rb_json["rollback_probe"]["ok"] is True
+        assert rb_json["rollback_probe"]["auth_kind"] == "api_key"
+        assert raw_secret_key1 not in json.dumps(rb_json)
+
+        with bundle.db.connect() as conn:
+            restored_row = conn.execute("SELECT security_mode, disable_local_auth FROM foundry_resources WHERE id = 'res-sweden-01'").fetchone()
+        assert restored_row["security_mode"] == "key_vault"
+        assert int(restored_row["disable_local_auth"]) == 0
+
+        # 2b. Clean End-to-End Success (`API Key -> Entra RBAC` + Old Key Rejection Verified + Codex Zsh Script Generated!)
+        ok_res = client.post(
+            "/api/v1/foundry/resources/res-sweden-01/migrate-auth",
+            json={
+                "target_mode": "entra_rbac",
+                "probe_deployment": "claude-sonnet-4.5",
+                "execution_mode": "live_azure",
+            },
+        )
+        assert ok_res.status_code == 200
+        ok_json = ok_res.json()
+        assert ok_json["status"] == "succeeded"
+        assert ok_json["rolled_back"] is False
+        assert cloud_state["disableLocalAuth"] is True
+        assert ok_json["pre_probe"]["auth_kind"] == "api_key"
+        assert ok_json["post_probe"]["auth_kind"] == "entra_bearer"
+        assert ok_json["post_probe"]["ok"] is True
+        assert ok_json["post_probe"]["legacy_key_rejected"] is True
+        assert ok_json["post_probe"]["legacy_key_status_code"] == 401
+        assert "az account get-access-token" in ok_json["codex_entra_bundle"]["zsh_token_script"]
+        assert raw_secret_key1 not in json.dumps(ok_json)
+
+        hist = client.get("/api/v1/foundry/auth-migrations").json()["items"]
+        assert len(hist) >= 2
+        assert raw_secret_key1 not in json.dumps(hist)
+    finally:
+        bundle.azure_ctl.mode = orig_mode
+
+
+
 
 
 

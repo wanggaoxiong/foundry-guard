@@ -26,6 +26,7 @@ import { MaskedSecretInput } from "./components/ActionPrimitives";
 import type {
   AlertEventItem,
   AlertRetentionPolicy,
+  AuthMigrationReceipt,
   CacheMeta,
   CloudAccount,
   DirectLedgerBucket,
@@ -136,6 +137,7 @@ export const App: React.FC = () => {
       created_at: string;
       steps: Array<{ step: number; name: string; detail: string }>;
     }>;
+    recent_auth_migrations?: AuthMigrationReceipt[];
   } | null>(null);
   const [principals, setPrincipals] = useState<Principal[]>([]);
   const [ledger, setLedger] = useState<{
@@ -398,7 +400,7 @@ export const App: React.FC = () => {
             </div>
             <div>
               <div className="text-[14px] font-semibold tracking-tight text-[#1D1D1F]">Foundry Guard</div>
-              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance · v4.9</div>
+              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance · v5.0</div>
             </div>
           </div>
 
@@ -707,6 +709,7 @@ export const App: React.FC = () => {
                   resources={inventory.resources}
                   principals={principals}
                   rotations={inventory.recent_rotations}
+                  authMigrations={inventory.recent_auth_migrations || []}
                   availableModels={availableModels}
                   deployments={pulse.watermarks}
                   onRefreshInventory={() => refreshInventoryOnly(false)}

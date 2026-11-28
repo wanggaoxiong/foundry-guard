@@ -297,6 +297,7 @@ export interface FoundryResource {
   name: string;
   subscription_id: string;
   subscription_name?: string;
+  tenant_id?: string;
   account_id?: string;
   account_alias?: string;
   resource_group: string;
@@ -307,6 +308,9 @@ export interface FoundryResource {
   disable_local_auth: number;
   diagnostic_logging: number;
   active_client_tools?: string[];
+  deployed_probe_models?: string[];
+  recommended_probe_model?: string;
+  codex_entra_zsh_script?: string;
   key_vault_name: string;
   active_key_slot: string;
   key1_masked: string;
@@ -315,6 +319,47 @@ export interface FoundryResource {
   token_expires_at: string;
   rotation_interval_days: number;
   last_rotated_at: string;
+}
+
+export interface ConnectivityProbeResult {
+  ok: boolean;
+  status_code: number;
+  latency_ms: number;
+  auth_kind: string;
+  credential_masked: string;
+  model_tested: string;
+  wire_protocol: string;
+  detail: string;
+  legacy_key_rejected?: boolean;
+  legacy_key_status_code?: number;
+}
+
+export interface AuthMigrationReceipt {
+  id?: string;
+  migration_id?: string;
+  status: "succeeded" | "rolled_back";
+  rolled_back: boolean;
+  error_reason?: string;
+  execution_mode: string;
+  resource_id: string;
+  resource_name: string;
+  from_mode: string;
+  to_mode: SecurityMode;
+  probe_model: string;
+  available_models?: string[];
+  pre_probe: ConnectivityProbeResult;
+  post_probe: ConnectivityProbeResult;
+  rollback_probe?: ConnectivityProbeResult | null;
+  steps: Array<{ step: number; name: string; status: string; detail: string }>;
+  remediation_cli: string;
+  codex_entra_bundle?: {
+    tenant_id: string;
+    az_binary_path: string;
+    zsh_token_script: string;
+    rbac_grant_cli: string;
+    key_vault_create_cli: string;
+  };
+  created_at: string;
 }
 
 export interface QuotaCell {
@@ -776,12 +821,16 @@ export interface UnifiedLedgerAnalytics {
 
 export interface FinopsScenarioPreset {
   id: string;
+  modality?: "text" | "realtime_voice";
   label: string;
   subtitle: string;
   daily_requests: number;
   avg_input_tokens: number;
-  cache_hit_ratio: number;
+  cache_hit_pct?: number;
+  cache_hit_ratio?: number;
   avg_output_tokens: number;
+  daily_voice_sessions?: number;
+  avg_session_minutes?: number;
 }
 
 export interface AlertEventItem {

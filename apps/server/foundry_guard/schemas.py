@@ -56,6 +56,22 @@ class SecurityModeUpdateRequest(BaseModel):
     execute_live_azure: bool = False
 
 
+class ResourceConnectivityProbeRequest(BaseModel):
+    deployment_name: str = ""
+    auth_override: Literal["auto", "entra_bearer", "api_key"] = "auto"
+    execute_live_azure: bool = True
+
+
+class ResourceAuthMigrationRequest(BaseModel):
+    target_mode: SecurityMode
+    probe_deployment: str = ""
+    key_vault_name: str = ""
+    secret_name: str = ""
+    disable_local_auth_on_entra: bool = True
+    execution_mode: Literal["dry_run", "live_azure", "drill_rollback"] = "live_azure"
+    simulate_failure_stage: Literal["", "candidate_auth", "cloud_apply", "post_probe"] = ""
+
+
 class DeploymentCreateRequest(BaseModel):
     subscription_id: str | None = None
     resource_group: str | None = None
@@ -222,11 +238,14 @@ class BenchmarkRunRequest(BaseModel):
 
 
 class CostSimulationRequest(BaseModel):
+    modality: Literal["text", "realtime_voice"] = "text"
     daily_requests: int = Field(default=5000, ge=1, le=10000000)
     avg_input_tokens: int = Field(default=12000, ge=10, le=1000000)
     cache_hit_ratio: float = Field(default=0.70, ge=0.0, le=0.99)
     cache_write_ratio: float = Field(default=0.05, ge=0.0, le=0.50)
     avg_output_tokens: int = Field(default=1200, ge=1, le=200000)
+    daily_voice_sessions: int = Field(default=800, ge=1, le=1000000)
+    avg_session_minutes: float = Field(default=3.5, ge=0.2, le=240.0)
 
 
 CloudEnvironment = Literal["AzureCloud", "AzureChinaCloud"]

@@ -57,6 +57,8 @@ from .schemas import (
     PricingUpsertRequest,
     PrincipalCreateRequest,
     PrincipalPatchRequest,
+    ResourceAuthMigrationRequest,
+    ResourceConnectivityProbeRequest,
     SecurityModeUpdateRequest,
     TelemetryBusinessEventRequest,
     TelemetryIngestRequest,
@@ -860,6 +862,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             **inv,
             "quotas": b.azure_ctl.get_quota_matrix(),
             "recent_rotations": rotations,
+            "recent_auth_migrations": b.azure_ctl.list_auth_migrations(limit=15),
         }
 
     @app.post("/api/v1/foundry/sync")
@@ -917,6 +920,26 @@ def create_app(db_path: str | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/foundry/resources/{resource_id}/probe-connectivity")
+    def probe_resource_connectivity(resource_id: str, req: ResourceConnectivityProbeRequest) -> dict[str, Any]:
+        try:
+            return ctx().azure_ctl.probe_resource_connectivity_api(resource_id, req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/v1/foundry/resources/{resource_id}/migrate-auth")
+    def migrate_resource_auth(resource_id: str, req: ResourceAuthMigrationRequest) -> dict[str, Any]:
+        try:
+            return ctx().azure_ctl.migrate_resource_auth_with_rollback(resource_id, req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/foundry/auth-migrations")
+    def list_resource_auth_migrations(limit: int = Query(default=20, ge=1, le=100)) -> dict[str, Any]:
+        return {"items": ctx().azure_ctl.list_auth_migrations(limit=limit)}
 
     # --- 3. Fine-Grained Principals & Zero-Plaintext SHA-256 Virtual Keys ---
     @app.get("/api/v1/principals")

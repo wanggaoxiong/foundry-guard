@@ -22,8 +22,12 @@ interface BenchmarkResultRow {
 
 interface CostComparisonRow {
   model_name: string;
+  modality?: "text" | "realtime_voice";
   tier: string;
   is_deployed: boolean;
+  is_long_context?: boolean;
+  fit_badge?: string;
+  cost_per_minute_usd?: number;
   per_1k_calls_usd: number;
   daily_cost_usd: number;
   monthly_cost_usd: number;
@@ -34,42 +38,74 @@ interface CostComparisonRow {
   required_peak_tpm: number;
 }
 
+const resolvePresetCachePct = (sp: FinopsScenarioPreset): number => {
+  if (typeof sp.cache_hit_pct === "number" && Number.isFinite(sp.cache_hit_pct)) {
+    return Math.max(0, Math.min(95, Math.round(sp.cache_hit_pct)));
+  }
+  if (typeof sp.cache_hit_ratio === "number" && Number.isFinite(sp.cache_hit_ratio)) {
+    const scaled = sp.cache_hit_ratio <= 1 ? sp.cache_hit_ratio * 100 : sp.cache_hit_ratio;
+    return Math.max(0, Math.min(95, Math.round(scaled)));
+  }
+  return 70;
+};
+
 const DEFAULT_SCENARIO_PRESETS: FinopsScenarioPreset[] = [
   {
-    id: "codex_team",
-    label: "研发团队 Codex / IDE 编程",
-    subtitle: "30人团队 · 长代码上下文 + 75% Prompt 缓存复用",
-    daily_requests: 3600,
+    id: "codex_team_dev",
+    modality: "text",
+    label: "👨‍💻 研发团队 Codex / IDE 编程",
+    subtitle: "50 人研发团队多文件重构与代码评审（高 Prompt 缓存命中）",
+    daily_requests: 4500,
     avg_input_tokens: 18000,
-    cache_hit_ratio: 0.75,
-    avg_output_tokens: 900,
+    cache_hit_pct: 78,
+    cache_hit_ratio: 0.78,
+    avg_output_tokens: 1100,
   },
   {
-    id: "enterprise_rag",
-    label: "企业知识库 RAG 问答",
-    subtitle: "高频检索增强 · 12K 上下文 + 65% 系统提示与文档前缀缓存",
+    id: "enterprise_rag_kb",
+    modality: "text",
+    label: "📚 企业知识库 RAG 智能问答",
+    subtitle: "内网制度与技术文档检索回答（中等上下文 · 中等缓存复用）",
     daily_requests: 12000,
-    avg_input_tokens: 12000,
-    cache_hit_ratio: 0.65,
+    avg_input_tokens: 8500,
+    cache_hit_pct: 55,
+    cache_hit_ratio: 0.55,
     avg_output_tokens: 650,
   },
   {
-    id: "agent_workflow",
-    label: "多步 Agent 深度推理",
-    subtitle: "复杂工具编排 · 28K 多轮状态累积 + 80% 前缀命中",
+    id: "multi_agent_reasoning",
+    modality: "text",
+    label: "🤖 多步 Agent 深度规划与工具调用",
+    subtitle: "长链路自主工具编排与思考推理（超长上下文 + 高缓存复用）",
     daily_requests: 2000,
-    avg_input_tokens: 28000,
-    cache_hit_ratio: 0.8,
-    avg_output_tokens: 1800,
+    avg_input_tokens: 36000,
+    cache_hit_pct: 85,
+    cache_hit_ratio: 0.85,
+    avg_output_tokens: 2400,
   },
   {
-    id: "doc_batch",
-    label: "批量单据 / 财报提取",
-    subtitle: "每次独立文档 · 缓存命中率低 (15%) · 适合高性价比模型",
-    daily_requests: 8000,
-    avg_input_tokens: 9000,
+    id: "batch_doc_extraction",
+    modality: "text",
+    label: "📄 批量合同 / 单据结构化提取",
+    subtitle: "非交互高吞吐单据解析流水线（低缓存命中 · 输出精炼 JSON）",
+    daily_requests: 25000,
+    avg_input_tokens: 5200,
+    cache_hit_pct: 15,
     cache_hit_ratio: 0.15,
-    avg_output_tokens: 500,
+    avg_output_tokens: 420,
+  },
+  {
+    id: "realtime_voice_agent",
+    modality: "realtime_voice",
+    label: "🎙️ 实时语音客服 / AI 语音坐席",
+    subtitle: "WebRTC 全双工低延迟打断对话（按通话分钟独立核算，对比级联 STT+TTS）",
+    daily_requests: 800,
+    avg_input_tokens: 6000,
+    cache_hit_pct: 60,
+    cache_hit_ratio: 0.6,
+    avg_output_tokens: 2600,
+    daily_voice_sessions: 800,
+    avg_session_minutes: 3.5,
   },
 ];
 
@@ -105,12 +141,16 @@ export const BenchmarkArenaView: React.FC<{
     }>
   >([]);
 
-  // Equal-condition What-If Cost Simulator Sliders
+  // Equal-condition What-If Cost Simulator Sliders (Text/Code Track vs Realtime Voice Track)
+  const [simModality, setSimModality] = useState<"text" | "realtime_voice">("text");
   const [dailyReqs, setDailyReqs] = useState(5000);
   const [avgInputTok, setAvgInputTok] = useState(12000);
   const [cacheHitPct, setCacheHitPct] = useState(70);
   const [avgOutputTok, setAvgOutputTok] = useState(1200);
+  const [dailyVoiceSessions, setDailyVoiceSessions] = useState(800);
+  const [avgSessionMinutes, setAvgSessionMinutes] = useState(3.5);
   const [costRows, setCostRows] = useState<CostComparisonRow[]>([]);
+  const [simUpdating, setSimUpdating] = useState(false);
 
   useEffect(() => {
     void (async () => {
@@ -150,18 +190,35 @@ export const BenchmarkArenaView: React.FC<{
     setProbeModeUsed(res.probe_mode);
   };
 
-  const runCostSim = async () => {
-    const res = await apiFetch<{ comparisons: CostComparisonRow[] }>("/api/v1/benchmark/cost-sim", {
-      method: "POST",
-      body: JSON.stringify({
-        daily_requests: dailyReqs,
-        avg_input_tokens: avgInputTok,
-        cache_hit_ratio: cacheHitPct / 100.0,
-        cache_write_ratio: 0.05,
-        avg_output_tokens: avgOutputTok,
-      }),
-    });
-    setCostRows(res.comparisons);
+  const executeCostSimRequest = async (params: {
+    modality: "text" | "realtime_voice";
+    daily_requests: number;
+    avg_input_tokens: number;
+    cache_hit_pct: number;
+    avg_output_tokens: number;
+    daily_voice_sessions: number;
+    avg_session_minutes: number;
+  }) => {
+    const safePct = Number.isFinite(params.cache_hit_pct) ? Math.max(0, Math.min(95, params.cache_hit_pct)) : 70;
+    setSimUpdating(true);
+    try {
+      const res = await apiFetch<{ comparisons: CostComparisonRow[] }>("/api/v1/benchmark/cost-sim", {
+        method: "POST",
+        body: JSON.stringify({
+          modality: params.modality,
+          daily_requests: Math.max(1, Math.round(params.daily_requests)),
+          avg_input_tokens: Math.max(10, Math.round(params.avg_input_tokens)),
+          cache_hit_ratio: safePct / 100.0,
+          cache_write_ratio: 0.05,
+          avg_output_tokens: Math.max(1, Math.round(params.avg_output_tokens)),
+          daily_voice_sessions: Math.max(1, Math.round(params.daily_voice_sessions)),
+          avg_session_minutes: Math.max(0.2, params.avg_session_minutes),
+        }),
+      });
+      setCostRows(res.comparisons);
+    } finally {
+      setSimUpdating(false);
+    }
   };
 
   const hasMountedSim = useRef(false);
@@ -172,11 +229,19 @@ export const BenchmarkArenaView: React.FC<{
       return;
     }
     const timer = window.setTimeout(() => {
-      void runCostSim();
-    }, 220);
+      void executeCostSimRequest({
+        modality: simModality,
+        daily_requests: dailyReqs,
+        avg_input_tokens: avgInputTok,
+        cache_hit_pct: cacheHitPct,
+        avg_output_tokens: avgOutputTok,
+        daily_voice_sessions: dailyVoiceSessions,
+        avg_session_minutes: avgSessionMinutes,
+      });
+    }, 120);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dailyReqs, avgInputTok, cacheHitPct, avgOutputTok]);
+  }, [simModality, dailyReqs, avgInputTok, cacheHitPct, avgOutputTok, dailyVoiceSessions, avgSessionMinutes]);
 
   const deployedModelMap = new Map<string, Watermark[]>();
   for (const d of deployments) {
@@ -198,11 +263,27 @@ export const BenchmarkArenaView: React.FC<{
   const fallbackPool = deployedCandidates.length > 0 ? deployedCandidates : availableModels;
 
   const applyScenarioPreset = (sp: FinopsScenarioPreset) => {
+    const nextModality = sp.modality === "realtime_voice" ? "realtime_voice" : "text";
+    const nextPct = resolvePresetCachePct(sp);
+    const nextSessions = sp.daily_voice_sessions ?? 800;
+    const nextMins = sp.avg_session_minutes ?? 3.5;
     setActiveScenarioId(sp.id);
+    setSimModality(nextModality);
     setDailyReqs(sp.daily_requests);
     setAvgInputTok(sp.avg_input_tokens);
-    setCacheHitPct(Math.round(sp.cache_hit_ratio * 100));
+    setCacheHitPct(nextPct);
     setAvgOutputTok(sp.avg_output_tokens);
+    setDailyVoiceSessions(nextSessions);
+    setAvgSessionMinutes(nextMins);
+    void executeCostSimRequest({
+      modality: nextModality,
+      daily_requests: sp.daily_requests,
+      avg_input_tokens: sp.avg_input_tokens,
+      cache_hit_pct: nextPct,
+      avg_output_tokens: sp.avg_output_tokens,
+      daily_voice_sessions: nextSessions,
+      avg_session_minutes: nextMins,
+    });
   };
 
   return (
@@ -487,27 +568,53 @@ export const BenchmarkArenaView: React.FC<{
 
       {arenaSubMode === "cost" && (
       <div className="apple-card p-6 space-y-5">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Calculator className="h-4 w-4 text-[#0071E3]" />
             <div>
               <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
                 同等条件月度费用沙盘测算器 (What-If FinOps Calculator)
                 <HelpTip
-                  term="同等条件 4D 费用模型"
-                  what="在完全一致的请求频次、上下文长度与缓存命中率下，横向测算不同 Azure Foundry 模型与本机模型的真实月账单。"
-                  basis="月费用 = 日调用量 × 30天 × (未命中输入×输入价 + 缓存读×折扣价 + 5%缓存构建写 + 输出×输出价)"
+                  term="文本/长程模型 vs 实时语音流分轨测算"
+                  what="文本/编程/Agent 负载按四维 Token 与单笔 >272K 长程倍率实时比价；gpt-realtime-2.1 全双工实时语音流独立按通话分钟与音频 Token 测算，不再与文本单据场景混排。"
+                  basis="点击任一 Evaluate 场景卡片或拖动滑块将立即实时重算下方月账单。"
                 />
               </h3>
-              <p className="text-[12px] text-[#86868B]">支持一键套用 Azure Evaluate 典型行业负载模板，也可自由拖动滑块实时重算月账单</p>
+              <p className="text-[12px] text-[#86868B]">
+                支持一键套用 Azure Evaluate 行业模板或拖动滑块实时重算
+                {simUpdating && <span className="ml-2 text-[#0071E3]">· 重算中...</span>}
+              </p>
             </div>
+          </div>
+
+          <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[11.5px]">
+            <button
+              type="button"
+              onClick={() => setSimModality("text")}
+              className={`rounded-lg px-3 py-1 font-medium transition ${
+                simModality === "text" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"
+              }`}
+            >
+              文本 / 代码 / Agent 模型轨
+            </button>
+            <button
+              type="button"
+              onClick={() => setSimModality("realtime_voice")}
+              className={`rounded-lg px-3 py-1 font-medium transition ${
+                simModality === "realtime_voice" ? "bg-white text-[#0071E3] shadow-2xs" : "text-[#515154]"
+              }`}
+            >
+              🎙️ Realtime 实时语音轨
+            </button>
           </div>
         </div>
 
-        {/* Azure Evaluate-style One-Click Scenario Presets */}
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+        {/* Azure Evaluate-style One-Click Scenario Presets (4 Text + 1 Realtime Voice) */}
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
           {scenarioPresets.map((sp) => {
             const active = activeScenarioId === sp.id;
+            const isVoice = sp.modality === "realtime_voice";
+            const pct = resolvePresetCachePct(sp);
             return (
               <button
                 key={sp.id}
@@ -516,70 +623,181 @@ export const BenchmarkArenaView: React.FC<{
                 className={`rounded-2xl border p-3 text-left transition ${
                   active
                     ? "border-[#0071E3] bg-[#0071E3]/[0.06] ring-1 ring-[#0071E3]/25"
+                    : isVoice
+                    ? "border-indigo-500/20 bg-indigo-50/25 hover:border-indigo-500/40"
                     : "border-black/[0.07] bg-white hover:border-black/20"
                 }`}
               >
-                <div className="flex items-center justify-between gap-1">
-                  <span className="text-[12px] font-semibold text-[#1D1D1F]">{sp.label}</span>
-                  <span className="rounded-full bg-[#F5F5F7] px-2 py-0.5 text-[10px] font-mono-tabular text-[#515154]">
-                    {Math.round(sp.cache_hit_ratio * 100)}% 缓存
+                <div className="flex items-start justify-between gap-1.5">
+                  <span className="text-[12px] font-semibold text-[#1D1D1F] leading-snug">{sp.label}</span>
+                  <span className="shrink-0 whitespace-nowrap rounded-full bg-[#F5F5F7] px-2 py-0.5 text-[10px] font-mono-tabular text-[#515154]">
+                    {pct}% 缓存
                   </span>
                 </div>
                 <div className="mt-1 text-[10.5px] text-[#86868B] line-clamp-2">{sp.subtitle}</div>
-                <div className="mt-1.5 text-[10px] font-mono-tabular text-[#515154]">
-                  {sp.daily_requests.toLocaleString()} 次/日 · 入 {(sp.avg_input_tokens / 1000).toFixed(0)}K / 出 {sp.avg_output_tokens}
+                <div className="mt-1.5 text-[10px] font-mono-tabular text-[#515154] whitespace-nowrap truncate">
+                  {isVoice
+                    ? `${(sp.daily_voice_sessions ?? 800).toLocaleString()} 通/日 · 均 ${sp.avg_session_minutes ?? 3.5} 分钟`
+                    : `${sp.daily_requests.toLocaleString()} 次/日 · 入 ${(sp.avg_input_tokens / 1000).toFixed(1).replace(/\.0$/, "")}K / 出 ${sp.avg_output_tokens}`}
                 </div>
               </button>
             );
           })}
         </div>
 
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4 rounded-2xl bg-[#F5F5F7]/75 p-4 text-[12px]">
-          <div>
-            <div className="flex justify-between mb-1">
-              <span className="text-[#515154]">日均请求次数</span>
-              <span className="font-mono-tabular font-semibold">{dailyReqs.toLocaleString()} 次/天</span>
+        {simModality === "text" ? (
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4 rounded-2xl bg-[#F5F5F7]/75 p-4 text-[12px]">
+            <div>
+              <div className="flex justify-between mb-1">
+                <span className="text-[#515154]">日均请求次数</span>
+                <span className="font-mono-tabular font-semibold">{dailyReqs.toLocaleString()} 次/天</span>
+              </div>
+              <input
+                type="range"
+                min={100}
+                max={50000}
+                step={100}
+                value={dailyReqs}
+                onChange={(e) => {
+                  setActiveScenarioId("custom");
+                  setDailyReqs(Number(e.target.value));
+                }}
+                className="w-full accent-[#1D1D1F]"
+              />
             </div>
-            <input type="range" min={100} max={50000} step={100} value={dailyReqs} onChange={(e) => { setActiveScenarioId("custom"); setDailyReqs(Number(e.target.value)); }} className="w-full accent-[#1D1D1F]" />
-          </div>
-          <div>
-            <div className="flex justify-between mb-1">
-              <span className="text-[#515154]">单次平均输入上下文</span>
-              <span className="font-mono-tabular font-semibold">{formatNumber(avgInputTok)} tok</span>
+            <div>
+              <div className="flex justify-between mb-1">
+                <span className="text-[#515154]">单次平均输入上下文</span>
+                <span className={`font-mono-tabular font-semibold ${avgInputTok > 272000 ? "text-amber-700" : ""}`}>
+                  {formatNumber(avgInputTok)} tok {avgInputTok > 272000 ? "(>272K长程)" : ""}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={1000}
+                max={320000}
+                step={1000}
+                value={avgInputTok}
+                onChange={(e) => {
+                  setActiveScenarioId("custom");
+                  setAvgInputTok(Number(e.target.value));
+                }}
+                className="w-full accent-[#1D1D1F]"
+              />
             </div>
-            <input type="range" min={1000} max={64000} step={1000} value={avgInputTok} onChange={(e) => { setActiveScenarioId("custom"); setAvgInputTok(Number(e.target.value)); }} className="w-full accent-[#1D1D1F]" />
-          </div>
-          <div>
-            <div className="flex justify-between mb-1">
-              <span className="text-[#515154]">Prompt 缓存命中率</span>
-              <span className="font-mono-tabular font-semibold text-indigo-600">{cacheHitPct}%</span>
+            <div>
+              <div className="flex justify-between mb-1">
+                <span className="text-[#515154]">Prompt 缓存命中率</span>
+                <span className="font-mono-tabular font-semibold text-indigo-600">{cacheHitPct}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={90}
+                step={5}
+                value={cacheHitPct}
+                onChange={(e) => {
+                  setActiveScenarioId("custom");
+                  setCacheHitPct(Number(e.target.value));
+                }}
+                className="w-full accent-indigo-600"
+              />
             </div>
-            <input type="range" min={0} max={90} step={5} value={cacheHitPct} onChange={(e) => { setActiveScenarioId("custom"); setCacheHitPct(Number(e.target.value)); }} className="w-full accent-indigo-600" />
-          </div>
-          <div>
-            <div className="flex justify-between mb-1">
-              <span className="text-[#515154]">单次平均输出长度</span>
-              <span className="font-mono-tabular font-semibold">{formatNumber(avgOutputTok)} tok</span>
+            <div>
+              <div className="flex justify-between mb-1">
+                <span className="text-[#515154]">单次平均输出长度</span>
+                <span className="font-mono-tabular font-semibold">{formatNumber(avgOutputTok)} tok</span>
+              </div>
+              <input
+                type="range"
+                min={100}
+                max={8000}
+                step={100}
+                value={avgOutputTok}
+                onChange={(e) => {
+                  setActiveScenarioId("custom");
+                  setAvgOutputTok(Number(e.target.value));
+                }}
+                className="w-full accent-[#1D1D1F]"
+              />
             </div>
-            <input type="range" min={100} max={8000} step={100} value={avgOutputTok} onChange={(e) => { setActiveScenarioId("custom"); setAvgOutputTok(Number(e.target.value)); }} className="w-full accent-[#1D1D1F]" />
           </div>
-        </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 rounded-2xl bg-indigo-50/55 border border-indigo-500/15 p-4 text-[12px]">
+            <div>
+              <div className="flex justify-between mb-1">
+                <span className="text-[#515154]">日均语音会话通数</span>
+                <span className="font-mono-tabular font-semibold">{dailyVoiceSessions.toLocaleString()} 通/天</span>
+              </div>
+              <input
+                type="range"
+                min={50}
+                max={10000}
+                step={50}
+                value={dailyVoiceSessions}
+                onChange={(e) => {
+                  setActiveScenarioId("custom");
+                  setDailyVoiceSessions(Number(e.target.value));
+                }}
+                className="w-full accent-[#0071E3]"
+              />
+            </div>
+            <div>
+              <div className="flex justify-between mb-1">
+                <span className="text-[#515154]">单通平均对话时长</span>
+                <span className="font-mono-tabular font-semibold">
+                  {avgSessionMinutes.toFixed(1)} 分钟（日共 {Math.round(dailyVoiceSessions * avgSessionMinutes).toLocaleString()} 分钟）
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.5}
+                max={20}
+                step={0.5}
+                value={avgSessionMinutes}
+                onChange={(e) => {
+                  setActiveScenarioId("custom");
+                  setAvgSessionMinutes(Number(e.target.value));
+                }}
+                className="w-full accent-[#0071E3]"
+              />
+            </div>
+            <div>
+              <div className="flex justify-between mb-1">
+                <span className="text-[#515154]">系统设定与多轮语音缓存复用</span>
+                <span className="font-mono-tabular font-semibold text-indigo-600">{cacheHitPct}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={90}
+                step={5}
+                value={cacheHitPct}
+                onChange={(e) => {
+                  setActiveScenarioId("custom");
+                  setCacheHitPct(Number(e.target.value));
+                }}
+                className="w-full accent-indigo-600"
+              />
+            </div>
+          </div>
+        )}
 
         <div className="overflow-x-auto">
           <table className="w-full text-left text-[12px]">
             <thead>
               <tr className="border-b border-black/[0.06] text-[11px] uppercase tracking-wider text-[#86868B]">
-                <th className="pb-2.5">对比模型</th>
-                <th className="pb-2.5">每千次调用成本</th>
+                <th className="pb-2.5">{simModality === "realtime_voice" ? "语音架构 / 模型方案" : "对比模型 (纯文本/编程轨)"}</th>
+                <th className="pb-2.5">{simModality === "realtime_voice" ? "每分钟通话成本" : "每千次调用成本"}</th>
                 <th className="pb-2.5">预估日账单</th>
                 <th className="pb-2.5">预估月度实付 (30天)</th>
                 <th className="pb-2.5">缓存每月净省</th>
-                <th className="pb-2.5">参考 TTFT / 速率</th>
+                <th className="pb-2.5">参考首响 / 速率</th>
                 <th className="pb-2.5 text-right">建议分配 TPM</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-black/[0.05] font-mono-tabular">
-              {costRows.slice(0, 12).map((row) => (
+              {costRows.slice(0, 14).map((row) => (
                 <tr key={row.model_name} className={row.tier === "local_edge" ? "bg-emerald-50/40" : ""}>
                   <td className="py-2.5 font-sans font-medium text-[#1D1D1F]">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -590,14 +808,29 @@ export const BenchmarkArenaView: React.FC<{
                         ) : (
                           <span className="rounded-full bg-black/[0.06] px-2 py-0.5 text-[10px] text-[#86868B]">本机未运行 · 省费对比参考</span>
                         )
+                      ) : row.tier === "cascaded_pipeline" ? (
+                        <span className="rounded-full bg-indigo-500/10 px-2 py-0.5 text-[10px] text-indigo-700">级联替代参考</span>
                       ) : row.is_deployed ? (
                         <span className="rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[10px] text-[#0071E3]">当前订阅已部署</span>
                       ) : (
                         <span className="rounded-full bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-800">目录参考单价</span>
                       )}
+                      {row.fit_badge && (
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] ${
+                            row.is_long_context ? "bg-amber-500/15 text-amber-900 font-semibold" : "bg-[#F5F5F7] text-[#515154]"
+                          }`}
+                        >
+                          {row.fit_badge}
+                        </span>
+                      )}
                     </div>
                   </td>
-                  <td className="py-2.5">${row.per_1k_calls_usd.toFixed(2)}</td>
+                  <td className="py-2.5">
+                    {simModality === "realtime_voice" && typeof row.cost_per_minute_usd === "number"
+                      ? `$${row.cost_per_minute_usd.toFixed(3)} / min`
+                      : `$${row.per_1k_calls_usd.toFixed(2)}`}
+                  </td>
                   <td className="py-2.5">${row.daily_cost_usd.toFixed(2)}</td>
                   <td className="py-2.5 font-semibold text-[#1D1D1F]">${row.monthly_cost_usd.toLocaleString()}</td>
                   <td className="py-2.5 text-emerald-600 font-medium">省 ${row.monthly_cache_savings_usd.toLocaleString()}</td>

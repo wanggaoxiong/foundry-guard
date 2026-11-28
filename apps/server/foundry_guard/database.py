@@ -596,6 +596,11 @@ class Database:
             if "max_prompt_tokens" not in bt_cols:
                 conn.execute("ALTER TABLE cloud_direct_bucket_tiers ADD COLUMN max_prompt_tokens INTEGER NOT NULL DEFAULT 0")
 
+            # Self-heal contradictory resource rows where cloud/Azure Policy already disabled local API keys (disable_local_auth=1)
+            conn.execute(
+                "UPDATE foundry_resources SET security_mode = 'entra_rbac' WHERE disable_local_auth = 1 AND security_mode != 'entra_rbac'"
+            )
+
             # Backfill hashes & migrate any legacy plaintext secrets to encrypted envelopes
             for row in conn.execute("SELECT id, virtual_key, virtual_key_hash FROM principals").fetchall():
                 if not row["virtual_key_hash"] and row["virtual_key"] and not row["virtual_key"].startswith("["):

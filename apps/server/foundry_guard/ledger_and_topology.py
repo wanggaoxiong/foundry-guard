@@ -824,16 +824,22 @@ class UnifiedLedgerAndTopologyEngine:
                 key=lambda x: (x["cost_usd"], x["tokens"], x["calls"]),
                 reverse=True,
             )
+            dep_cnt = sum(1 for d in inv["deployments"] if d["resource_name"] == r["name"])
+            r_kind = str(r.get("kind") or "AIServices")
+            is_empty_classic = bool(r_kind == "OpenAI" and dep_cnt == 0 and int(st["calls"]) == 0)
             foundry_targets.append(
                 {
                     "id": r["id"],
                     "name": r["name"],
+                    "kind": r_kind,
+                    "resource_kind_label": "经典 OpenAI" if r_kind == "OpenAI" else "Foundry",
+                    "is_classic_empty_openai": is_empty_classic,
                     "region": r["region"],
                     "subscription_name": r.get("subscription_name", ""),
-                    "security_mode": r["security_mode"],
+                    "security_mode": "entra_rbac" if int(r["disable_local_auth"]) == 1 else r["security_mode"],
                     "disable_local_auth": r["disable_local_auth"],
                     "active_client_tools": r.get("active_client_tools", []),
-                    "deployments_count": sum(1 for d in inv["deployments"] if d["resource_name"] == r["name"]),
+                    "deployments_count": dep_cnt,
                     "window_calls": int(st["calls"]),
                     "window_tokens": int(st["tokens"]),
                     "window_cost_usd": round(float(st["cost_usd"]), 4),
@@ -842,7 +848,7 @@ class UnifiedLedgerAndTopologyEngine:
                 }
             )
         foundry_targets.sort(
-            key=lambda ft: (ft["window_calls"] > 0, ft["window_cost_usd"], ft["deployments_count"]),
+            key=lambda ft: (not ft["is_classic_empty_openai"], ft["window_calls"] > 0, ft["window_cost_usd"], ft["deployments_count"]),
             reverse=True,
         )
 

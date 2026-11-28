@@ -506,6 +506,7 @@ export const AccessAndKeysView: React.FC<{
   const [wizardModel, setWizardModel] = useState<string>("");
   const [wizardKvName, setWizardKvName] = useState<string>("");
   const [showZshHelper, setShowZshHelper] = useState<boolean>(false);
+  const [showFoldedClassicOpenAi, setShowFoldedClassicOpenAi] = useState<boolean>(false);
   const [copiedSnippet, setCopiedSnippet] = useState<string | null>(null);
   const [cardProbeResults, setCardProbeResults] = useState<Record<string, ConnectivityProbeResult>>({});
   const [migrationReceipt, setMigrationReceipt] = useState<AuthMigrationReceipt | null>(null);
@@ -771,6 +772,10 @@ export const AccessAndKeysView: React.FC<{
   };
 
   const wizardResource = resources.find((r) => r.id === wizardResId) || null;
+  const primaryResources = resources.filter((r) => !r.is_classic_empty_openai);
+  const foldedClassicResources = resources.filter((r) => r.is_classic_empty_openai);
+  const displayedResources =
+    showFoldedClassicOpenAi || primaryResources.length === 0 ? resources : primaryResources;
 
   const activePrincipals = principals.filter((p) => p.status === "active");
   const frozenPrincipals = principals.filter((p) => p.status !== "active");
@@ -840,10 +845,11 @@ export const AccessAndKeysView: React.FC<{
         </div>
 
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-          {resources.map((r) => {
+          {displayedResources.map((r) => {
             const st = modeBadgeStyle(r);
             const quickProbe = cardProbeResults[r.id];
             const isWizardOpen = wizardResId === r.id;
+            const isClassicOpenAi = r.kind === "OpenAI";
             return (
               <div
                 key={r.id}
@@ -854,8 +860,24 @@ export const AccessAndKeysView: React.FC<{
                 <div className="space-y-3 min-w-0">
                   <div className="flex items-start justify-between gap-2 min-w-0">
                     <div className="min-w-0 flex-1">
-                      <div className="text-[14px] font-semibold text-[#1D1D1F] truncate" title={r.name}>
-                        {r.name}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[14px] font-semibold text-[#1D1D1F] truncate" title={r.name}>
+                          {r.name}
+                        </span>
+                        <span
+                          className={`shrink-0 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[9.5px] font-semibold ${
+                            isClassicOpenAi
+                              ? "bg-slate-500/12 text-slate-700"
+                              : "bg-[#0071E3]/10 text-[#0071E3]"
+                          }`}
+                          title={
+                            isClassicOpenAi
+                              ? "传统单模态 Azure OpenAI 资源 (kind=OpenAI，仅限 OpenAI 模型)"
+                              : "新一代 Microsoft Foundry 多模型统一资源 (kind=AIServices)"
+                          }
+                        >
+                          {isClassicOpenAi ? "经典 Azure OpenAI" : "Microsoft Foundry"}
+                        </span>
                       </div>
                       <div className="text-[11px] font-mono-tabular text-[#86868B] truncate">
                         {r.subscription_name ? `${r.subscription_name} · ` : ""}Region: {r.region} · RG: {r.resource_group}
@@ -920,7 +942,10 @@ export const AccessAndKeysView: React.FC<{
                         type="button"
                         onClick={() => {
                           openMigrationWizard(r, m);
-                          void switchSecurityMode(r.id, m);
+                          // Never overwrite cloud disable_local_auth=1 locally without running verified cloud ARM migration!
+                          if (!(r.disable_local_auth === 1 && m !== "entra_rbac")) {
+                            void switchSecurityMode(r.id, m);
+                          }
                         }}
                         className={`rounded-lg py-1.5 font-medium transition whitespace-nowrap ${
                           r.security_mode === m
@@ -1026,6 +1051,26 @@ export const AccessAndKeysView: React.FC<{
             );
           })}
         </div>
+
+        {/* Auto-Collapsed 0-Deployment Classic Azure OpenAI Test Resources Bar */}
+        {foldedClassicResources.length > 0 && primaryResources.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-black/[0.06] bg-[#F5F5F7]/75 px-4 py-2.5 text-[12px] text-[#515154]">
+            <span>
+              已区分传统单模态资产：{foldedClassicResources.length} 个 <strong>0 模型部署的经典 Azure OpenAI 测试资源</strong>（
+              {foldedClassicResources
+                .map((cr) => `${cr.name}${cr.disable_local_auth === 1 ? " · 企业策略已禁静态Key" : ""}`)
+                .join("、")}
+              ）默认折叠，避免干扰 Microsoft Foundry 生产视图。
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowFoldedClassicOpenAi((v) => !v)}
+              className="shrink-0 font-semibold text-[#0071E3] hover:underline"
+            >
+              {showFoldedClassicOpenAi ? "收起经典 OpenAI 测试资源 ▴" : "展开查看经典 OpenAI 资源 ▾"}
+            </button>
+          </div>
+        )}
 
         {/* Inline Transactional Auth Migration, Pre/Post Probe & Auto-Rollback Workbench */}
         {wizardResource && (

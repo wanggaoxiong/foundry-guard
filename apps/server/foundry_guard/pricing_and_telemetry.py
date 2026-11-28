@@ -1216,8 +1216,18 @@ class TelemetryEngine:
         # Calculate Static Cloud Asset Security Posture Score (0-100) + actionable findings
         score = 100
         findings: list[dict[str, Any]] = []
+        dep_count_by_res: dict[str, int] = {}
+        for d_item in dep_rows_all:
+            rn_d = str(d_item.get("resource_name") or "")
+            dep_count_by_res[rn_d] = dep_count_by_res.get(rn_d, 0) + 1
+
         for r in resources:
-            if not r["diagnostic_logging"]:
+            is_empty_classic_openai = (
+                str(r.get("kind") or "AIServices") == "OpenAI"
+                and dep_count_by_res.get(r["name"], 0) == 0
+            )
+            # Do not penalize or raise noisy findings on 0-deployment classic Azure OpenAI shells when local auth is already disabled!
+            if not r["diagnostic_logging"] and not is_empty_classic_openai:
                 score -= 8
                 findings.append(
                     {
@@ -1228,14 +1238,15 @@ class TelemetryEngine:
                         "action": "enable_diagnostics",
                     }
                 )
-            if r["security_mode"] != "entra_rbac" and not r["disable_local_auth"]:
+            if int(r["disable_local_auth"]) == 0 and r["security_mode"] != "entra_rbac":
+                kind_tag = " [经典 Azure OpenAI]" if str(r.get("kind") or "") == "OpenAI" else ""
                 score -= 4
                 findings.append(
                     {
                         "resource_id": r["id"],
                         "resource_name": r["name"],
                         "region": r["region"],
-                        "issue": f"{r['name']} 仍允许静态明文 Key 访问，建议切换至 Entra RBAC 免密或启用自动轮换",
+                        "issue": f"{r['name']}{kind_tag} 仍允许静态明文 Key 访问，建议切换至 Entra RBAC 免密或启用自动轮换",
                         "action": "harden_entra_rbac",
                     }
                 )

@@ -8,6 +8,7 @@ set -euo pipefail
 ENGINE="litellm"            # litellm | newapi
 MODE="auto"                 # auto | check-only | adopt-only | provision
 PORT=""
+PORT_EXPLICIT="false"
 INSTALL_DIR="${HOME}/.foundry-guard/gateway"
 AZURE_ENDPOINT=""
 AZURE_API_KEY="${FG_BOOTSTRAP_AZURE_API_KEY:-}"
@@ -51,7 +52,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --engine) ENGINE="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
-    --port) PORT="$2"; shift 2 ;;
+    --port) PORT="$2"; PORT_EXPLICIT="true"; shift 2 ;;
     --install-dir) INSTALL_DIR="$2"; shift 2 ;;
     --azure-endpoint) AZURE_ENDPOINT="$2"; shift 2 ;;
     --azure-api-key) AZURE_API_KEY="$2"; shift 2 ;;
@@ -140,8 +141,8 @@ if command -v curl >/dev/null 2>&1; then
   fi
 fi
 
-# 2b. Check running Docker containers if HTTP check didn't match custom port
-if [[ "$EXISTING_DETECTED" == "false" && "$DOCKER_RUNNING" == "true" ]]; then
+# 2b. Check running Docker containers when probing default port
+if [[ "$EXISTING_DETECTED" == "false" && "$PORT_EXPLICIT" == "false" && "$DOCKER_RUNNING" == "true" ]]; then
   if [[ "$ENGINE" == "litellm" ]]; then
     MATCHED_CONTAINER="$(docker ps --format '{{.Names}}|{{.Image}}' | grep -Ei 'litellm' | head -n 1 || true)"
   else
@@ -154,16 +155,32 @@ if [[ "$EXISTING_DETECTED" == "false" && "$DOCKER_RUNNING" == "true" ]]; then
   fi
 fi
 
-# 2c. Check local process table for native Python / binary installs
-if [[ "$EXISTING_DETECTED" == "false" ]]; then
-  if [[ "$ENGINE" == "litellm" ]] && pgrep -f "litellm" >/dev/null 2>&1; then
-    EXISTING_DETECTED="true"
-    DETECTION_SOURCE="local_process:litellm"
-    DETECTED_VERSION="native-process"
-  elif [[ "$ENGINE" == "newapi" ]] && pgrep -f "new-api" >/dev/null 2>&1; then
-    EXISTING_DETECTED="true"
-    DETECTION_SOURCE="local_process:new-api"
-    DETECTED_VERSION="native-process"
+# 2c. Check local process table for native daemon installs (strictly excluding self, parent shell, pytest & grep!)
+if [[ "$EXISTING_DETECTED" == "false" && "$PORT_EXPLICIT" == "false" ]]; then
+  SELF_PID="$$"
+  PARENT_PID="${PPID:-0}"
+  if [[ "$ENGINE" == "litellm" ]]; then
+    NATIVE_MATCH="$(ps -eo pid=,args= 2>/dev/null | awk -v sp="$SELF_PID" -v pp="$PARENT_PID" '
+      $1 != sp && $1 != pp && $0 !~ /bootstrap-gateway\.sh/ && $0 !~ /pytest/ && $0 !~ /awk/ {
+        if ($0 ~ /(^|[[:space:]]|\/)litellm([[:space:]]|$)/) { print $1; exit }
+      }
+    ' || true)"
+    if [[ -n "$NATIVE_MATCH" ]]; then
+      EXISTING_DETECTED="true"
+      DETECTION_SOURCE="local_process:litellm"
+      DETECTED_VERSION="native-process"
+    fi
+  elif [[ "$ENGINE" == "newapi" ]]; then
+    NATIVE_MATCH="$(ps -eo pid=,args= 2>/dev/null | awk -v sp="$SELF_PID" -v pp="$PARENT_PID" '
+      $1 != sp && $1 != pp && $0 !~ /bootstrap-gateway\.sh/ && $0 !~ /pytest/ && $0 !~ /awk/ {
+        if ($0 ~ /(^|[[:space:]]|\/)(new-api|one-api)([[:space:]]|$)/) { print $1; exit }
+      }
+    ' || true)"
+    if [[ -n "$NATIVE_MATCH" ]]; then
+      EXISTING_DETECTED="true"
+      DETECTION_SOURCE="local_process:new-api"
+      DETECTED_VERSION="native-process"
+    fi
   fi
 fi
 

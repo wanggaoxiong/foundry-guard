@@ -1979,6 +1979,127 @@ def test_v50_whatif_preset_recalc_realtime_track_and_transactional_auth_auto_rol
         bundle.azure_ctl.mode = orig_mode
 
 
+def test_v501_classic_openai_vs_foundry_badge_fold_and_azure_policy_disable_local_auth_reconcile(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from foundry_guard import security_and_azure
+    from foundry_guard.database import utc_now_iso
+
+    bundle = client.app.state.demo_bundle
+    now_iso = utc_now_iso()
+
+    # 1. Insert a 0-deployment classic Azure OpenAI resource (`test-anta`, kind="OpenAI") with contradictory
+    #    stale DB state (`security_mode='key_vault'` while corporate Azure Policy has `disable_local_auth=1`)
+    with bundle.db.connect() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO foundry_resources (
+                id, name, subscription_id, resource_group, region, endpoint, kind, security_mode,
+                disable_local_auth, diagnostic_logging, key_vault_name, active_key_slot,
+                key1_masked, key2_masked, token_renewal_minutes, token_expires_at,
+                rotation_interval_days, last_rotated_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "res-test-anta",
+                "test-anta",
+                "1c407d54-0f88-4ab5-bd4e-2ce2289ca6e3",
+                "AI",
+                "eastus",
+                "https://test-anta.openai.azure.com/",
+                "OpenAI",
+                "key_vault",
+                1,
+                0,
+                "kv-test-anta",
+                "key1",
+                "live••••key1",
+                "live••••key2",
+                45,
+                now_iso,
+                14,
+                now_iso,
+                now_iso,
+            ),
+        )
+
+    # 2. Verify Pulse raises ZERO false remediation findings on `test-anta` (disable_local_auth=1 & 0-dep classic OpenAI!)
+    pulse = client.get("/api/v1/pulse").json()
+    finding_names = [f["resource_name"] for f in pulse["security_findings"]]
+    assert "test-anta" not in finding_names
+
+    # 3. Verify Inventory self-heals `security_mode` -> `entra_rbac` and flags `is_classic_empty_openai = True`!
+    inv = client.get("/api/v1/foundry/inventory").json()
+    anta = next(r for r in inv["resources"] if r["name"] == "test-anta")
+    assert anta["security_mode"] == "entra_rbac"
+    assert anta["disable_local_auth"] == 1
+    assert anta["resource_kind_label"] == "经典 Azure OpenAI"
+    assert anta["is_classic_empty_openai"] is True
+
+    topo = client.get("/api/v1/topology/live").json()
+    anta_topo = next(t for t in topo["foundry_targets"] if t["name"] == "test-anta")
+    assert anta_topo["is_classic_empty_openai"] is True
+    # Active/Foundry targets sort ahead of dormant classic empty OpenAI shells
+    assert topo["foundry_targets"][0]["name"] != "test-anta"
+
+    # 4. Verify Corporate Azure Policy `RequestDisallowedByPolicy` when attempting to enable local keys is caught & auto-rolled-back!
+    class _PolicyDenyHttp:
+        def __init__(self, headers: dict[str, str] | None = None) -> None:
+            self.headers = headers or {}
+
+        def __enter__(self) -> "_PolicyDenyHttp":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def get(self, url: str, **kwargs: object) -> object:
+            class _R:
+                status_code = 200
+                text = '{"properties":{"disableLocalAuth":true}}'
+
+                @staticmethod
+                def json() -> dict:
+                    return {"properties": {"disableLocalAuth": True}}
+
+            return _R()
+
+        def patch(self, url: str, **kwargs: object) -> object:
+            class _Deny:
+                status_code = 403
+                text = '{"error":{"code":"RequestDisallowedByPolicy","message":"Resource test-anta was disallowed by policy."}}'
+
+            return _Deny()
+
+    orig_mode = bundle.azure_ctl.mode
+    bundle.azure_ctl.mode = "live"
+    bundle.db.set_setting("connection_settings", {**bundle.db.get_setting("connection_settings"), "workspace_mode": "azure_live"})
+    client.put(
+        "/api/v1/architecture/consent",
+        json={
+            "l1_read_only_inventory": True,
+            "l1_azure_monitor_metrics": True,
+            "l2_live_benchmark_probes": True,
+            "l3_allow_resource_mutations": True,
+            "confirmed_by": "policy-test@contoso.com",
+        },
+    )
+    monkeypatch.setattr(bundle.azure_ctl, "get_bearer_token", lambda *_a, **_kw: "fake-arm-tok")
+    monkeypatch.setattr(bundle.azure_ctl, "get_resource_cognitive_token", lambda *_a, **_kw: "fake-cog-tok")
+    monkeypatch.setattr(security_and_azure, "build_resilient_http_client", lambda headers=None: _PolicyDenyHttp(headers))
+    try:
+        pol_res = client.post(
+            "/api/v1/foundry/resources/res-test-anta/migrate-auth",
+            json={"target_mode": "auto_rotation", "execution_mode": "live_azure"},
+        ).json()
+        assert pol_res["status"] == "rolled_back"
+        assert pol_res["rolled_back"] is True
+        assert "Azure Policy" in pol_res["error_reason"]
+    finally:
+        bundle.azure_ctl.mode = orig_mode
+
+
+
 
 
 

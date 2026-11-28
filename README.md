@@ -1,6 +1,6 @@
 # Foundry Guard
 
-**Apple × Figma 极简风格 · 事务级云端鉴权自动改造与失败无损回滚、Evaluate 文本/Realtime 分轨沙盘、四路流向图与四维时序精算平台 (v5.0)**
+**Apple × Figma 极简风格 · 事务级云端鉴权自动改造与失败无损回滚、Foundry vs 经典 OpenAI 智能分流、Evaluate 分轨沙盘与四维时序精算平台 (v5.0.1)**
 
 Foundry Guard 为企业安全、可观测、零摩擦地使用 **Microsoft Azure Foundry**（并支持可选协同纳管企业 **GitHub Copilot Business/Enterprise 席位与超额 Azure ACR 账单**）提供一站式闭环控制舱，彻底解决 API Key 共享泄露、Token 被盗刷、跨 Region 盲试配额失败、瀑布流界面难理解、以及多网关/Codex 终端配置割裂等痛点。
 

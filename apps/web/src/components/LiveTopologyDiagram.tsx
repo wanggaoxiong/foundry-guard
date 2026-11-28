@@ -137,6 +137,7 @@ export const LiveTopologyDiagram: React.FC<{
 }> = ({ pulse, windowHours, activePathFilter, onSelectPath, onNavigateTab }) => {
   const [topo, setTopo] = useState<LiveTopologyData | null>(null);
   const [expandedDiagram, setExpandedDiagram] = useState<boolean>(true);
+  const [showFoldedClassic, setShowFoldedClassic] = useState<boolean>(false);
   const [selectedInfo, setSelectedInfo] = useState<{ title: string; body: string; actionTab?: TabId } | null>(null);
 
   const liveRefreshSig = `${windowHours}:${pulse?.window_24h.total_requests ?? 0}:${pulse?.window_24h.total_tokens ?? 0}:${pulse?.cache_meta?.last_synced_at ?? ""}`;
@@ -163,7 +164,11 @@ export const LiveTopologyDiagram: React.FC<{
   const newapiCalls = sLive?.newapi_gateway ? sLive.newapi_gateway.calls : pNewapi?.calls || 0;
   const newapiCost = sLive?.newapi_gateway ? sLive.newapi_gateway.cost_usd : pNewapi?.cost_usd || 0;
 
-  const targets = topo.foundry_targets.slice(0, 4);
+  const foldedClassicTargets = topo.foundry_targets.filter((t) => t.is_classic_empty_openai);
+  const visiblePool = showFoldedClassic
+    ? topo.foundry_targets
+    : topo.foundry_targets.filter((t) => !t.is_classic_empty_openai);
+  const targets = (visiblePool.length > 0 ? visiblePool : topo.foundry_targets).slice(0, 4);
 
   // Pure Azure Foundry 4-Path SVG Coordinate System (980 x 292 — extra top breathing room & active model pills!)
   const pathNodes = [
@@ -580,8 +585,10 @@ export const LiveTopologyDiagram: React.FC<{
                     opacity={resActive ? 1 : 0.82}
                     onClick={() =>
                       setSelectedInfo({
-                        title: `Azure Foundry 云资产：${ft.name} (${ft.region})`,
-                        body: `${fullModelsInspector} ｜ 所属订阅：${ft.subscription_name || "当前默认订阅"} · 共部署 ${ft.deployments_count} 个模型。`,
+                        title: `${ft.kind === "OpenAI" ? "经典 Azure OpenAI" : "Microsoft Foundry"} 资产：${ft.name} (${ft.region})`,
+                        body: `${fullModelsInspector} ｜ 资源类型：${
+                          ft.kind === "OpenAI" ? "经典 Azure OpenAI (仅限 OpenAI 模型)" : "Microsoft Foundry (AIServices 多模型)"
+                        } · 所属订阅：${ft.subscription_name || "当前默认订阅"} · 共部署 ${ft.deployments_count} 个模型。`,
                         actionTab: "studio",
                       })
                     }
@@ -593,14 +600,19 @@ export const LiveTopologyDiagram: React.FC<{
                       height={ft.h}
                       rx="14"
                       fill="#FFFFFF"
-                      stroke={resActive ? "#10B981" : "#D1E4FF"}
+                      stroke={resActive ? "#10B981" : ft.kind === "OpenAI" ? "#CBD5E1" : "#D1E4FF"}
                       strokeWidth={resActive ? "1.8" : "1.2"}
                     />
-                    <circle cx="758" cy={ft.y + 19} r="4" fill={resActive ? "#10B981" : "#0071E3"} />
+                    <circle
+                      cx="758"
+                      cy={ft.y + 19}
+                      r="4"
+                      fill={resActive ? "#10B981" : ft.kind === "OpenAI" ? "#64748B" : "#0071E3"}
+                    />
                     <text x="770" y={ft.y + 22} fontSize="11.2" fontWeight="600" fill="#1D1D1F">
-                      {ft.name.length > 15 ? `${ft.name.slice(0, 14)}…` : ft.name}
+                      {ft.name.length > 14 ? `${ft.name.slice(0, 13)}…` : ft.name}
                     </text>
-                    {resActive && (
+                    {resActive ? (
                       <text
                         x="952"
                         y={ft.y + 22}
@@ -611,6 +623,17 @@ export const LiveTopologyDiagram: React.FC<{
                         fill="#059669"
                       >
                         {formatUsd(ft.window_cost_usd || 0)}
+                      </text>
+                    ) : (
+                      <text
+                        x="952"
+                        y={ft.y + 21}
+                        textAnchor="end"
+                        fontSize="9"
+                        fontWeight="600"
+                        fill={ft.kind === "OpenAI" ? "#64748B" : "#0071E3"}
+                      >
+                        {ft.kind === "OpenAI" ? "经典OpenAI" : "Foundry"}
                       </text>
                     )}
                     <text x="770" y={ft.y + 37} fontSize="9.5" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#515154">
@@ -638,6 +661,27 @@ export const LiveTopologyDiagram: React.FC<{
               })}
             </svg>
           </div>
+
+          {foldedClassicTargets.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#F5F5F7]/85 px-3.5 py-2 text-[11px] text-[#515154]">
+              <span>
+                {showFoldedClassic
+                  ? `当前已展开显示 ${foldedClassicTargets.length} 个 0 部署经典 Azure OpenAI 测试资源（${foldedClassicTargets
+                      .map((t) => t.name)
+                      .join(", ")} · 区别于 Microsoft Foundry 多模型资产）`
+                  : `已默认折叠 ${foldedClassicTargets.length} 个 0 部署的经典 Azure OpenAI 测试资源（${foldedClassicTargets
+                      .map((t) => t.name)
+                      .join(", ")}），聚焦 Microsoft Foundry 活跃资产`}
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowFoldedClassic((v) => !v)}
+                className="shrink-0 font-medium text-[#0071E3] hover:underline"
+              >
+                {showFoldedClassic ? "重新折叠经典空资源" : "展开查看经典 OpenAI 资源"}
+              </button>
+            </div>
+          )}
 
           {/* On-Demand Compact Node Inspector Strip (Only appears when user clicks a node!) */}
           {selectedInfo && (

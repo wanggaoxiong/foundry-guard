@@ -667,6 +667,7 @@ class AzureFoundryControlEngine:
                                 endpoint = excluded.endpoint,
                                 kind = excluded.kind,
                                 disable_local_auth = excluded.disable_local_auth,
+                                security_mode = CASE WHEN excluded.disable_local_auth = 1 THEN 'entra_rbac' ELSE foundry_resources.security_mode END,
                                 diagnostic_logging = excluded.diagnostic_logging
                             """,
                             r_row,
@@ -860,6 +861,18 @@ class AzureFoundryControlEngine:
                 r["active_client_tools"] = detected_clients
 
                 res_deps = deps_by_res_name.get(r["name"], [])
+                if int(r.get("disable_local_auth") or 0) == 1 and r.get("security_mode") != "entra_rbac":
+                    r["security_mode"] = "entra_rbac"
+                    conn.execute("UPDATE foundry_resources SET security_mode = 'entra_rbac' WHERE id = ?", (r["id"],))
+                r_kind_str = str(r.get("kind") or "AIServices")
+                r["deployments_count"] = len(res_deps)
+                r["resource_kind_label"] = "经典 Azure OpenAI" if r_kind_str == "OpenAI" else "Microsoft Foundry"
+                r["is_classic_empty_openai"] = bool(
+                    r_kind_str == "OpenAI"
+                    and len(res_deps) == 0
+                    and direct_res_active.get(r["name"], 0) == 0
+                    and not tools_by_res.get(r["name"])
+                )
                 probe_candidates = [
                     d["deployment_name"]
                     for d in sorted(
@@ -1893,6 +1906,11 @@ class AzureFoundryControlEngine:
             ) as http:
                 pr = http.patch(f"{acct_arm_url}?api-version=2023-05-01", json={"properties": {"disableLocalAuth": flag}})
                 if pr.status_code >= 400:
+                    err_low = pr.text.lower()
+                    if not flag and ("requestdisallowedbypolicy" in err_low or "policyviolation" in err_low):
+                        raise RuntimeError(
+                            "企业租户 Azure Policy 策略已强制全局禁用静态 API Key (RequestDisallowedByPolicy)，已由公司策略兜底免密保护，自动无损保持 Entra 免密状态"
+                        )
                     raise RuntimeError(f"Azure ARM PATCH disableLocalAuth={flag} 失败 (HTTP {pr.status_code}): {pr.text[:160]}")
 
         try:

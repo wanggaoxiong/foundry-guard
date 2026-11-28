@@ -106,5 +106,8 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
     expect(accessSource).toContain("/migrate-auth");
     expect(accessSource).toContain("/probe-connectivity");
     expect(accessSource).toContain("drill_rollback");
+    expect(accessSource).toContain("经典 Azure OpenAI");
+    expect(accessSource).toContain("Microsoft Foundry");
+    expect(accessSource).toContain("is_classic_empty_openai");
   });
 });

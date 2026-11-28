@@ -304,6 +304,9 @@ export interface FoundryResource {
   region: string;
   endpoint: string;
   kind: string;
+  resource_kind_label?: string;
+  deployments_count?: number;
+  is_classic_empty_openai?: boolean;
   security_mode: SecurityMode;
   disable_local_auth: number;
   diagnostic_logging: number;
@@ -542,6 +545,9 @@ export interface LiveTopologyData {
   foundry_targets: Array<{
     id: string;
     name: string;
+    kind?: string;
+    resource_kind_label?: string;
+    is_classic_empty_openai?: boolean;
     region: string;
     subscription_name: string;
     security_mode: SecurityMode;

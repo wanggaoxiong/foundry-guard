@@ -1317,6 +1317,108 @@ def test_v46_alert_ack_auto_archive_unarchive_honest_delivery_and_retention_swee
     assert client.get("/api/v1/alerts").json()["counts"]["archived"] == 0
 
 
+def test_v461_azure_openai_cache_match_rate_discount_and_topology_resource_routing(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from foundry_guard import omni_collectors
+    from foundry_guard.database import utc_now_iso
+
+    now_iso = utc_now_iso()
+
+    class _FakeMonitorResp:
+        status_code = 200
+
+        @staticmethod
+        def json() -> dict:
+            return {
+                "value": [
+                    {
+                        "name": {"value": "AzureOpenAIRequests"},
+                        "timeseries": [
+                            {
+                                "metadatavalues": [{"name": {"value": "ModelDeploymentName"}, "value": "gpt-6-astra"}],
+                                "data": [{"timeStamp": now_iso, "total": 9}],
+                            }
+                        ],
+                    },
+                    {
+                        "name": {"value": "ProcessedPromptTokens"},
+                        "timeseries": [
+                            {
+                                "metadatavalues": [{"name": {"value": "ModelDeploymentName"}, "value": "gpt-6-astra"}],
+                                "data": [{"timeStamp": now_iso, "total": 1854772}],
+                            }
+                        ],
+                    },
+                    {
+                        "name": {"value": "GeneratedTokens"},
+                        "timeseries": [
+                            {
+                                "metadatavalues": [{"name": {"value": "ModelDeploymentName"}, "value": "gpt-6-astra"}],
+                                "data": [{"timeStamp": now_iso, "total": 2084}],
+                            }
+                        ],
+                    },
+                    {
+                        "name": {"value": "AzureOpenAIContextTokensCacheMatchRate"},
+                        "timeseries": [
+                            {
+                                "metadatavalues": [{"name": {"value": "ModelDeploymentName"}, "value": "gpt-6-astra"}],
+                                "data": [{"timeStamp": now_iso, "average": 83.04078}],
+                            }
+                        ],
+                    },
+                ]
+            }
+
+    class _FakeHttpClient:
+        def __enter__(self) -> "_FakeHttpClient":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def get(self, url: str, **kwargs: object) -> _FakeMonitorResp:
+            if "foundry-eastus2-prod" in url:
+                return _FakeMonitorResp()
+            empty = _FakeMonitorResp()
+            empty.json = lambda: {"value": []}  # type: ignore[method-assign]
+            return empty
+
+    bundle = client.app.state.demo_bundle
+    orig_mode = bundle.azure_ctl.mode
+    bundle.azure_ctl.mode = "live"
+    bundle.db.set_setting("connection_settings", {**bundle.db.get_setting("connection_settings"), "workspace_mode": "azure_live"})
+    monkeypatch.setattr(bundle.azure_ctl, "get_bearer_token", lambda *_a, **_kw: "fake-arm-token")
+    monkeypatch.setattr(omni_collectors, "build_resilient_http_client", lambda: _FakeHttpClient())
+    try:
+        res = bundle.collector.sync_azure_monitor_metrics(force=True, lookback_hours=24)
+        assert res["status"] == "ok"
+        assert res["buckets_upserted"] == 1
+    finally:
+        bundle.azure_ctl.mode = orig_mode
+
+    # 1. Verify OpenAI CacheMatchRate derived ~1.54M cache_read_tokens and discounted USD (~$1.19 instead of $4.66!)
+    p_direct = client.get("/api/v1/pulse?path_filter=direct").json()
+    assert p_direct["window_24h"]["total_requests"] == 9
+    assert p_direct["window_24h"]["cache_read_tokens"] >= 1540000
+    assert p_direct["window_24h"]["cache_hit_rate_pct"] >= 82.0
+    assert p_direct["window_24h"]["total_cost_usd"] < 1.30
+    assert p_direct["window_24h"]["cache_savings_usd"] > 3.40
+
+    # 2. Verify Live Topology marks ONLY foundry-eastus2-prod as active on "direct" and sorts it first!
+    topo = client.get("/api/v1/topology/live?window_hours=24").json()
+    p1 = next(p for p in topo["paths"] if p["id"] == "direct")
+    assert p1["calls"] == 9
+    assert p1["active"] is True
+    top_target = topo["foundry_targets"][0]
+    assert top_target["name"] == "foundry-eastus2-prod"
+    assert top_target["window_calls"] >= 9
+    assert "direct" in top_target["active_paths"]
+    idle_targets = [t for t in topo["foundry_targets"] if t["name"] != "foundry-eastus2-prod"]
+    assert all("direct" not in t["active_paths"] for t in idle_targets)
+
+
 
 
 

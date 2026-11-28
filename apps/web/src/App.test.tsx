@@ -52,6 +52,12 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
     const topoSource = RAW_TSX_MODULES["./components/LiveTopologyDiagram.tsx"] || "";
     expect(topoSource).toContain("<svg");
     expect(topoSource).toContain("<animateMotion");
+    expect(topoSource).toContain("liveRefreshSig");
+    expect(topoSource).toContain("sLive.azure_monitor_direct");
+    expect(topoSource).toContain("active_paths");
+
+    const pulseSource = RAW_TSX_MODULES["./components/PulseAndStudioView.tsx"] || "";
+    expect(pulseSource).toContain("pulse={pulse}");
 
     const guardrailsSource = RAW_TSX_MODULES["./components/LedgerAndGuardrailsView.tsx"] || "";
     expect(guardrailsSource).toContain("确认并归档");

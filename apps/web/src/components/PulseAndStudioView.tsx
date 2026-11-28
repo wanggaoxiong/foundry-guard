@@ -321,6 +321,7 @@ export const PulseView: React.FC<{
 
           {/* Interactive Live End-to-End Architecture & Traffic Topology Diagram */}
           <LiveTopologyDiagram
+            pulse={pulse}
             windowHours={windowHours}
             activePathFilter={pathFilter}
             onSelectPath={onChangePathFilter}

@@ -13,7 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { apiFetch, formatUsd } from "../lib/api";
-import type { LiveTopologyData, PathFilter, TabId } from "../types/api";
+import type { LiveTopologyData, PathFilter, PulseSummary, TabId } from "../types/api";
 import { HelpTip } from "./ActionPrimitives";
 
 /**
@@ -130,99 +130,125 @@ export const CapabilityCompassStrip: React.FC<{
  * with directional Bezier curves and animated moving flow particles.
  */
 export const LiveTopologyDiagram: React.FC<{
+  pulse?: PulseSummary;
   windowHours: number;
   activePathFilter: PathFilter;
   onSelectPath: (pf: PathFilter) => void;
   onNavigateTab: (tab: TabId) => void;
-}> = ({ windowHours, activePathFilter, onSelectPath, onNavigateTab }) => {
+}> = ({ pulse, windowHours, activePathFilter, onSelectPath, onNavigateTab }) => {
   const [topo, setTopo] = useState<LiveTopologyData | null>(null);
   const [expandedDiagram, setExpandedDiagram] = useState<boolean>(true);
   const [selectedInfo, setSelectedInfo] = useState<{ title: string; body: string; actionTab?: TabId } | null>(null);
+
+  const liveRefreshSig = `${windowHours}:${pulse?.window_24h.total_requests ?? 0}:${pulse?.window_24h.total_tokens ?? 0}:${pulse?.cache_meta?.last_synced_at ?? ""}`;
 
   useEffect(() => {
     void apiFetch<LiveTopologyData>(`/api/v1/topology/live?window_hours=${windowHours}`)
       .then(setTopo)
       .catch(() => null);
-  }, [windowHours]);
+  }, [windowHours, liveRefreshSig]);
 
   if (!topo) return null;
 
   const pDirect = topo.paths.find((p) => p.id === "direct");
   const pBuiltin = topo.paths.find((p) => p.id === "builtin");
   const pExt = topo.paths.find((p) => p.id === "external");
+  const sLive = pulse?.three_path_sources;
+  const directCalls = sLive ? sLive.azure_monitor_direct.calls : pDirect?.calls || 0;
+  const directCost = sLive ? sLive.azure_monitor_direct.cost_usd : pDirect?.cost_usd || 0;
+  const builtinCalls = sLive ? sLive.builtin_gateway.calls : pBuiltin?.calls || 0;
+  const builtinCost = sLive ? sLive.builtin_gateway.cost_usd : pBuiltin?.cost_usd || 0;
+  const extCalls = sLive ? sLive.external_gateways.calls : pExt?.calls || 0;
+  const extCost = sLive ? sLive.external_gateways.cost_usd : pExt?.cost_usd || 0;
+
   const targets = topo.foundry_targets.slice(0, 3);
   const copilot = topo.github_copilot_track;
 
-  // SVG Coordinate System (980 x 320)
+  // SVG Coordinate System (980 x 326 — extra top breathing room so Path 1 never clips)
   const pathNodes = [
     {
       id: "direct" as PathFilter,
-      y: 24,
-      cy: 48,
+      y: 30,
+      cy: 56,
       color: "#10B981",
       title: "路径 1 · Azure Monitor 旁路",
       tag: "零侵入只读拉取",
-      calls: pDirect?.calls || 0,
-      cost: pDirect?.cost_usd || 0,
-      active: Boolean(pDirect?.active),
+      calls: directCalls,
+      cost: directCost,
+      active: directCalls > 0,
       detail: pDirect?.how_it_works || "",
     },
     {
       id: "builtin" as PathFilter,
-      y: 100,
-      cy: 124,
+      y: 106,
+      cy: 132,
       color: "#0071E3",
       title: "路径 2 · :8787/v1 受控网关",
       tag: "5W1H · 最小权限 · 秒级熔断",
-      calls: pBuiltin?.calls || 0,
-      cost: pBuiltin?.cost_usd || 0,
-      active: Boolean(pBuiltin?.active),
+      calls: builtinCalls,
+      cost: builtinCost,
+      active: builtinCalls > 0,
       detail: pBuiltin?.how_it_works || "",
     },
     {
       id: "external" as PathFilter,
-      y: 176,
-      cy: 200,
+      y: 182,
+      cy: 208,
       color: "#F59E0B",
       title: "路径 3 · LiteLLM / NewAPI",
       tag: "独立代理 · 免密长效桥接",
-      calls: pExt?.calls || 0,
-      cost: pExt?.cost_usd || 0,
-      active: Boolean(pExt?.active),
+      calls: extCalls,
+      cost: extCost,
+      active: extCalls > 0 || Boolean(pExt?.active && (pExt?.calls || 0) === 0 && !sLive),
       detail: pExt?.how_it_works || "",
     },
   ];
 
   const targetSlots = (targets.length > 0
     ? targets
-    : [{ id: "res-placeholder", name: "Azure Foundry 云资源", region: "eastus", deployments_count: 0, security_mode: "entra_rbac", subscription_name: "", disable_local_auth: 1 }]
+    : [
+        {
+          id: "res-placeholder",
+          name: "Azure Foundry 云资源",
+          region: "eastus",
+          deployments_count: 0,
+          security_mode: "entra_rbac" as const,
+          subscription_name: "",
+          disable_local_auth: 1,
+          window_calls: 0,
+          window_cost_usd: 0,
+          active_paths: [] as string[],
+        },
+      ]
   ).map((ft, idx) => ({
     ...ft,
-    y: 22 + idx * 74,
-    cy: 46 + idx * 74,
+    y: 30 + idx * 76,
+    cy: 56 + idx * 76,
   }));
 
   // Client -> Path curved edges
   const clientToPathEdges = [
-    { d: "M 218 62 C 275 62, 285 48, 342 48", color: "#10B981", active: pathNodes[0].active || activePathFilter === "direct", dur: "2.8s" },
-    { d: "M 218 62 C 275 62, 285 124, 342 124", color: "#0071E3", active: pathNodes[1].active || activePathFilter === "builtin", dur: "2.1s" },
-    { d: "M 218 164 C 275 164, 285 124, 342 124", color: "#0071E3", active: pathNodes[1].active || activePathFilter === "builtin", dur: "2.4s" },
-    { d: "M 218 164 C 275 164, 285 200, 342 200", color: "#F59E0B", active: pathNodes[2].active || activePathFilter === "external", dur: "3.0s" },
+    { d: "M 218 68 C 275 68, 285 56, 342 56", color: "#10B981", active: pathNodes[0].active || activePathFilter === "direct", dur: "2.6s" },
+    { d: "M 218 68 C 275 68, 285 132, 342 132", color: "#0071E3", active: pathNodes[1].active || activePathFilter === "builtin", dur: "2.1s" },
+    { d: "M 218 170 C 275 170, 285 132, 342 132", color: "#0071E3", active: pathNodes[1].active || activePathFilter === "builtin", dur: "2.4s" },
+    { d: "M 218 170 C 275 170, 285 208, 342 208", color: "#F59E0B", active: pathNodes[2].active || activePathFilter === "external", dur: "3.0s" },
     // SaaS Copilot independent lower track
-    { d: "M 218 274 C 275 274, 285 274, 342 274", color: "#6366F1", active: copilot.enabled, dur: "3.2s" },
-    { d: "M 618 274 C 675 274, 685 274, 742 274", color: "#6366F1", active: copilot.enabled, dur: "3.2s" },
+    { d: "M 218 284 C 275 284, 285 284, 342 284", color: "#6366F1", active: copilot.enabled, dur: "3.2s" },
+    { d: "M 618 284 C 675 284, 685 284, 742 284", color: "#6366F1", active: copilot.enabled, dur: "3.2s" },
   ];
 
-  // Path -> Cloud Foundry Resource curved edges
+  // Path -> Cloud Foundry Resource curved edges (Strictly highlights ONLY the target resources actually receiving traffic!)
   const pathToTargetEdges: Array<{ d: string; color: string; active: boolean; dur: string }> = [];
   pathNodes.forEach((pn, pIdx) => {
     targetSlots.forEach((ts, tIdx) => {
       const isFocused = activePathFilter === "all" || activePathFilter === pn.id;
+      const targetPaths = ts.active_paths || [];
+      const hasResourceTrafficOnPath = targetPaths.includes(pn.id);
       pathToTargetEdges.push({
         d: `M 618 ${pn.cy} C 678 ${pn.cy}, 682 ${ts.cy}, 742 ${ts.cy}`,
         color: pn.color,
-        active: isFocused && (pn.active || (pIdx === tIdx % pathNodes.length && activePathFilter === pn.id)),
-        dur: `${2.2 + pIdx * 0.4 + tIdx * 0.25}s`,
+        active: isFocused && pn.active && (hasResourceTrafficOnPath || targetPaths.length === 0 && tIdx === 0 && !targetSlots.some((x) => (x.active_paths || []).includes(pn.id))),
+        dur: `${2.1 + pIdx * 0.35 + tIdx * 0.2}s`,
       });
     });
   });
@@ -280,7 +306,7 @@ export const LiveTopologyDiagram: React.FC<{
         <div className="space-y-2.5">
           <div className="w-full overflow-x-auto rounded-2xl border border-black/[0.05] bg-gradient-to-b from-[#FBFBFC] to-[#F5F5F7]/70 p-2">
             <svg
-              viewBox="0 0 980 314"
+              viewBox="0 0 980 326"
               className="w-full min-w-[760px] h-auto select-none"
               role="img"
               aria-label="Foundry Guard 动态数据流向架构图"
@@ -313,9 +339,9 @@ export const LiveTopologyDiagram: React.FC<{
               </defs>
 
               {/* Column Headers */}
-              <text x="24" y="14" fontSize="10" fontWeight="600" fill="#86868B">① 调用源 (Clients)</text>
-              <text x="346" y="14" fontSize="10" fontWeight="600" fill="#86868B">② 采集与受控网关 (Paths · 点击过滤)</text>
-              <text x="746" y="14" fontSize="10" fontWeight="600" fill="#86868B">③ 云端推理资产 & ACR 账池</text>
+              <text x="24" y="18" fontSize="10" fontWeight="600" fill="#86868B">① 调用源 (Clients)</text>
+              <text x="346" y="18" fontSize="10" fontWeight="600" fill="#86868B">② 采集与受控网关 (Paths · 点击过滤)</text>
+              <text x="746" y="18" fontSize="10" fontWeight="600" fill="#86868B">③ 云端推理资产 & ACR 账池</text>
 
               {/* Directed Edges: Client -> Path */}
               {clientToPathEdges.map((edge, idx) => {
@@ -390,10 +416,10 @@ export const LiveTopologyDiagram: React.FC<{
                   })
                 }
               >
-                <rect x="18" y="34" width="200" height="56" rx="14" fill="#FFFFFF" stroke="#E5E5EA" strokeWidth="1.2" />
-                <circle cx="36" cy="54" r="4" fill="#0071E3" />
-                <text x="48" y="58" fontSize="12" fontWeight="600" fill="#1D1D1F">Codex CLI / App</text>
-                <text x="36" y="76" fontSize="10" fill="#86868B">直连微软云 或 :8787 受控代理</text>
+                <rect x="18" y="40" width="200" height="56" rx="14" fill="#FFFFFF" stroke={directCalls > 0 || builtinCalls > 0 ? "#10B981" : "#E5E5EA"} strokeWidth={directCalls > 0 || builtinCalls > 0 ? "1.6" : "1.2"} />
+                <circle cx="36" cy="60" r="4" fill="#0071E3" />
+                <text x="48" y="64" fontSize="12" fontWeight="600" fill="#1D1D1F">Codex CLI / App</text>
+                <text x="36" y="82" fontSize="10" fill="#86868B">直连微软云 或 :8787 受控代理</text>
               </g>
 
               <g
@@ -406,10 +432,10 @@ export const LiveTopologyDiagram: React.FC<{
                   })
                 }
               >
-                <rect x="18" y="136" width="200" height="56" rx="14" fill="#FFFFFF" stroke="#E5E5EA" strokeWidth="1.2" />
-                <circle cx="36" cy="156" r="4" fill="#F59E0B" />
-                <text x="48" y="160" fontSize="12" fontWeight="600" fill="#1D1D1F">Claude / IDE / SDK</text>
-                <text x="36" y="178" fontSize="10" fill="#86868B">多团队网关分发 · 4D 缓存计费</text>
+                <rect x="18" y="142" width="200" height="56" rx="14" fill="#FFFFFF" stroke="#E5E5EA" strokeWidth="1.2" />
+                <circle cx="36" cy="162" r="4" fill="#F59E0B" />
+                <text x="48" y="166" fontSize="12" fontWeight="600" fill="#1D1D1F">Claude / IDE / SDK</text>
+                <text x="36" y="184" fontSize="10" fill="#86868B">多团队网关分发 · 4D 缓存计费</text>
               </g>
 
               <g
@@ -422,10 +448,10 @@ export const LiveTopologyDiagram: React.FC<{
                   })
                 }
               >
-                <rect x="18" y="248" width="200" height="52" rx="14" fill="#EEF2FF" stroke="#C7D2FE" strokeWidth="1.2" />
-                <circle cx="36" cy="268" r="4" fill="#6366F1" />
-                <text x="48" y="271" fontSize="11.5" fontWeight="600" fill="#312E81">GitHub Copilot (EMEU)</text>
-                <text x="36" y="288" fontSize="9.8" fill="#4338CA">企业席位直连 GitHub SaaS</text>
+                <rect x="18" y="258" width="200" height="52" rx="14" fill="#EEF2FF" stroke="#C7D2FE" strokeWidth="1.2" />
+                <circle cx="36" cy="278" r="4" fill="#6366F1" />
+                <text x="48" y="281" fontSize="11.5" fontWeight="600" fill="#312E81">GitHub Copilot (EMEU)</text>
+                <text x="36" y="298" fontSize="9.8" fill="#4338CA">企业席位直连 GitHub SaaS</text>
               </g>
 
               {/* CENTER COLUMN NODES: 3 Paths + SaaS Billing */}
@@ -498,50 +524,77 @@ export const LiveTopologyDiagram: React.FC<{
                 className="cursor-pointer"
                 onClick={() => onNavigateTab("copilot_acr")}
               >
-                <rect x="342" y="248" width="276" height="52" rx="14" fill="#EEF2FF" stroke="#A5B4FC" strokeWidth="1.2" strokeDasharray="4 3" />
-                <text x="360" y="270" fontSize="11.5" fontWeight="600" fill="#312E81">
+                <rect x="342" y="258" width="276" height="52" rx="14" fill="#EEF2FF" stroke="#A5B4FC" strokeWidth="1.2" strokeDasharray="4 3" />
+                <text x="360" y="280" fontSize="11.5" fontWeight="600" fill="#312E81">
                   GitHub Billing API 席位与 PRU 监控
                 </text>
-                <text x="360" y="287" fontSize="9.8" fill="#4338CA">
+                <text x="360" y="297" fontSize="9.8" fill="#4338CA">
                   {copilot.enabled ? `已纳管 ${copilot.total_seats} 席 · 闲置 ${copilot.zombie_seats_30d} 席` : "可选开启 · 识别 >30d 僵尸席位与超额 PRU"}
                 </text>
               </g>
 
               {/* RIGHT COLUMN NODES: Real Azure Foundry Resources + Azure ACR */}
-              {targetSlots.map((ft) => (
-                <g
-                  key={ft.id}
-                  className="cursor-pointer"
-                  onClick={() =>
-                    setSelectedInfo({
-                      title: `Azure Foundry 云资产：${ft.name} (${ft.region})`,
-                      body: `所属订阅：${ft.subscription_name || "当前默认订阅"} · 云端部署 ${ft.deployments_count} 个模型 · 鉴权：${ft.security_mode}。`,
-                      actionTab: "studio",
-                    })
-                  }
-                >
-                  <rect x="742" y={ft.y} width="220" height="52" rx="14" fill="#FFFFFF" stroke="#D1E4FF" strokeWidth="1.4" />
-                  <circle cx="758" cy={ft.y + 20} r="4" fill="#0071E3" />
-                  <text x="770" y={ft.y + 23} fontSize="11.5" fontWeight="600" fill="#1D1D1F">
-                    {ft.name.length > 18 ? `${ft.name.slice(0, 17)}…` : ft.name}
-                  </text>
-                  <text x="770" y={ft.y + 40} fontSize="9.8" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#515154">
-                    {ft.region} · {ft.deployments_count} 模型
-                  </text>
-                </g>
-              ))}
+              {targetSlots.map((ft) => {
+                const resActive = (ft.window_calls || 0) > 0;
+                return (
+                  <g
+                    key={ft.id}
+                    className="cursor-pointer"
+                    onClick={() =>
+                      setSelectedInfo({
+                        title: `Azure Foundry 云资产：${ft.name} (${ft.region})`,
+                        body: `所属订阅：${ft.subscription_name || "当前默认订阅"} · 区间调用 ${ft.window_calls || 0} 次 (${formatUsd(ft.window_cost_usd || 0)}) · 云端部署 ${ft.deployments_count} 个模型 · 鉴权：${ft.security_mode}。`,
+                        actionTab: "studio",
+                      })
+                    }
+                  >
+                    <rect
+                      x="742"
+                      y={ft.y}
+                      width="220"
+                      height="52"
+                      rx="14"
+                      fill="#FFFFFF"
+                      stroke={resActive ? "#10B981" : "#D1E4FF"}
+                      strokeWidth={resActive ? "1.8" : "1.3"}
+                    />
+                    <circle cx="758" cy={ft.y + 20} r="4" fill={resActive ? "#10B981" : "#0071E3"} />
+                    <text x="770" y={ft.y + 23} fontSize="11.2" fontWeight="600" fill="#1D1D1F">
+                      {ft.name.length > 15 ? `${ft.name.slice(0, 14)}…` : ft.name}
+                    </text>
+                    {resActive && (
+                      <text
+                        x="950"
+                        y={ft.y + 23}
+                        textAnchor="end"
+                        fontSize="10"
+                        fontWeight="600"
+                        fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                        fill="#059669"
+                      >
+                        {formatUsd(ft.window_cost_usd || 0)}
+                      </text>
+                    )}
+                    <text x="770" y={ft.y + 40} fontSize="9.6" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#515154">
+                      {resActive
+                        ? `${ft.region} · ${ft.window_calls} calls · ${ft.deployments_count} 模型`
+                        : `${ft.region} · ${ft.deployments_count} 模型`}
+                    </text>
+                  </g>
+                );
+              })}
 
               {/* Right Azure ACR Node */}
               <g
                 className="cursor-pointer"
                 onClick={() => onNavigateTab("copilot_acr")}
               >
-                <rect x="742" y="248" width="220" height="52" rx="14" fill="#EEF2FF" stroke="#C7D2FE" strokeWidth="1.2" />
+                <rect x="742" y="258" width="220" height="52" rx="14" fill="#EEF2FF" stroke="#C7D2FE" strokeWidth="1.2" />
                 <Cpu className="hidden" />
-                <text x="758" y="270" fontSize="11.5" fontWeight="600" fill="#312E81">
+                <text x="758" y="280" fontSize="11.5" fontWeight="600" fill="#312E81">
                   Azure ACR 承诺消费池
                 </text>
-                <text x="758" y="287" fontSize="10" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#4338CA">
+                <text x="758" y="297" fontSize="10" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#4338CA">
                   {copilot.enabled ? `月度计入 ${formatUsd(copilot.total_azure_acr_impact_usd)}` : "$19/$39 席位 + $0.04/超额"}
                 </text>
               </g>

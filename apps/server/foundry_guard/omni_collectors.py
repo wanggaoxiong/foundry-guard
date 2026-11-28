@@ -141,11 +141,25 @@ class OmniTelemetryCollector:
                                 "api-version": "2021-05-01",
                                 "timespan": timespan,
                                 "interval": "PT15M",
-                                "metricnames": "AzureOpenAIRequests,ProcessedPromptTokens,GeneratedTokens,cacheReadInputTokens",
-                                "aggregation": "Total",
+                                "metricnames": "AzureOpenAIRequests,ProcessedPromptTokens,GeneratedTokens,cacheReadInputTokens,AzureOpenAIContextTokensCacheMatchRate",
+                                "aggregation": "Total,Average",
                                 "$filter": "ModelDeploymentName eq '*'",
                             },
                         )
+                        if resp.status_code == 400:
+                            # Fallback for sovereign/legacy regions without AzureOpenAIContextTokensCacheMatchRate
+                            resp = http.get(
+                                url,
+                                headers={"Authorization": f"Bearer {arm_token}"},
+                                params={
+                                    "api-version": "2021-05-01",
+                                    "timespan": timespan,
+                                    "interval": "PT15M",
+                                    "metricnames": "AzureOpenAIRequests,ProcessedPromptTokens,GeneratedTokens,cacheReadInputTokens",
+                                    "aggregation": "Total",
+                                    "$filter": "ModelDeploymentName eq '*'",
+                                },
+                            )
                         if resp.status_code != 200:
                             continue
                         payload = resp.json()
@@ -157,8 +171,9 @@ class OmniTelemetryCollector:
                     except Exception:
                         continue
 
-                    # Pivot by (deployment_name, timestamp)
-                    buckets: dict[tuple[str, str], dict[str, int]] = {}
+                    # Pivot by (deployment_name, timestamp) — supports both explicit cacheReadInputTokens (MaaS/Anthropic)
+                    # AND AzureOpenAIContextTokensCacheMatchRate % (Azure OpenAI /v1/responses & chat Prompt Caching)!
+                    buckets: dict[tuple[str, str], dict[str, float]] = {}
                     for m_obj in payload.get("value", []):
                         m_name = (m_obj.get("name") or {}).get("value", "")
                         for ts_series in m_obj.get("timeseries", []):
@@ -168,14 +183,26 @@ class OmniTelemetryCollector:
                                 "unmapped",
                             )
                             for pt in ts_series.get("data", []):
+                                raw_ts = str(pt.get("timeStamp") or "")
+                                norm_ts = raw_ts.replace("Z", "+00:00") if raw_ts.endswith("Z") else raw_ts
+                                if m_name == "AzureOpenAIContextTokensCacheMatchRate":
+                                    avg_pct = float(pt.get("average") or 0.0)
+                                    if avg_pct <= 0.0:
+                                        continue
+                                    cell = buckets.setdefault(
+                                        (dep_name, norm_ts),
+                                        {"reqs": 0, "prompt": 0, "cache_read": 0, "output": 0, "cache_rate_sum": 0.0, "cache_rate_cnt": 0},
+                                    )
+                                    cell["cache_rate_sum"] += min(100.0, max(0.0, avg_pct))
+                                    cell["cache_rate_cnt"] += 1
+                                    continue
+
                                 val = int(round(float(pt.get("total") or 0.0)))
                                 if val <= 0:
                                     continue
-                                raw_ts = str(pt.get("timeStamp") or "")
-                                norm_ts = raw_ts.replace("Z", "+00:00") if raw_ts.endswith("Z") else raw_ts
                                 cell = buckets.setdefault(
                                     (dep_name, norm_ts),
-                                    {"reqs": 0, "prompt": 0, "cache_read": 0, "output": 0},
+                                    {"reqs": 0, "prompt": 0, "cache_read": 0, "output": 0, "cache_rate_sum": 0.0, "cache_rate_cnt": 0},
                                 )
                                 if m_name == "AzureOpenAIRequests":
                                     cell["reqs"] += val
@@ -187,17 +214,24 @@ class OmniTelemetryCollector:
                                     cell["cache_read"] += val
 
                     for (dep_name, norm_ts), vals in buckets.items():
-                        if vals["reqs"] == 0 and vals["prompt"] == 0 and vals["output"] == 0:
+                        reqs_i = int(vals["reqs"])
+                        prompt_i = int(vals["prompt"])
+                        cache_read_i = int(vals["cache_read"])
+                        output_i = int(vals["output"])
+                        if reqs_i == 0 and prompt_i == 0 and output_i == 0:
                             continue
+                        if cache_read_i == 0 and prompt_i > 0 and vals["cache_rate_cnt"] > 0:
+                            match_pct = vals["cache_rate_sum"] / vals["cache_rate_cnt"]
+                            cache_read_i = min(prompt_i, int(round(prompt_i * (match_pct / 100.0))))
                         model_name = dep_models.get((r_name, dep_name), dep_name)
-                        uncached_in = max(0, vals["prompt"] - vals["cache_read"])
+                        uncached_in = max(0, prompt_i - cache_read_i)
                         cost_res = self.telemetry.calculate_cost(
                             model_name,
                             {
                                 "uncached_input_tokens": uncached_in,
-                                "cache_read_tokens": vals["cache_read"],
+                                "cache_read_tokens": cache_read_i,
                                 "cache_write_tokens": 0,
-                                "output_tokens": vals["output"],
+                                "output_tokens": output_i,
                             },
                         )
                         bucket_id = hashlib.sha256(f"{r_name}:{dep_name}:{norm_ts}".encode()).hexdigest()[:20]
@@ -209,11 +243,11 @@ class OmniTelemetryCollector:
                                 r_name,
                                 dep_name,
                                 model_name,
-                                max(1, vals["reqs"]),
-                                vals["prompt"],
-                                vals["cache_read"],
-                                vals["output"],
-                                vals["prompt"] + vals["output"],
+                                max(1, reqs_i),
+                                prompt_i,
+                                cache_read_i,
+                                output_i,
+                                prompt_i + output_i,
                                 cost_res["cost_usd"],
                                 synced_iso,
                             )

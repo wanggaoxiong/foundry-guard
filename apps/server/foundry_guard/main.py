@@ -385,8 +385,17 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return ctx().gh_copilot.get_summary(workspace_mode=active_mode["mode"])
 
     @app.get("/api/v1/topology/live")
-    def get_live_architecture_topology(window_hours: int = Query(default=24, ge=1, le=720)) -> dict[str, Any]:
-        return ctx().ledger_hub.get_live_topology(workspace_mode=active_mode["mode"], window_hours=window_hours)
+    def get_live_architecture_topology(
+        window_hours: int = Query(default=24, ge=1, le=720),
+        account_id: str | None = None,
+        subscription_id: str | None = None,
+    ) -> dict[str, Any]:
+        return ctx().ledger_hub.get_live_topology(
+            workspace_mode=active_mode["mode"],
+            window_hours=window_hours,
+            account_id=account_id,
+            subscription_id=subscription_id,
+        )
 
     @app.get("/api/v1/system/daemon")
     def get_system_daemon_status() -> dict[str, Any]:

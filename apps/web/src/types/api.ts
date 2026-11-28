@@ -482,6 +482,10 @@ export interface LiveTopologyData {
     disable_local_auth: number;
     active_client_tools?: string[];
     deployments_count: number;
+    window_calls?: number;
+    window_tokens?: number;
+    window_cost_usd?: number;
+    active_paths?: string[];
   }>;
   github_copilot_track: {
     enabled: boolean;

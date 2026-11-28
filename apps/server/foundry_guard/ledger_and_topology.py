@@ -649,13 +649,113 @@ class UnifiedLedgerAndTopologyEngine:
             "github_copilot": gh_summary,
         }
 
-    def get_live_topology(self, workspace_mode: str = "azure_live", window_hours: int = 24) -> dict[str, Any]:
+    def get_live_topology(
+        self,
+        workspace_mode: str = "azure_live",
+        window_hours: int = 24,
+        account_id: str | None = None,
+        subscription_id: str | None = None,
+    ) -> dict[str, Any]:
         """Builds real-time node & animated edge topology explaining the entire Foundry Guard + Copilot ecosystem."""
-        pulse = self.telemetry.get_pulse_summary(path_filter="all", window_hours=window_hours)
+        pulse = self.telemetry.get_pulse_summary(
+            path_filter="all",
+            account_id=account_id,
+            subscription_id=subscription_id,
+            window_hours=window_hours,
+        )
         inv = self.azure_ctl.sync_azure_inventory(force_refresh=False)
         gh = self.gh_copilot.get_summary(workspace_mode=workspace_mode)
+        win_h = max(1, min(720, int(window_hours)))
+        cutoff_iso = (datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=win_h)).isoformat()
+
+        res_stats: dict[str, dict[str, Any]] = {}
         with self.db.connect() as conn:
-            gw_rows = [dict(r) for r in conn.execute("SELECT id, name, engine, endpoint, synced_models_count FROM gateway_nodes").fetchall()]
+            gw_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, name, engine, endpoint, synced_models_count, upstream_resource_name FROM gateway_nodes"
+                ).fetchall()
+            ]
+            gw_map = {r["id"]: r for r in gw_rows}
+            dep_res_map = {
+                r["deployment_name"]: r["resource_name"]
+                for r in conn.execute("SELECT deployment_name, resource_name FROM foundry_deployments").fetchall()
+            }
+            for lr in conn.execute(
+                "SELECT resource_name, deployment_name, client_tool, total_tokens, cost_usd, status_code, prompt_preview FROM request_ledger WHERE timestamp >= ?",
+                (cutoff_iso,),
+            ).fetchall():
+                if int(lr["status_code"]) >= 400:
+                    continue
+                r_name = str(lr["resource_name"])
+                if r_name.startswith("newapi:"):
+                    nid = r_name.split("newapi:", 1)[1]
+                    r_name = gw_map.get(nid, {}).get("upstream_resource_name") or dep_res_map.get(lr["deployment_name"], r_name)
+                elif r_name == "litellm-external":
+                    r_name = dep_res_map.get(lr["deployment_name"], r_name)
+                p_kind = "external" if lr["client_tool"] in ("litellm-proxy", "newapi-gateway") else "builtin"
+                st = res_stats.setdefault(
+                    r_name, {"calls": 0, "tokens": 0, "cost_usd": 0.0, "paths": set(), "forwarded_direct": 0}
+                )
+                st["calls"] += 1
+                st["tokens"] += int(lr["total_tokens"])
+                st["cost_usd"] += float(lr["cost_usd"])
+                st["paths"].add(p_kind)
+                if str(lr["prompt_preview"] or "").startswith("[Live ") or p_kind == "external":
+                    st["forwarded_direct"] += 1
+
+            for dr in conn.execute(
+                "SELECT resource_name, model_name, requests_count, prompt_tokens, cache_read_tokens, output_tokens, total_tokens FROM cloud_direct_metrics WHERE bucket_timestamp >= ?",
+                (cutoff_iso,),
+            ).fetchall():
+                r_name = str(dr["resource_name"])
+                st = res_stats.setdefault(
+                    r_name, {"calls": 0, "tokens": 0, "cost_usd": 0.0, "paths": set(), "forwarded_direct": 0}
+                )
+                net_reqs = max(0, int(dr["requests_count"]) - st["forwarded_direct"])
+                st["forwarded_direct"] = max(0, st["forwarded_direct"] - int(dr["requests_count"]))
+                if net_reqs <= 0 and int(dr["total_tokens"]) <= 0:
+                    continue
+                u_in = max(0, int(dr["prompt_tokens"]) - int(dr["cache_read_tokens"]))
+                c_direct = self.telemetry.calculate_cost(
+                    dr["model_name"],
+                    {
+                        "uncached_input_tokens": u_in,
+                        "cache_read_tokens": int(dr["cache_read_tokens"]),
+                        "cache_write_tokens": 0,
+                        "output_tokens": int(dr["output_tokens"]),
+                    },
+                )
+                st["calls"] += max(1, net_reqs)
+                st["tokens"] += int(dr["total_tokens"])
+                st["cost_usd"] += float(c_direct["cost_usd"])
+                st["paths"].add("direct")
+
+        foundry_targets = []
+        for r in inv["resources"]:
+            if subscription_id and r.get("subscription_id") != subscription_id:
+                continue
+            st = res_stats.get(r["name"], {"calls": 0, "tokens": 0, "cost_usd": 0.0, "paths": set()})
+            foundry_targets.append(
+                {
+                    "id": r["id"],
+                    "name": r["name"],
+                    "region": r["region"],
+                    "subscription_name": r.get("subscription_name", ""),
+                    "security_mode": r["security_mode"],
+                    "disable_local_auth": r["disable_local_auth"],
+                    "active_client_tools": r.get("active_client_tools", []),
+                    "deployments_count": sum(1 for d in inv["deployments"] if d["resource_name"] == r["name"]),
+                    "window_calls": int(st["calls"]),
+                    "window_tokens": int(st["tokens"]),
+                    "window_cost_usd": round(float(st["cost_usd"]), 4),
+                    "active_paths": sorted(st["paths"]),
+                }
+            )
+        foundry_targets.sort(
+            key=lambda ft: (ft["window_calls"] > 0, ft["window_cost_usd"], ft["deployments_count"]),
+            reverse=True,
+        )
 
         s = pulse["three_path_sources"]
         return {
@@ -677,7 +777,7 @@ class UnifiedLedgerAndTopologyEngine:
                     "id": "direct",
                     "title": "路径 1 · 云端旁路直采 (Azure Monitor)",
                     "role_tag": "零侵入 · 免改客户端配置",
-                    "how_it_works": "客户端直接发往微软云 Azure Foundry；平台通过只读 Monitoring Reader 权限每 15 分钟从微软云拉回请求数与 Token 账单（无客户端逐人 IP 明细）。",
+                    "how_it_works": "客户端直接发往微软云 Azure Foundry；平台通过只读 Monitoring Reader 权限每 15 分钟从微软云拉回请求数、Prompt 缓存命中率与折后账单（无客户端逐人 IP 明细）。",
                     "calls": s["azure_monitor_direct"]["calls"],
                     "tokens": s["azure_monitor_direct"]["total_tokens"],
                     "cost_usd": s["azure_monitor_direct"]["cost_usd"],
@@ -705,19 +805,7 @@ class UnifiedLedgerAndTopologyEngine:
                     "nodes": gw_rows,
                 },
             ],
-            "foundry_targets": [
-                {
-                    "id": r["id"],
-                    "name": r["name"],
-                    "region": r["region"],
-                    "subscription_name": r.get("subscription_name", ""),
-                    "security_mode": r["security_mode"],
-                    "disable_local_auth": r["disable_local_auth"],
-                    "active_client_tools": r.get("active_client_tools", []),
-                    "deployments_count": sum(1 for d in inv["deployments"] if d["resource_name"] == r["name"]),
-                }
-                for r in inv["resources"]
-            ],
+            "foundry_targets": foundry_targets,
             "github_copilot_track": {
                 "enabled": gh["enabled"],
                 "title": "独立 SaaS 核算轨 · GitHub Copilot (EMEU 企业席位 & 超额 ACR)",

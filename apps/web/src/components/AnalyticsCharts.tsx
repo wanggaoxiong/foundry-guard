@@ -17,10 +17,12 @@ interface ShareSlice {
 }
 
 const PATH_LABEL_MAP: Record<PathFilter, string> = {
-  all: "全景三路合流",
+  all: "全景四路合流",
   direct: "路径 1 · 云端直连旁路",
   builtin: "路径 2 · 内置受控网关 (:8787)",
-  external: "路径 3 · 远端独立网关 (LiteLLM/NewAPI)",
+  litellm: "路径 3 · LiteLLM 代理网关",
+  newapi: "路径 4 · NewAPI 渠道网关",
+  external: "远端代理合流 (LiteLLM/NewAPI)",
 };
 
 export function formatBucketClock(bucketIso?: string | null, fallbackLabel?: string, useLocalTz = true, showDate = false): string {
@@ -59,12 +61,33 @@ export const TrendTimeSeriesCard: React.FC<{
 
   const getVals = (b: TimeSeriesBucket) => {
     if (metric === "cost") {
-      return { direct: b.direct_cost_usd, builtin: b.builtin_cost_usd, external: b.external_cost_usd, total: b.total_cost_usd };
+      return {
+        direct: b.direct_cost_usd,
+        builtin: b.builtin_cost_usd,
+        litellm: b.litellm_cost_usd ?? 0,
+        newapi: b.newapi_cost_usd ?? 0,
+        external: b.external_cost_usd,
+        total: b.total_cost_usd,
+      };
     }
     if (metric === "calls") {
-      return { direct: b.direct_calls, builtin: b.builtin_calls, external: b.external_calls, total: b.total_calls };
+      return {
+        direct: b.direct_calls,
+        builtin: b.builtin_calls,
+        litellm: b.litellm_calls ?? 0,
+        newapi: b.newapi_calls ?? 0,
+        external: b.external_calls,
+        total: b.total_calls,
+      };
     }
-    return { direct: b.direct_tokens, builtin: b.builtin_tokens, external: b.external_tokens, total: b.total_tokens };
+    return {
+      direct: b.direct_tokens,
+      builtin: b.builtin_tokens,
+      litellm: b.litellm_tokens ?? 0,
+      newapi: b.newapi_tokens ?? 0,
+      external: b.external_tokens,
+      total: b.total_tokens,
+    };
   };
 
   const { rawPeak, peakIdx, yCeiling } = useMemo(() => {
@@ -149,7 +172,13 @@ export const TrendTimeSeriesCard: React.FC<{
   const hoveredVals = hovered ? getVals(hovered) : null;
 
   const activeStrokeColor =
-    pathFilter === "direct" ? "#10B981" : pathFilter === "external" ? "#F59E0B" : "#0071E3";
+    pathFilter === "direct"
+      ? "#10B981"
+      : pathFilter === "litellm" || pathFilter === "external"
+      ? "#F59E0B"
+      : pathFilter === "newapi"
+      ? "#8B5CF6"
+      : "#0071E3";
 
   return (
     <div className="apple-card p-6 space-y-4">
@@ -267,17 +296,22 @@ export const TrendTimeSeriesCard: React.FC<{
         <div className="flex flex-wrap items-center gap-4">
           {(pathFilter === "all" || pathFilter === "direct") && (
             <span className="inline-flex items-center gap-1.5 text-[#1D1D1F]">
-              <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" /> 云端直连旁路 (Azure Monitor)
+              <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" /> 云端直连 (Monitor)
             </span>
           )}
           {(pathFilter === "all" || pathFilter === "builtin") && (
             <span className="inline-flex items-center gap-1.5 text-[#1D1D1F]">
-              <span className="h-2.5 w-2.5 rounded-full bg-[#0071E3]" /> 内置受控网关 (:8787)
+              <span className="h-2.5 w-2.5 rounded-full bg-[#0071E3]" /> 内置网关 (:8787)
             </span>
           )}
-          {(pathFilter === "all" || pathFilter === "external") && (
+          {(pathFilter === "all" || pathFilter === "litellm" || pathFilter === "external") && (
             <span className="inline-flex items-center gap-1.5 text-[#1D1D1F]">
-              <span className="h-2.5 w-2.5 rounded-full bg-amber-500" /> 远端 LiteLLM/NewAPI
+              <span className="h-2.5 w-2.5 rounded-full bg-amber-500" /> LiteLLM 代理
+            </span>
+          )}
+          {(pathFilter === "all" || pathFilter === "newapi" || pathFilter === "external") && (
+            <span className="inline-flex items-center gap-1.5 text-[#1D1D1F]">
+              <span className="h-2.5 w-2.5 rounded-full bg-violet-500" /> NewAPI 渠道
             </span>
           )}
         </div>
@@ -286,7 +320,7 @@ export const TrendTimeSeriesCard: React.FC<{
           <div className="rounded-full bg-[#1D1D1F] px-3 py-1 text-white">
             {formatBucketClock(hovered.bucket_iso, hovered.label, useLocalTz, true)} ·{" "}
             {pathFilter === "all"
-              ? `合计 ${formatMetricFull(hoveredVals.total)} (直连 ${formatMetricCompact(hoveredVals.direct)} / 内置 ${formatMetricCompact(hoveredVals.builtin)} / 远端 ${formatMetricCompact(hoveredVals.external)})`
+              ? `合计 ${formatMetricFull(hoveredVals.total)} (直连 ${formatMetricCompact(hoveredVals.direct)} / :8787 ${formatMetricCompact(hoveredVals.builtin)} / LiteLLM ${formatMetricCompact(hoveredVals.litellm)} / NewAPI ${formatMetricCompact(hoveredVals.newapi)})`
               : `${PATH_LABEL_MAP[pathFilter]}：${formatMetricFull(hoveredVals.total)}`}
           </div>
         ) : (
@@ -337,12 +371,13 @@ export const TrendTimeSeriesCard: React.FC<{
           {chartType === "area" ? (
             pathFilter === "all" ? (
               <>
-                {/* Stacked total envelope + distinct path lines */}
+                {/* Stacked total envelope + 4 distinct path lines */}
                 <path d={buildPath((b) => getVals(b).total, true)} fill="url(#gradSingleActive)" />
                 <path d={buildPath((b) => getVals(b).direct, true)} fill="url(#gradDirectFill)" />
                 <path d={buildPath((b) => getVals(b).direct, false)} fill="none" stroke="#10B981" strokeWidth="2.2" strokeLinecap="round" />
                 <path d={buildPath((b) => getVals(b).builtin, false)} fill="none" stroke="#0071E3" strokeWidth="2.2" strokeLinecap="round" />
-                <path d={buildPath((b) => getVals(b).external, false)} fill="none" stroke="#F59E0B" strokeWidth="2" strokeDasharray="4 2" />
+                <path d={buildPath((b) => getVals(b).litellm, false)} fill="none" stroke="#F59E0B" strokeWidth="2" strokeDasharray="4 2" />
+                <path d={buildPath((b) => getVals(b).newapi, false)} fill="none" stroke="#8B5CF6" strokeWidth="2" strokeDasharray="2 2" />
               </>
             ) : (
               <>
@@ -357,15 +392,18 @@ export const TrendTimeSeriesCard: React.FC<{
               const cx = PAD_L + i * stepX - bw / 2;
               const hDirect = (v.direct / yCeiling) * plotH;
               const hBuiltin = (v.builtin / yCeiling) * plotH;
-              const hExt = (v.external / yCeiling) * plotH;
+              const hLitellm = (v.litellm / yCeiling) * plotH;
+              const hNewapi = (v.newapi / yCeiling) * plotH;
               const yDirect = PAD_T + plotH - hDirect;
               const yBuiltin = yDirect - hBuiltin;
-              const yExt = yBuiltin - hExt;
+              const yLitellm = yBuiltin - hLitellm;
+              const yNewapi = yLitellm - hNewapi;
               return (
                 <g key={b.hour_key}>
                   {hDirect > 0 && <rect x={cx} y={yDirect} width={bw} height={Math.max(2, hDirect)} rx={2.5} fill="#10B981" />}
                   {hBuiltin > 0 && <rect x={cx} y={yBuiltin} width={bw} height={Math.max(2, hBuiltin)} rx={2.5} fill="#0071E3" />}
-                  {hExt > 0 && <rect x={cx} y={yExt} width={bw} height={Math.max(2, hExt)} rx={2.5} fill="#F59E0B" />}
+                  {hLitellm > 0 && <rect x={cx} y={yLitellm} width={bw} height={Math.max(2, hLitellm)} rx={2.5} fill="#F59E0B" />}
+                  {hNewapi > 0 && <rect x={cx} y={yNewapi} width={bw} height={Math.max(2, hNewapi)} rx={2.5} fill="#8B5CF6" />}
                 </g>
               );
             })
@@ -524,9 +562,9 @@ export const Model4DBreakdownCard: React.FC<{
           <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
             模型四维 (4D) 透明计费明细与参考单价表 · {PATH_LABEL_MAP[pathFilter]}
             <HelpTip
-              term="四维 Token 分项计费与单价溯源"
-              what="逐一列出每个模型的 Uncached Input、Cache Read、Cache Write、Output 具体用量、分项金额及 $/1M 计算单价。"
-              basis="账单总额 = (Uncached×输入价 + CacheRead×缓存读价 + CacheWrite×缓存写价 + Output×输出价) ÷ 1,000,000。点击任意行可展开完整算式或校准单价。"
+              term="官方单笔长程阶梯规则 (272K / 200K)"
+              what="按 OpenAI 与 Azure Foundry 官方定价定义：长程严格按「单次 API 请求的总 Input（未命中 + Cache Read）」独立判定（GPT-5.4/GPT-6 官方分界线为 272K，Claude 为 200K），绝非按多轮累计或均值判定。"
+              basis="受控网关 (:8787 / LiteLLM / NewAPI) 逐笔精确判定；Azure Monitor 旁路结合单笔峰值 (Maximum) 精确区分标准档与长程笔数，确保计费 100% 准确。"
             />
           </h3>
           <p className="text-[12px] text-[#86868B] mt-0.5">
@@ -630,10 +668,20 @@ export const Model4DBreakdownCard: React.FC<{
                                   ? "bg-emerald-500/12 text-emerald-800"
                                   : p === "builtin"
                                   ? "bg-[#0071E3]/10 text-[#0071E3]"
+                                  : p === "newapi"
+                                  ? "bg-violet-500/15 text-violet-900"
                                   : "bg-amber-500/15 text-amber-800"
                               }`}
                             >
-                              {p === "direct" ? "直连" : p === "builtin" ? "内置网关" : "远端网关"}
+                              {p === "direct"
+                                ? "直连"
+                                : p === "builtin"
+                                ? "内置网关"
+                                : p === "litellm"
+                                ? "LiteLLM"
+                                : p === "newapi"
+                                ? "NewAPI"
+                                : "远端网关"}
                             </span>
                           ))}
                           {m.pricing_tier_badge && (
@@ -714,13 +762,13 @@ export const Model4DBreakdownCard: React.FC<{
                       </td>
                     </tr>
 
-                    {/* Expandable Exact Formula & Live Unit-Price Calibration Drawer */}
+                    {/* Expandable Exact Formula & Clean Single-Line Unit-Price Calibration Drawer */}
                     {isExp && editingRates && (
                       <tr className="bg-[#F5F5F7]/75">
-                        <td colSpan={7} className="px-5 py-4">
-                          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-                            <div className="space-y-1">
-                              <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#1D1D1F]">
+                        <td colSpan={7} className="px-5 py-3.5">
+                          <div className="space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-[#1D1D1F]">
                                 <Calculator className="h-3.5 w-3.5 text-[#0071E3]" /> {m.model_name} 精确四维计费算式核验
                               </div>
                               <div className="font-mono-tabular text-[11px] text-[#515154]">
@@ -737,53 +785,55 @@ export const Model4DBreakdownCard: React.FC<{
 
                             <div
                               onClick={(e) => e.stopPropagation()}
-                              className="flex flex-wrap items-end gap-2 rounded-2xl border border-black/[0.06] bg-white p-3"
+                              className="flex flex-wrap items-end justify-between gap-2 rounded-2xl border border-black/[0.06] bg-white px-3.5 py-2.5"
                             >
-                              <div className="flex items-center gap-1 text-[11px] font-medium text-[#515154] mr-1 self-center">
-                                <SlidersHorizontal className="h-3.5 w-3.5 text-[#0071E3]" /> 校准单价 ($/1M)：
-                              </div>
-                              {(
-                                [
-                                  ["input_per_1m", "Input"],
-                                  ["cache_read_per_1m", "Cache Read"],
-                                  ["cache_write_per_1m", "Cache Write"],
-                                  ["output_per_1m", "Output"],
-                                ] as const
-                              ).map(([field, lbl]) => (
-                                <label key={field} className="block">
-                                  <span className="block text-[10px] text-[#86868B]">{lbl}</span>
+                              <div className="flex flex-wrap items-end gap-2">
+                                <div className="flex items-center gap-1 text-[11px] font-medium text-[#515154] pb-1.5 mr-1">
+                                  <SlidersHorizontal className="h-3.5 w-3.5 text-[#0071E3]" /> 校准单价 ($/1M)：
+                                </div>
+                                {(
+                                  [
+                                    ["input_per_1m", "Input"],
+                                    ["cache_read_per_1m", "Cache Read"],
+                                    ["cache_write_per_1m", "Cache Write"],
+                                    ["output_per_1m", "Output"],
+                                  ] as const
+                                ).map(([field, lbl]) => (
+                                  <label key={field} className="block">
+                                    <span className="block text-[10px] text-[#86868B]">{lbl}</span>
+                                    <input
+                                      type="number"
+                                      step="0.01"
+                                      min="0"
+                                      value={editingRates[field]}
+                                      onChange={(e) => setEditingRates({ ...editingRates, [field]: e.target.value })}
+                                      className="w-17 rounded-lg border border-black/12 bg-[#F5F5F7] px-2 py-1 text-[11px] font-mono-tabular"
+                                    />
+                                  </label>
+                                ))}
+                                <label className="block" title="单次请求输入超过该千 Token 数时自动切换长程高阶单价（官方 GPT 默认 272K，Claude 200K；填 0 代表不设跳档）">
+                                  <span className="block text-[10px] text-purple-700 font-medium">单笔长程线(K)</span>
                                   <input
                                     type="number"
-                                    step="0.01"
+                                    step="1"
                                     min="0"
-                                    value={editingRates[field]}
-                                    onChange={(e) => setEditingRates({ ...editingRates, [field]: e.target.value })}
-                                    className="w-18 rounded-lg border border-black/12 bg-[#F5F5F7] px-2 py-1 text-[11px] font-mono-tabular"
+                                    value={editingRates.cliff_k}
+                                    onChange={(e) => setEditingRates({ ...editingRates, cliff_k: e.target.value })}
+                                    className="w-20 rounded-lg border border-purple-500/25 bg-purple-50/50 px-2 py-1 text-[11px] font-mono-tabular"
                                   />
                                 </label>
-                              ))}
-                              <label className="block" title="单次请求输入超过该千 Token 数时自动切换长程高阶单价（填 0 代表不设长程跳档）">
-                                <span className="block text-[10px] text-purple-700 font-medium">长程线(K)</span>
-                                <input
-                                  type="number"
-                                  step="1"
-                                  min="0"
-                                  value={editingRates.cliff_k}
-                                  onChange={(e) => setEditingRates({ ...editingRates, cliff_k: e.target.value })}
-                                  className="w-16 rounded-lg border border-purple-500/25 bg-purple-50/50 px-2 py-1 text-[11px] font-mono-tabular"
-                                />
-                              </label>
-                              <label className="block" title="跨越长程阈值后的输入/缓存单价倍率（如 2.0x 代表输入翻倍、输出 1.5x）">
-                                <span className="block text-[10px] text-purple-700 font-medium">长程倍率</span>
-                                <input
-                                  type="number"
-                                  step="0.1"
-                                  min="1"
-                                  value={editingRates.long_mult}
-                                  onChange={(e) => setEditingRates({ ...editingRates, long_mult: e.target.value })}
-                                  className="w-14 rounded-lg border border-purple-500/25 bg-purple-50/50 px-2 py-1 text-[11px] font-mono-tabular"
-                                />
-                              </label>
+                                <label className="block" title="单次请求跨越长程阈值后的输入/缓存单价倍率（如 2.0x 代表整笔输入翻倍、输出 1.5x）">
+                                  <span className="block text-[10px] text-purple-700 font-medium">长程倍率</span>
+                                  <input
+                                    type="number"
+                                    step="0.1"
+                                    min="1"
+                                    value={editingRates.long_mult}
+                                    onChange={(e) => setEditingRates({ ...editingRates, long_mult: e.target.value })}
+                                    className="w-15 rounded-lg border border-purple-500/25 bg-purple-50/50 px-2 py-1 text-[11px] font-mono-tabular"
+                                  />
+                                </label>
+                              </div>
                               <ActionButton
                                 size="sm"
                                 variant="primary"

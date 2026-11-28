@@ -55,6 +55,9 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
     expect(topoSource).toContain("liveRefreshSig");
     expect(topoSource).toContain("sLive.azure_monitor_direct");
     expect(topoSource).toContain("active_paths");
+    expect(topoSource).toContain("LiteLLM 代理网关");
+    expect(topoSource).toContain("NewAPI 渠道网关");
+    expect(topoSource).not.toContain("GitHub Billing API 席位");
 
     const pulseSource = RAW_TSX_MODULES["./components/PulseAndStudioView.tsx"] || "";
     expect(pulseSource).toContain("pulse={pulse}");
@@ -71,6 +74,9 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
     expect(ledgerHub).toContain("whitespace-nowrap");
     expect(ledgerHub).toContain("commercial_shadow_eval");
     expect(ledgerHub).toContain("personal_seat_quota");
+    expect(ledgerHub).toContain("onlyLongContext");
+    expect(ledgerHub).toContain("litellm_gateway");
+    expect(ledgerHub).toContain("newapi_gateway");
     expect(ledgerHub).not.toContain("选配点击开启");
 
     const chartsSource = RAW_TSX_MODULES["./components/AnalyticsCharts.tsx"] || "";

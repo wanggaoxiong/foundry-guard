@@ -4,7 +4,6 @@ import {
   ArrowRight,
   ChevronDown,
   ChevronUp,
-  Cpu,
   GitBranch,
   HelpCircle,
   ListOrdered,
@@ -152,27 +151,29 @@ export const LiveTopologyDiagram: React.FC<{
 
   const pDirect = topo.paths.find((p) => p.id === "direct");
   const pBuiltin = topo.paths.find((p) => p.id === "builtin");
-  const pExt = topo.paths.find((p) => p.id === "external");
+  const pLitellm = topo.paths.find((p) => p.id === "litellm");
+  const pNewapi = topo.paths.find((p) => p.id === "newapi");
   const sLive = pulse?.three_path_sources;
   const directCalls = sLive ? sLive.azure_monitor_direct.calls : pDirect?.calls || 0;
   const directCost = sLive ? sLive.azure_monitor_direct.cost_usd : pDirect?.cost_usd || 0;
   const builtinCalls = sLive ? sLive.builtin_gateway.calls : pBuiltin?.calls || 0;
   const builtinCost = sLive ? sLive.builtin_gateway.cost_usd : pBuiltin?.cost_usd || 0;
-  const extCalls = sLive ? sLive.external_gateways.calls : pExt?.calls || 0;
-  const extCost = sLive ? sLive.external_gateways.cost_usd : pExt?.cost_usd || 0;
+  const litellmCalls = sLive?.litellm_gateway ? sLive.litellm_gateway.calls : pLitellm?.calls || 0;
+  const litellmCost = sLive?.litellm_gateway ? sLive.litellm_gateway.cost_usd : pLitellm?.cost_usd || 0;
+  const newapiCalls = sLive?.newapi_gateway ? sLive.newapi_gateway.calls : pNewapi?.calls || 0;
+  const newapiCost = sLive?.newapi_gateway ? sLive.newapi_gateway.cost_usd : pNewapi?.cost_usd || 0;
 
-  const targets = topo.foundry_targets.slice(0, 3);
-  const copilot = topo.github_copilot_track;
+  const targets = topo.foundry_targets.slice(0, 4);
 
-  // SVG Coordinate System (980 x 326 — extra top breathing room so Path 1 never clips)
+  // Pure Azure Foundry 4-Path SVG Coordinate System (980 x 284 — zero SaaS Copilot clutter!)
   const pathNodes = [
     {
       id: "direct" as PathFilter,
-      y: 30,
-      cy: 56,
+      y: 28,
+      cy: 52,
       color: "#10B981",
       title: "路径 1 · Azure Monitor 旁路",
-      tag: "零侵入只读拉取",
+      tag: "零侵入只读 · 单笔峰值感知",
       calls: directCalls,
       cost: directCost,
       active: directCalls > 0,
@@ -180,75 +181,95 @@ export const LiveTopologyDiagram: React.FC<{
     },
     {
       id: "builtin" as PathFilter,
-      y: 106,
-      cy: 132,
+      y: 90,
+      cy: 114,
       color: "#0071E3",
       title: "路径 2 · :8787/v1 受控网关",
-      tag: "5W1H · 最小权限 · 秒级熔断",
+      tag: "5W1H · 最小权限 · 单笔长程精算",
       calls: builtinCalls,
       cost: builtinCost,
       active: builtinCalls > 0,
       detail: pBuiltin?.how_it_works || "",
     },
     {
-      id: "external" as PathFilter,
-      y: 182,
-      cy: 208,
+      id: "litellm" as PathFilter,
+      y: 152,
+      cy: 176,
       color: "#F59E0B",
-      title: "路径 3 · LiteLLM / NewAPI",
-      tag: "独立代理 · 免密长效桥接",
-      calls: extCalls,
-      cost: extCost,
-      active: extCalls > 0 || Boolean(pExt?.active && (pExt?.calls || 0) === 0 && !sLive),
-      detail: pExt?.how_it_works || "",
+      title: pLitellm?.title || "路径 3 · LiteLLM 代理网关",
+      tag: "后端 API 代理 · Webhook/Pull",
+      calls: litellmCalls,
+      cost: litellmCost,
+      active: litellmCalls > 0,
+      detail: pLitellm?.how_it_works || "",
+    },
+    {
+      id: "newapi" as PathFilter,
+      y: 214,
+      cy: 238,
+      color: "#8B5CF6",
+      title: pNewapi?.title || "路径 4 · NewAPI 渠道网关",
+      tag: "多渠道门户分发 · 游标同步",
+      calls: newapiCalls,
+      cost: newapiCost,
+      active: newapiCalls > 0,
+      detail: pNewapi?.how_it_works || "",
     },
   ];
 
-  const targetSlots = (targets.length > 0
-    ? targets
-    : [
-        {
-          id: "res-placeholder",
-          name: "Azure Foundry 云资源",
-          region: "eastus",
-          deployments_count: 0,
-          security_mode: "entra_rbac" as const,
-          subscription_name: "",
-          disable_local_auth: 1,
-          window_calls: 0,
-          window_cost_usd: 0,
-          active_paths: [] as string[],
-        },
-      ]
-  ).map((ft, idx) => ({
+  const baseTargets =
+    targets.length > 0
+      ? targets
+      : [
+          {
+            id: "res-placeholder",
+            name: "Azure Foundry 云资源",
+            region: "eastus",
+            deployments_count: 0,
+            security_mode: "entra_rbac" as const,
+            subscription_name: "",
+            disable_local_auth: 1,
+            window_calls: 0,
+            window_cost_usd: 0,
+            active_paths: [] as string[],
+          },
+        ];
+  const targetStepY = baseTargets.length >= 4 ? 62 : 74;
+  const targetStartY = baseTargets.length >= 4 ? 28 : 36;
+  const targetSlots = baseTargets.map((ft, idx) => ({
     ...ft,
-    y: 30 + idx * 76,
-    cy: 56 + idx * 76,
+    y: targetStartY + idx * targetStepY,
+    cy: targetStartY + 26 + idx * targetStepY,
   }));
 
-  // Client -> Path curved edges
+  // Client -> 4 Foundry Paths curved edges
   const clientToPathEdges = [
-    { d: "M 218 68 C 275 68, 285 56, 342 56", color: "#10B981", active: pathNodes[0].active || activePathFilter === "direct", dur: "2.6s" },
-    { d: "M 218 68 C 275 68, 285 132, 342 132", color: "#0071E3", active: pathNodes[1].active || activePathFilter === "builtin", dur: "2.1s" },
-    { d: "M 218 170 C 275 170, 285 132, 342 132", color: "#0071E3", active: pathNodes[1].active || activePathFilter === "builtin", dur: "2.4s" },
-    { d: "M 218 170 C 275 170, 285 208, 342 208", color: "#F59E0B", active: pathNodes[2].active || activePathFilter === "external", dur: "3.0s" },
-    // SaaS Copilot independent lower track
-    { d: "M 218 284 C 275 284, 285 284, 342 284", color: "#6366F1", active: copilot.enabled, dur: "3.2s" },
-    { d: "M 618 284 C 675 284, 685 284, 742 284", color: "#6366F1", active: copilot.enabled, dur: "3.2s" },
+    { d: "M 218 82 C 275 82, 285 52, 342 52", color: "#10B981", active: pathNodes[0].active || activePathFilter === "direct", dur: "2.6s" },
+    { d: "M 218 82 C 275 82, 285 114, 342 114", color: "#0071E3", active: pathNodes[1].active || activePathFilter === "builtin", dur: "2.1s" },
+    { d: "M 218 196 C 275 196, 285 114, 342 114", color: "#0071E3", active: pathNodes[1].active || activePathFilter === "builtin", dur: "2.4s" },
+    { d: "M 218 196 C 275 196, 285 176, 342 176", color: "#F59E0B", active: pathNodes[2].active || activePathFilter === "litellm", dur: "2.8s" },
+    { d: "M 218 196 C 275 196, 285 238, 342 238", color: "#8B5CF6", active: pathNodes[3].active || activePathFilter === "newapi", dur: "3.0s" },
   ];
 
   // Path -> Cloud Foundry Resource curved edges (Strictly highlights ONLY the target resources actually receiving traffic!)
   const pathToTargetEdges: Array<{ d: string; color: string; active: boolean; dur: string }> = [];
   pathNodes.forEach((pn, pIdx) => {
     targetSlots.forEach((ts, tIdx) => {
-      const isFocused = activePathFilter === "all" || activePathFilter === pn.id;
+      const isFocused =
+        activePathFilter === "all" ||
+        activePathFilter === pn.id ||
+        (activePathFilter === "external" && (pn.id === "litellm" || pn.id === "newapi"));
       const targetPaths = ts.active_paths || [];
       const hasResourceTrafficOnPath = targetPaths.includes(pn.id);
       pathToTargetEdges.push({
         d: `M 618 ${pn.cy} C 678 ${pn.cy}, 682 ${ts.cy}, 742 ${ts.cy}`,
         color: pn.color,
-        active: isFocused && pn.active && (hasResourceTrafficOnPath || targetPaths.length === 0 && tIdx === 0 && !targetSlots.some((x) => (x.active_paths || []).includes(pn.id))),
-        dur: `${2.1 + pIdx * 0.35 + tIdx * 0.2}s`,
+        active:
+          isFocused &&
+          pn.active &&
+          (hasResourceTrafficOnPath ||
+            (targetPaths.length === 0 && tIdx === 0 && !targetSlots.some((x) => (x.active_paths || []).includes(pn.id)))),
+        dur: `${2.1 + pIdx * 0.3 + tIdx * 0.2}s`,
       });
     });
   });
@@ -258,11 +279,11 @@ export const LiveTopologyDiagram: React.FC<{
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
           <GitBranch className="h-4 w-4 text-[#0071E3]" />
-          <h3 className="text-[14px] font-semibold text-[#1D1D1F]">全链路实时动态流向图 (Live Flowchart)</h3>
+          <h3 className="text-[14px] font-semibold text-[#1D1D1F]">Azure Foundry 全链路实时动态流向图</h3>
           <HelpTip
-            term="全链路三路采集 + Copilot 双轨流向"
-            what="左侧为本机/业务客户端，中间为三条并行采集与治理通道，右侧为你真实的微软云 Azure Foundry 区域资产（所有大模型均在云端机房推理，:8787 仅为本地/内网受控反向代理）。底部紫线为独立的企业 EMEU GitHub Copilot SaaS → Azure ACR 对账轨。"
-            tip="点击图中任一节点即可联动过滤全页图表，并查看该节点详情。"
+            term="四路独立采集与治理通道"
+            what="纯粹聚焦 Azure Foundry 云端推理链路：路径 1 为 Azure Monitor 零侵入旁路，路径 2 为 :8787 受控反向代理，路径 3 为独立 LiteLLM 代理，路径 4 为独立 NewAPI 渠道门户（GitHub Copilot 属独立 SaaS 维度，已归入左侧「Copilot & ACR 专账」）。"
+            tip="点击图中任一通道节点即可全局过滤下方卡片、趋势图与四维计费表。"
           />
           {activePathFilter !== "all" && (
             <button
@@ -278,7 +299,7 @@ export const LiveTopologyDiagram: React.FC<{
         <div className="flex items-center gap-3 text-[11px]">
           <span className="hidden md:inline-flex items-center gap-3 text-[#86868B]">
             <span className="inline-flex items-center gap-1">
-              <span className="h-2 w-2 rounded-full bg-[#0071E3]" /> 流动粒子 = 活跃流量走向
+              <span className="h-2 w-2 rounded-full bg-[#10B981]" /> 流动粒子 = 活跃流量走向
             </span>
             <span className="inline-flex items-center gap-1">
               <span className="h-0.5 w-3 border-t border-dashed border-[#86868B]" /> 虚线 = 待命通道
@@ -306,7 +327,7 @@ export const LiveTopologyDiagram: React.FC<{
         <div className="space-y-2.5">
           <div className="w-full overflow-x-auto rounded-2xl border border-black/[0.05] bg-gradient-to-b from-[#FBFBFC] to-[#F5F5F7]/70 p-2">
             <svg
-              viewBox="0 0 980 326"
+              viewBox="0 0 980 276"
               className="w-full min-w-[760px] h-auto select-none"
               role="img"
               aria-label="Foundry Guard 动态数据流向架构图"
@@ -330,8 +351,8 @@ export const LiveTopologyDiagram: React.FC<{
                 <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto">
                   <path d="M 0 1 L 10 5 L 0 9 z" fill="#F59E0B" />
                 </marker>
-                <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto">
-                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#6366F1" />
+                <marker id="arrow-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#8B5CF6" />
                 </marker>
                 <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto">
                   <path d="M 0 1 L 10 5 L 0 9 z" fill="#C7C7CC" />
@@ -339,9 +360,9 @@ export const LiveTopologyDiagram: React.FC<{
               </defs>
 
               {/* Column Headers */}
-              <text x="24" y="18" fontSize="10" fontWeight="600" fill="#86868B">① 调用源 (Clients)</text>
-              <text x="346" y="18" fontSize="10" fontWeight="600" fill="#86868B">② 采集与受控网关 (Paths · 点击过滤)</text>
-              <text x="746" y="18" fontSize="10" fontWeight="600" fill="#86868B">③ 云端推理资产 & ACR 账池</text>
+              <text x="24" y="16" fontSize="10" fontWeight="600" fill="#86868B">① 调用源 (Clients)</text>
+              <text x="346" y="16" fontSize="10" fontWeight="600" fill="#86868B">② 四路采集与网关通道 (点击过滤)</text>
+              <text x="746" y="16" fontSize="10" fontWeight="600" fill="#86868B">③ Azure Foundry 云端推理资产</text>
 
               {/* Directed Edges: Client -> Path */}
               {clientToPathEdges.map((edge, idx) => {
@@ -354,22 +375,24 @@ export const LiveTopologyDiagram: React.FC<{
                     ? "url(#arrow-blue)"
                     : edge.color === "#F59E0B"
                     ? "url(#arrow-amber)"
-                    : "url(#arrow-indigo)";
+                    : "url(#arrow-violet)";
                 return (
                   <g key={`cp-${idx}`}>
                     <path
                       d={edge.d}
                       fill="none"
                       stroke={edge.active ? edge.color : "#D2D2D7"}
-                      strokeWidth={edge.active ? 2 : 1.25}
+                      strokeWidth={edge.active ? 2 : 1.2}
                       strokeDasharray={edge.active ? undefined : "4 4"}
                       className={edge.active ? "fg-flow-active" : ""}
                       markerEnd={marker}
-                      opacity={edge.active ? 0.9 : 0.65}
+                      opacity={edge.active ? 0.92 : 0.55}
                     />
-                    <circle r={edge.active ? 3.5 : 2.2} fill={edge.active ? edge.color : "#AEAEB2"} opacity={edge.active ? 1 : 0.45}>
-                      <animateMotion dur={edge.active ? edge.dur : "5.5s"} repeatCount="indefinite" path={edge.d} />
-                    </circle>
+                    {edge.active && (
+                      <circle r="3.5" fill={edge.color}>
+                        <animateMotion dur={edge.dur} repeatCount="indefinite" path={edge.d} />
+                      </circle>
+                    )}
                   </g>
                 );
               })}
@@ -383,7 +406,9 @@ export const LiveTopologyDiagram: React.FC<{
                     ? "url(#arrow-emerald)"
                     : edge.color === "#0071E3"
                     ? "url(#arrow-blue)"
-                    : "url(#arrow-amber)";
+                    : edge.color === "#F59E0B"
+                    ? "url(#arrow-amber)"
+                    : "url(#arrow-violet)";
                 return (
                   <g key={`pt-${idx}`}>
                     <path
@@ -394,7 +419,7 @@ export const LiveTopologyDiagram: React.FC<{
                       strokeDasharray={edge.active ? undefined : "4 4"}
                       className={edge.active ? "fg-flow-active" : ""}
                       markerEnd={marker}
-                      opacity={edge.active ? 0.88 : 0.5}
+                      opacity={edge.active ? 0.88 : 0.45}
                     />
                     {edge.active && (
                       <circle r="3.5" fill={edge.color}>
@@ -416,10 +441,19 @@ export const LiveTopologyDiagram: React.FC<{
                   })
                 }
               >
-                <rect x="18" y="40" width="200" height="56" rx="14" fill="#FFFFFF" stroke={directCalls > 0 || builtinCalls > 0 ? "#10B981" : "#E5E5EA"} strokeWidth={directCalls > 0 || builtinCalls > 0 ? "1.6" : "1.2"} />
-                <circle cx="36" cy="60" r="4" fill="#0071E3" />
-                <text x="48" y="64" fontSize="12" fontWeight="600" fill="#1D1D1F">Codex CLI / App</text>
-                <text x="36" y="82" fontSize="10" fill="#86868B">直连微软云 或 :8787 受控代理</text>
+                <rect
+                  x="18"
+                  y="52"
+                  width="200"
+                  height="60"
+                  rx="14"
+                  fill="#FFFFFF"
+                  stroke={directCalls > 0 || builtinCalls > 0 ? "#10B981" : "#E5E5EA"}
+                  strokeWidth={directCalls > 0 || builtinCalls > 0 ? "1.6" : "1.2"}
+                />
+                <circle cx="36" cy="74" r="4" fill="#0071E3" />
+                <text x="48" y="78" fontSize="12" fontWeight="600" fill="#1D1D1F">Codex CLI / App</text>
+                <text x="36" y="96" fontSize="10" fill="#86868B">直连微软云 或 :8787 受控代理</text>
               </g>
 
               <g
@@ -427,34 +461,27 @@ export const LiveTopologyDiagram: React.FC<{
                 onClick={() =>
                   setSelectedInfo({
                     title: "Claude Code / Cursor / 业务 SDK",
-                    body: topo.clients[1]?.desc || "支持 OpenAI /v1/responses、/v1/chat/completions 与 Anthropic /v1/messages 多协议接入。",
+                    body: topo.clients[1]?.desc || "后端微服务与多团队门户可分别经由 LiteLLM 代理（路径 3）或 NewAPI 渠道（路径 4）接入。",
                     actionTab: "gateways",
                   })
                 }
               >
-                <rect x="18" y="142" width="200" height="56" rx="14" fill="#FFFFFF" stroke="#E5E5EA" strokeWidth="1.2" />
-                <circle cx="36" cy="162" r="4" fill="#F59E0B" />
-                <text x="48" y="166" fontSize="12" fontWeight="600" fill="#1D1D1F">Claude / IDE / SDK</text>
-                <text x="36" y="184" fontSize="10" fill="#86868B">多团队网关分发 · 4D 缓存计费</text>
+                <rect
+                  x="18"
+                  y="166"
+                  width="200"
+                  height="60"
+                  rx="14"
+                  fill="#FFFFFF"
+                  stroke={litellmCalls > 0 || newapiCalls > 0 ? "#F59E0B" : "#E5E5EA"}
+                  strokeWidth={litellmCalls > 0 || newapiCalls > 0 ? "1.6" : "1.2"}
+                />
+                <circle cx="36" cy="188" r="4" fill="#F59E0B" />
+                <text x="48" y="192" fontSize="12" fontWeight="600" fill="#1D1D1F">Claude / IDE / 业务系统</text>
+                <text x="36" y="210" fontSize="10" fill="#86868B">LiteLLM 代理 · NewAPI 门户分发</text>
               </g>
 
-              <g
-                className="cursor-pointer"
-                onClick={() =>
-                  setSelectedInfo({
-                    title: copilot.title,
-                    body: copilot.desc,
-                    actionTab: "copilot_acr",
-                  })
-                }
-              >
-                <rect x="18" y="258" width="200" height="52" rx="14" fill="#EEF2FF" stroke="#C7D2FE" strokeWidth="1.2" />
-                <circle cx="36" cy="278" r="4" fill="#6366F1" />
-                <text x="48" y="281" fontSize="11.5" fontWeight="600" fill="#312E81">GitHub Copilot (EMEU)</text>
-                <text x="36" y="298" fontSize="9.8" fill="#4338CA">企业席位直连 GitHub SaaS</text>
-              </g>
-
-              {/* CENTER COLUMN NODES: 3 Paths + SaaS Billing */}
+              {/* CENTER COLUMN NODES: 4 Distinct Foundry Paths */}
               {pathNodes.map((pn) => {
                 const selected = activePathFilter === pn.id;
                 return (
@@ -470,17 +497,17 @@ export const LiveTopologyDiagram: React.FC<{
                       x="342"
                       y={pn.y}
                       width="276"
-                      height="52"
-                      rx="14"
+                      height="48"
+                      rx="13"
                       fill={selected ? "#1D1D1F" : "#FFFFFF"}
                       stroke={selected ? "#1D1D1F" : pn.active ? pn.color : "#E5E5EA"}
                       strokeWidth={selected || pn.active ? "1.8" : "1.2"}
                     />
-                    <circle cx="360" cy={pn.y + 20} r="4.5" fill={pn.color} />
+                    <circle cx="360" cy={pn.y + 18} r="4.2" fill={pn.color} />
                     <text
                       x="372"
-                      y={pn.y + 24}
-                      fontSize="11.8"
+                      y={pn.y + 22}
+                      fontSize="11.4"
                       fontWeight="600"
                       fill={selected ? "#FFFFFF" : "#1D1D1F"}
                     >
@@ -488,15 +515,15 @@ export const LiveTopologyDiagram: React.FC<{
                     </text>
                     <text
                       x="372"
-                      y={pn.y + 40}
-                      fontSize="10"
+                      y={pn.y + 37}
+                      fontSize="9.8"
                       fill={selected ? "#D1D1D6" : "#86868B"}
                     >
                       {pn.tag}
                     </text>
                     <text
                       x="604"
-                      y={pn.y + 24}
+                      y={pn.y + 22}
                       textAnchor="end"
                       fontSize="10.5"
                       fontWeight="600"
@@ -507,7 +534,7 @@ export const LiveTopologyDiagram: React.FC<{
                     </text>
                     <text
                       x="604"
-                      y={pn.y + 40}
+                      y={pn.y + 37}
                       textAnchor="end"
                       fontSize="9.5"
                       fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
@@ -519,21 +546,7 @@ export const LiveTopologyDiagram: React.FC<{
                 );
               })}
 
-              {/* Center SaaS Billing Node */}
-              <g
-                className="cursor-pointer"
-                onClick={() => onNavigateTab("copilot_acr")}
-              >
-                <rect x="342" y="258" width="276" height="52" rx="14" fill="#EEF2FF" stroke="#A5B4FC" strokeWidth="1.2" strokeDasharray="4 3" />
-                <text x="360" y="280" fontSize="11.5" fontWeight="600" fill="#312E81">
-                  GitHub Billing API 席位与 PRU 监控
-                </text>
-                <text x="360" y="297" fontSize="9.8" fill="#4338CA">
-                  {copilot.enabled ? `已纳管 ${copilot.total_seats} 席 · 闲置 ${copilot.zombie_seats_30d} 席` : "可选开启 · 识别 >30d 僵尸席位与超额 PRU"}
-                </text>
-              </g>
-
-              {/* RIGHT COLUMN NODES: Real Azure Foundry Resources + Azure ACR */}
+              {/* RIGHT COLUMN NODES: Real Azure Foundry Cloud Resources */}
               {targetSlots.map((ft) => {
                 const resActive = (ft.window_calls || 0) > 0;
                 return (
@@ -583,21 +596,6 @@ export const LiveTopologyDiagram: React.FC<{
                   </g>
                 );
               })}
-
-              {/* Right Azure ACR Node */}
-              <g
-                className="cursor-pointer"
-                onClick={() => onNavigateTab("copilot_acr")}
-              >
-                <rect x="742" y="258" width="220" height="52" rx="14" fill="#EEF2FF" stroke="#C7D2FE" strokeWidth="1.2" />
-                <Cpu className="hidden" />
-                <text x="758" y="280" fontSize="11.5" fontWeight="600" fill="#312E81">
-                  Azure ACR 承诺消费池
-                </text>
-                <text x="758" y="297" fontSize="10" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#4338CA">
-                  {copilot.enabled ? `月度计入 ${formatUsd(copilot.total_azure_acr_impact_usd)}` : "$19/$39 席位 + $0.04/超额"}
-                </text>
-              </g>
             </svg>
           </div>
 

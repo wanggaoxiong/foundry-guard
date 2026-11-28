@@ -230,7 +230,8 @@ class Database:
 
                 CREATE TABLE IF NOT EXISTS cloud_direct_bucket_tiers (
                     bucket_id TEXT PRIMARY KEY,
-                    service_tier TEXT NOT NULL DEFAULT 'default'
+                    service_tier TEXT NOT NULL DEFAULT 'default',
+                    max_prompt_tokens INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS foundry_projects (
@@ -572,6 +573,10 @@ class Database:
             rl_cols = {r["name"] for r in conn.execute("PRAGMA table_info(request_ledger)").fetchall()}
             if "service_tier" not in rl_cols:
                 conn.execute("ALTER TABLE request_ledger ADD COLUMN service_tier TEXT NOT NULL DEFAULT 'default'")
+
+            bt_cols = {r["name"] for r in conn.execute("PRAGMA table_info(cloud_direct_bucket_tiers)").fetchall()}
+            if "max_prompt_tokens" not in bt_cols:
+                conn.execute("ALTER TABLE cloud_direct_bucket_tiers ADD COLUMN max_prompt_tokens INTEGER NOT NULL DEFAULT 0")
 
             # Backfill hashes & migrate any legacy plaintext secrets to encrypted envelopes
             for row in conn.execute("SELECT id, virtual_key, virtual_key_hash FROM principals").fetchall():

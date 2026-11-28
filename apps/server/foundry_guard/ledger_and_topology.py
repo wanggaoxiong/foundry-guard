@@ -127,6 +127,10 @@ class UnifiedLedgerAndTopologyEngine:
                 dict(r)
                 for r in conn.execute("SELECT * FROM cloud_direct_metrics WHERE bucket_timestamp >= ? ORDER BY bucket_timestamp DESC", (cutoff_iso,)).fetchall()
             ]
+            direct_tier_map = {
+                r["bucket_id"]: (str(r["service_tier"] or "default"), int(r["max_prompt_tokens"] or 0))
+                for r in conn.execute("SELECT bucket_id, service_tier, max_prompt_tokens FROM cloud_direct_bucket_tiers").fetchall()
+            }
 
         dep_sku_map = {(d["resource_name"], d["deployment_name"]): str(d.get("sku") or "GlobalStandard") for d in dep_rows}
         dep_res_fallback = {d["deployment_name"]: (d["resource_name"], d["region"]) for d in dep_rows}
@@ -228,11 +232,15 @@ class UnifiedLedgerAndTopologyEngine:
             u_in = max(0, p_tok - cr_tok)
             sku = dep_sku_map.get((d["resource_name"], d["deployment_name"]), "GlobalStandard")
             eff_r = max(1, reqs)
+            d_tier, d_max_p = direct_tier_map.get(d["bucket_id"], ("default", 0))
             c_calc = self.telemetry.calculate_cost(
                 d["model_name"],
                 {"uncached_input_tokens": u_in, "cache_read_tokens": cr_tok, "cache_write_tokens": 0, "output_tokens": out_tok},
                 sku=sku,
+                service_tier=d_tier,
                 avg_prompt_per_call=p_tok / eff_r,
+                max_prompt_per_call=d_max_p if d_max_p > 0 else None,
+                calls_count=eff_r,
             )
             net_direct.append(
                 {
@@ -247,10 +255,16 @@ class UnifiedLedgerAndTopologyEngine:
                 }
             )
 
-        # --- Dimension 1: Unified Chronological 4D Stream (Gateway 5W1H + External + Cloud Direct 15m Buckets) ---
+        # --- Dimension 1: Unified Chronological 4D Stream (Gateway 5W1H + LiteLLM + NewAPI + Cloud Direct 15m Buckets) ---
         unified_stream: list[dict[str, Any]] = []
         for r in filtered_ledger:
-            ch = "external_gateway" if r["client_tool"] in ("litellm-proxy", "newapi-gateway") else "builtin_gateway"
+            if r["client_tool"] == "litellm-proxy":
+                ch = "litellm_gateway"
+            elif r["client_tool"] == "newapi-gateway":
+                ch = "newapi_gateway"
+            else:
+                ch = "builtin_gateway"
+            single_p = int(r["uncached_input_tokens"]) + int(r["cache_read_tokens"]) + int(r["cache_write_tokens"])
             unified_stream.append(
                 {
                     "id": r["id"],
@@ -275,6 +289,10 @@ class UnifiedLedgerAndTopologyEngine:
                     "output_tokens": int(r["output_tokens"]),
                     "reasoning_tokens": int(r["reasoning_tokens"]),
                     "total_tokens": int(r["total_tokens"]),
+                    "is_long_context": bool(r.get("is_long_context", False)),
+                    "long_context_calls": int(r.get("long_context_calls") or (1 if r.get("is_long_context") else 0)),
+                    "max_single_prompt_tokens": single_p,
+                    "pricing_tier_label": str(r.get("pricing_tier_label") or ""),
                     "input_rate_per_1m": r["input_rate_per_1m"],
                     "cache_read_rate_per_1m": r["cache_read_rate_per_1m"],
                     "cache_write_rate_per_1m": r["cache_write_rate_per_1m"],
@@ -311,6 +329,10 @@ class UnifiedLedgerAndTopologyEngine:
                     "output_tokens": int(nd["output_tokens"]),
                     "reasoning_tokens": 0,
                     "total_tokens": int(nd["total_tokens"]),
+                    "is_long_context": bool(nd.get("is_long_context", False)),
+                    "long_context_calls": int(nd.get("long_context_calls") or 0),
+                    "max_single_prompt_tokens": int(nd.get("max_single_prompt_tokens") or 0),
+                    "pricing_tier_label": str(nd.get("pricing_tier_label") or ""),
                     "input_rate_per_1m": nd["input_rate_per_1m"],
                     "cache_read_rate_per_1m": nd["cache_read_rate_per_1m"],
                     "cache_write_rate_per_1m": nd["cache_write_rate_per_1m"],
@@ -480,6 +502,7 @@ class UnifiedLedgerAndTopologyEngine:
                     "resources": set(),
                     "calls": 0,
                     "long_context_calls": 0,
+                    "max_single_prompt": 0,
                     "ttfts": [],
                     "uncached_input_tokens": 0,
                     "cache_read_tokens": 0,
@@ -493,10 +516,10 @@ class UnifiedLedgerAndTopologyEngine:
             )
             slot["resources"].add(f"{row['resource_name']} ({row['region']})")
             slot["calls"] += row["calls"]
-            row_prompt_avg = (row["uncached_input_tokens"] + row["cache_read_tokens"] + row["cache_write_tokens"]) / max(1, row["calls"])
-            r_cliff = int(slot["rates"].get("context_cliff_tokens") or 0)
-            if r_cliff > 0 and float(slot["rates"].get("long_context_multiplier") or 1.0) > 1.0 and row_prompt_avg > r_cliff:
-                slot["long_context_calls"] += row["calls"]
+            slot["long_context_calls"] += int(row.get("long_context_calls") or 0)
+            row_max_p = int(row.get("max_single_prompt_tokens") or 0)
+            if row_max_p > slot["max_single_prompt"]:
+                slot["max_single_prompt"] = row_max_p
             if row["ttft_ms"] > 0:
                 slot["ttfts"].append(row["ttft_ms"])
             slot["uncached_input_tokens"] += row["uncached_input_tokens"]
@@ -515,12 +538,16 @@ class UnifiedLedgerAndTopologyEngine:
             avg_p = int(round(prompt_sum / max(1, m["calls"])))
             cliff_tok = int(m["rates"].get("context_cliff_tokens") or 0)
             l_mult = float(m["rates"].get("long_context_multiplier") or 1.0)
+            peak_p_k = max(1, int(round(m["max_single_prompt"] / 1000.0))) if m["max_single_prompt"] > 0 else 0
+            std_calls = max(0, m["calls"] - m["long_context_calls"])
             if m["long_context_calls"] > 0:
-                tier_badge = f"长程 >{cliff_tok // 1000}K ({m['long_context_calls']}/{m['calls']}次 · {l_mult:g}x)"
-            elif cliff_tok > 0 and avg_p >= cliff_tok * 0.72:
-                tier_badge = f"均 {avg_p // 1000}K/次 · 近 {cliff_tok // 1000}K 长程线"
+                tier_badge = f"⚡ 长程 >{cliff_tok // 1000}K: {m['long_context_calls']}笔 ({l_mult:g}x) · 标准: {std_calls}笔"
             elif cliff_tok > 0:
-                tier_badge = f"标准程 ≤{cliff_tok // 1000}K"
+                tier_badge = (
+                    f"标准档 ≤{cliff_tok // 1000}K (长程 0笔 · 单笔最高 {peak_p_k}K)"
+                    if peak_p_k > 0
+                    else f"标准档 ≤{cliff_tok // 1000}K (长程 0笔)"
+                )
             else:
                 tier_badge = "统一单价档"
             by_model_4d.append(
@@ -703,6 +730,10 @@ class UnifiedLedgerAndTopologyEngine:
                 r["deployment_name"]: r["resource_name"]
                 for r in conn.execute("SELECT deployment_name, resource_name FROM foundry_deployments").fetchall()
             }
+            topo_tier_map = {
+                r["bucket_id"]: (str(r["service_tier"] or "default"), int(r["max_prompt_tokens"] or 0))
+                for r in conn.execute("SELECT bucket_id, service_tier, max_prompt_tokens FROM cloud_direct_bucket_tiers").fetchall()
+            }
             for lr in conn.execute(
                 "SELECT resource_name, deployment_name, client_tool, total_tokens, cost_usd, status_code, prompt_preview FROM request_ledger WHERE timestamp >= ?",
                 (cutoff_iso,),
@@ -715,7 +746,12 @@ class UnifiedLedgerAndTopologyEngine:
                     r_name = gw_map.get(nid, {}).get("upstream_resource_name") or dep_res_map.get(lr["deployment_name"], r_name)
                 elif r_name == "litellm-external":
                     r_name = dep_res_map.get(lr["deployment_name"], r_name)
-                p_kind = "external" if lr["client_tool"] in ("litellm-proxy", "newapi-gateway") else "builtin"
+                if lr["client_tool"] == "litellm-proxy":
+                    p_kind = "litellm"
+                elif lr["client_tool"] == "newapi-gateway":
+                    p_kind = "newapi"
+                else:
+                    p_kind = "builtin"
                 st = res_stats.setdefault(
                     r_name, {"calls": 0, "tokens": 0, "cost_usd": 0.0, "paths": set(), "forwarded_direct": 0}
                 )
@@ -723,11 +759,11 @@ class UnifiedLedgerAndTopologyEngine:
                 st["tokens"] += int(lr["total_tokens"])
                 st["cost_usd"] += float(lr["cost_usd"])
                 st["paths"].add(p_kind)
-                if str(lr["prompt_preview"] or "").startswith("[Live ") or p_kind == "external":
+                if str(lr["prompt_preview"] or "").startswith("[Live ") or p_kind in ("litellm", "newapi"):
                     st["forwarded_direct"] += 1
 
             for dr in conn.execute(
-                "SELECT resource_name, model_name, requests_count, prompt_tokens, cache_read_tokens, output_tokens, total_tokens FROM cloud_direct_metrics WHERE bucket_timestamp >= ?",
+                "SELECT bucket_id, resource_name, model_name, requests_count, prompt_tokens, cache_read_tokens, output_tokens, total_tokens FROM cloud_direct_metrics WHERE bucket_timestamp >= ?",
                 (cutoff_iso,),
             ).fetchall():
                 r_name = str(dr["resource_name"])
@@ -738,7 +774,9 @@ class UnifiedLedgerAndTopologyEngine:
                 st["forwarded_direct"] = max(0, st["forwarded_direct"] - int(dr["requests_count"]))
                 if net_reqs <= 0 and int(dr["total_tokens"]) <= 0:
                     continue
+                eff_net = max(1, net_reqs)
                 u_in = max(0, int(dr["prompt_tokens"]) - int(dr["cache_read_tokens"]))
+                d_tier, d_max_p = topo_tier_map.get(dr["bucket_id"], ("default", 0))
                 c_direct = self.telemetry.calculate_cost(
                     dr["model_name"],
                     {
@@ -747,8 +785,12 @@ class UnifiedLedgerAndTopologyEngine:
                         "cache_write_tokens": 0,
                         "output_tokens": int(dr["output_tokens"]),
                     },
+                    service_tier=d_tier,
+                    avg_prompt_per_call=int(dr["prompt_tokens"]) / eff_net,
+                    max_prompt_per_call=d_max_p if d_max_p > 0 else None,
+                    calls_count=eff_net,
                 )
-                st["calls"] += max(1, net_reqs)
+                st["calls"] += eff_net
                 st["tokens"] += int(dr["total_tokens"])
                 st["cost_usd"] += float(c_direct["cost_usd"])
                 st["paths"].add("direct")
@@ -780,6 +822,8 @@ class UnifiedLedgerAndTopologyEngine:
         )
 
         s = pulse["three_path_sources"]
+        litellm_nodes = [g for g in gw_rows if g.get("engine") == "litellm"]
+        newapi_nodes = [g for g in gw_rows if g.get("engine") == "newapi"]
         return {
             "window_hours": window_hours,
             "clients": [
@@ -799,7 +843,7 @@ class UnifiedLedgerAndTopologyEngine:
                     "id": "direct",
                     "title": "路径 1 · 云端旁路直采 (Azure Monitor)",
                     "role_tag": "零侵入 · 免改客户端配置",
-                    "how_it_works": "客户端直接发往微软云 Azure Foundry；平台通过只读 Monitoring Reader 权限每 15 分钟从微软云拉回请求数、Prompt 缓存命中率与折后账单（无客户端逐人 IP 明细）。",
+                    "how_it_works": "客户端直接发往微软云 Azure Foundry；平台通过只读 Monitoring Reader 权限拉回请求数、单笔最高输入长度、缓存命中率与折后账单。",
                     "calls": s["azure_monitor_direct"]["calls"],
                     "tokens": s["azure_monitor_direct"]["total_tokens"],
                     "cost_usd": s["azure_monitor_direct"]["cost_usd"],
@@ -809,22 +853,33 @@ class UnifiedLedgerAndTopologyEngine:
                     "id": "builtin",
                     "title": "路径 2 · Foundry Guard 受控网关 (:8787/v1)",
                     "role_tag": "毫秒级 5W1H · 最小权限 · 秒级断流",
-                    "how_it_works": "本平台自带的高性能反向代理（非本机大模型）。员工持 fg-vk 子密钥调 :8787/v1，平台完成身份/预算/模型白名单校验与四维记账后，免密转发至真实 Azure 云端模型。",
+                    "how_it_works": "本平台自带的高性能反向代理（非本机大模型）。逐笔精确判定单次请求是否跨越 272K/200K 长程线，并执行身份与日预算校验。",
                     "calls": s["builtin_gateway"]["calls"],
                     "tokens": s["builtin_gateway"]["tokens"],
                     "cost_usd": s["builtin_gateway"]["cost_usd"],
                     "active": s["builtin_gateway"]["calls"] > 0,
                 },
                 {
-                    "id": "external",
-                    "title": f"路径 3 · 远端独立代理集群 ({len(gw_rows)} 个 LiteLLM / NewAPI)",
-                    "role_tag": "多团队分发 · 自动免密桥接",
-                    "how_it_works": "部署在独立 Linux/Mac 服务器的开源网关。平台支持一键幂等安装、自动同步 Foundry 模型渠道（消除 60m Token 过期），并跨网拉回消费日志。",
-                    "calls": s["external_gateways"]["calls"],
-                    "tokens": s["external_gateways"]["tokens"],
-                    "cost_usd": s["external_gateways"]["cost_usd"],
-                    "active": s["external_gateways"]["calls"] > 0 or len(gw_rows) > 0,
-                    "nodes": gw_rows,
+                    "id": "litellm",
+                    "title": f"路径 3 · LiteLLM 代理网关 ({len(litellm_nodes)} 节点)",
+                    "role_tag": "后端 API 与 Agent 统一路由",
+                    "how_it_works": "独立统计 LiteLLM 代理节点（/spend/logs 拉取 + Webhook 推送）的请求、四维缓存与单笔长程阶梯费用。",
+                    "calls": s["litellm_gateway"]["calls"],
+                    "tokens": s["litellm_gateway"]["tokens"],
+                    "cost_usd": s["litellm_gateway"]["cost_usd"],
+                    "active": s["litellm_gateway"]["calls"] > 0 or len(litellm_nodes) > 0,
+                    "nodes": litellm_nodes,
+                },
+                {
+                    "id": "newapi",
+                    "title": f"路径 4 · NewAPI 渠道网关 ({len(newapi_nodes)} 节点)",
+                    "role_tag": "团队门户与多渠道额度分发",
+                    "how_it_works": "独立统计 NewAPI 渠道节点（/api/log 游标同步 + 免密桥接）的调用明细与成本，与 LiteLLM 完全解耦。",
+                    "calls": s["newapi_gateway"]["calls"],
+                    "tokens": s["newapi_gateway"]["tokens"],
+                    "cost_usd": s["newapi_gateway"]["cost_usd"],
+                    "active": s["newapi_gateway"]["calls"] > 0 or len(newapi_nodes) > 0,
+                    "nodes": newapi_nodes,
                 },
             ],
             "foundry_targets": foundry_targets,

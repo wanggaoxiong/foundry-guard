@@ -779,9 +779,10 @@ def test_unified_3path_attribution_timeseries_multi_account_and_consent(client: 
 
 
 def test_v45_5d_unified_4d_ledger_topology_copilot_acr_smtp_and_local_isolation(client: TestClient) -> None:
-    # 1. Verify Live Topology endpoint returns 3-path flow + active resources
+    # 1. Verify Live Topology endpoint returns 4 distinct Foundry paths (Direct, :8787, LiteLLM, NewAPI) + active resources
     topo = client.get("/api/v1/topology/live?window_hours=24").json()
-    assert len(topo["paths"]) == 3
+    assert len(topo["paths"]) == 4
+    assert [p["id"] for p in topo["paths"]] == ["direct", "builtin", "litellm", "newapi"]
     assert len(topo["foundry_targets"]) >= 1
     assert "github_copilot_track" in topo
 
@@ -1582,6 +1583,148 @@ def test_v47_long_context_cliff_service_tier_and_zero_config_copilot_mega_credit
     assert lu["totals"]["cache_read_tokens"] == 160000
     assert lu["totals"]["ai_credits"] == 12.5
     assert live_summary["commercial_shadow_eval"]["external_enterprise_1seat_usd"] >= 39.0
+
+
+def test_v48_separate_litellm_newapi_paths_and_single_request_max_prompt_cliff_accuracy(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from foundry_guard import omni_collectors
+    from foundry_guard.database import utc_now_iso
+
+    # 1. Separate LiteLLM vs NewAPI path filtering & stream channel tags
+    client.post(
+        "/api/v1/telemetry/ingest",
+        json={
+            "principal_email": "alice@contoso.com",
+            "user_agent": "litellm-proxy/1.55",
+            "deployment_name": "gpt-6.2-sol",
+            "model_name": "gpt-6.2-sol",
+            "usage": {"uncached_input_tokens": 50000, "output_tokens": 1000},
+        },
+    )
+    client.post(
+        "/api/v1/telemetry/ingest",
+        json={
+            "principal_email": "bob@contoso.com",
+            "user_agent": "new-api-gateway/0.6",
+            "deployment_name": "gpt-6.1-luna",
+            "model_name": "gpt-6.1-luna",
+            "usage": {"uncached_input_tokens": 300000, "output_tokens": 2000},
+        },
+    )
+
+    p_all = client.get("/api/v1/pulse?path_filter=all").json()
+    assert p_all["three_path_sources"]["litellm_gateway"]["calls"] == 1
+    assert p_all["three_path_sources"]["newapi_gateway"]["calls"] == 1
+    assert p_all["three_path_sources"]["external_gateways"]["calls"] == 2
+
+    p_litellm = client.get("/api/v1/pulse?path_filter=litellm").json()
+    assert p_litellm["window_24h"]["total_requests"] == 1
+    assert p_litellm["by_model"][0]["model_name"] == "gpt-6.2-sol"
+    assert p_litellm["by_model"][0]["long_context_calls"] == 0
+
+    p_newapi = client.get("/api/v1/pulse?path_filter=newapi").json()
+    assert p_newapi["window_24h"]["total_requests"] == 1
+    assert p_newapi["by_model"][0]["model_name"] == "gpt-6.1-luna"
+    # 300K > 272K single-request cliff -> 1 long-context call identified (not blocked!)
+    assert p_newapi["by_model"][0]["long_context_calls"] == 1
+
+    ledger_an = client.get("/api/v1/ledger/analytics?window_hours=24").json()
+    channels_seen = {r["channel"] for r in ledger_an["unified_stream"]}
+    assert "litellm_gateway" in channels_seen
+    assert "newapi_gateway" in channels_seen
+    newapi_stream_row = next(r for r in ledger_an["unified_stream"] if r["channel"] == "newapi_gateway")
+    assert newapi_stream_row["is_long_context"] is True
+
+    # 2. Permanent Regression for Screenshot #1 ($5.32 vs $2.67):
+    # A 25-call PT15M Azure Monitor bucket with Total = 5,368,293 (>272K!) but Maximum = 244,044 (<=272K!)
+    # MUST have 0 long-context calls AND identical Standard cost in BOTH Pulse ($2.67) and Topology ($2.67)!
+    now_iso = utc_now_iso()
+
+    class _FakeMonitorMaxResp:
+        status_code = 200
+
+        @staticmethod
+        def json() -> dict:
+            return {
+                "value": [
+                    {
+                        "name": {"value": "AzureOpenAIRequests"},
+                        "timeseries": [
+                            {
+                                "metadatavalues": [{"name": {"value": "ModelDeploymentName"}, "value": "gpt-6-astra"}],
+                                "data": [{"timeStamp": now_iso, "total": 25}],
+                            }
+                        ],
+                    },
+                    {
+                        "name": {"value": "ProcessedPromptTokens"},
+                        "timeseries": [
+                            {
+                                "metadatavalues": [{"name": {"value": "ModelDeploymentName"}, "value": "gpt-6-astra"}],
+                                "data": [{"timeStamp": now_iso, "total": 5368293, "average": 214731.7, "maximum": 244044}],
+                            }
+                        ],
+                    },
+                    {
+                        "name": {"value": "GeneratedTokens"},
+                        "timeseries": [
+                            {
+                                "metadatavalues": [{"name": {"value": "ModelDeploymentName"}, "value": "gpt-6-astra"}],
+                                "data": [{"timeStamp": now_iso, "total": 5695}],
+                            }
+                        ],
+                    },
+                    {
+                        "name": {"value": "AzureOpenAIContextTokensCacheMatchRate"},
+                        "timeseries": [
+                            {
+                                "metadatavalues": [{"name": {"value": "ModelDeploymentName"}, "value": "gpt-6-astra"}],
+                                "data": [{"timeStamp": now_iso, "average": 89.4589}],
+                            }
+                        ],
+                    },
+                ]
+            }
+
+    class _FakeHttp:
+        def __enter__(self) -> "_FakeHttp":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def get(self, url: str, **kwargs: object) -> _FakeMonitorMaxResp:
+            if "foundry-eastus2-prod" in url:
+                return _FakeMonitorMaxResp()
+            empty = _FakeMonitorMaxResp()
+            empty.json = lambda: {"value": []}  # type: ignore[method-assign]
+            return empty
+
+    bundle = client.app.state.demo_bundle
+    orig_mode = bundle.azure_ctl.mode
+    bundle.azure_ctl.mode = "live"
+    bundle.db.set_setting("connection_settings", {**bundle.db.get_setting("connection_settings"), "workspace_mode": "azure_live"})
+    monkeypatch.setattr(bundle.azure_ctl, "get_bearer_token", lambda *_a, **_kw: "fake-arm-token")
+    monkeypatch.setattr(omni_collectors, "build_resilient_http_client", lambda: _FakeHttp())
+    try:
+        bundle.collector.sync_azure_monitor_metrics(force=True, lookback_hours=24)
+    finally:
+        bundle.azure_ctl.mode = orig_mode
+
+    p_dir = client.get("/api/v1/pulse?path_filter=direct").json()
+    astra_m = next(m for m in p_dir["by_model"] if m["model_name"] == "gpt-6-astra")
+    assert astra_m["long_context_calls"] == 0
+    assert "长程 0笔" in astra_m["pricing_tier_badge"]
+    assert "244K" in astra_m["pricing_tier_badge"]
+
+    topo_v48 = client.get("/api/v1/topology/live?window_hours=24").json()
+    path1_cost = next(p for p in topo_v48["paths"] if p["id"] == "direct")["cost_usd"]
+    eastus2_target = next(t for t in topo_v48["foundry_targets"] if t["name"] == "foundry-eastus2-prod")
+    p_all_after = client.get("/api/v1/pulse?path_filter=all").json()
+    eastus2_acct_cost = sum(r["cost_usd"] for r in p_all_after["by_region"] if r["region"] == "eastus2")
+    assert abs(path1_cost - 2.672) < 0.02
+    assert abs(eastus2_target["window_cost_usd"] - eastus2_acct_cost) < 0.02
 
 
 

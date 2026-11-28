@@ -1,6 +1,6 @@
 export type SecurityMode = "entra_rbac" | "key_vault" | "auto_rotation";
 export type WorkspaceMode = "azure_live" | "demo_sandbox";
-export type PathFilter = "all" | "direct" | "builtin" | "external";
+export type PathFilter = "all" | "direct" | "builtin" | "litellm" | "newapi" | "external";
 export type TimeWindowHours = 1 | 6 | 24 | 168;
 export type TabId =
   | "pulse"
@@ -53,6 +53,8 @@ export interface Watermark {
 export interface ThreePathSources {
   all_combined?: { calls: number; tokens: number; cost_usd: number };
   builtin_gateway: { calls: number; tokens: number; cost_usd: number };
+  litellm_gateway?: { calls: number; tokens: number; cost_usd: number };
+  newapi_gateway?: { calls: number; tokens: number; cost_usd: number };
   external_gateways: { calls: number; tokens: number; cost_usd: number };
   azure_monitor_direct: {
     calls: number;
@@ -100,12 +102,18 @@ export interface TimeSeriesBucket {
   label: string;
   direct_calls: number;
   builtin_calls: number;
+  litellm_calls?: number;
+  newapi_calls?: number;
   external_calls: number;
   direct_tokens: number;
   builtin_tokens: number;
+  litellm_tokens?: number;
+  newapi_tokens?: number;
   external_tokens: number;
   direct_cost_usd: number;
   builtin_cost_usd: number;
+  litellm_cost_usd?: number;
+  newapi_cost_usd?: number;
   external_cost_usd: number;
   total_calls: number;
   total_tokens: number;
@@ -140,7 +148,7 @@ export interface ModelRateMeta {
 export interface ModelBreakdownRow {
   model_name: string;
   deployments?: string[];
-  paths?: Array<"direct" | "builtin" | "external">;
+  paths?: Array<"direct" | "builtin" | "litellm" | "newapi" | "external">;
   calls: number;
   long_context_calls?: number;
   avg_prompt_per_call?: number;
@@ -618,7 +626,7 @@ export interface GitHubCopilotSummary {
 export interface UnifiedStreamRow {
   id: string;
   timestamp: string;
-  channel: "builtin_gateway" | "external_gateway" | "azure_monitor_direct";
+  channel: "builtin_gateway" | "litellm_gateway" | "newapi_gateway" | "external_gateway" | "azure_monitor_direct";
   actor_label: string;
   team_or_source: string;
   client_ip: string;
@@ -638,6 +646,10 @@ export interface UnifiedStreamRow {
   output_tokens: number;
   reasoning_tokens: number;
   total_tokens: number;
+  is_long_context?: boolean;
+  long_context_calls?: number;
+  max_single_prompt_tokens?: number;
+  pricing_tier_label?: string;
   input_rate_per_1m: number;
   cache_read_rate_per_1m: number;
   cache_write_rate_per_1m: number;

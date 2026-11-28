@@ -108,6 +108,7 @@ class OmniTelemetryCollector:
             timespan = f"{start_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}/{aligned_end.strftime('%Y-%m-%dT%H:%M:%SZ')}"
             synced_iso = now_utc.replace(microsecond=0).isoformat()
             upserted_rows: list[tuple[Any, ...]] = []
+            upserted_bucket_meta: list[tuple[str, str, int]] = []
             queried_resources: list[str] = []
 
             with build_resilient_http_client() as http:
@@ -142,7 +143,7 @@ class OmniTelemetryCollector:
                                 "timespan": timespan,
                                 "interval": "PT15M",
                                 "metricnames": "AzureOpenAIRequests,ProcessedPromptTokens,GeneratedTokens,cacheReadInputTokens,AzureOpenAIContextTokensCacheMatchRate",
-                                "aggregation": "Total,Average",
+                                "aggregation": "Total,Average,Maximum",
                                 "$filter": "ModelDeploymentName eq '*'",
                             },
                         )
@@ -156,7 +157,7 @@ class OmniTelemetryCollector:
                                     "timespan": timespan,
                                     "interval": "PT15M",
                                     "metricnames": "AzureOpenAIRequests,ProcessedPromptTokens,GeneratedTokens,cacheReadInputTokens",
-                                    "aggregation": "Total",
+                                    "aggregation": "Total,Maximum",
                                     "$filter": "ModelDeploymentName eq '*'",
                                 },
                             )
@@ -171,8 +172,7 @@ class OmniTelemetryCollector:
                     except Exception:
                         continue
 
-                    # Pivot by (deployment_name, timestamp) — supports both explicit cacheReadInputTokens (MaaS/Anthropic)
-                    # AND AzureOpenAIContextTokensCacheMatchRate % (Azure OpenAI /v1/responses & chat Prompt Caching)!
+                    # Pivot by (deployment_name, timestamp) — captures Total, CacheMatchRate Average %, AND single-request Maximum prompt length!
                     buckets: dict[tuple[str, str], dict[str, float]] = {}
                     for m_obj in payload.get("value", []):
                         m_name = (m_obj.get("name") or {}).get("value", "")
@@ -191,7 +191,7 @@ class OmniTelemetryCollector:
                                         continue
                                     cell = buckets.setdefault(
                                         (dep_name, norm_ts),
-                                        {"reqs": 0, "prompt": 0, "cache_read": 0, "output": 0, "cache_rate_sum": 0.0, "cache_rate_cnt": 0},
+                                        {"reqs": 0, "prompt": 0, "max_prompt": 0, "cache_read": 0, "output": 0, "cache_rate_sum": 0.0, "cache_rate_cnt": 0},
                                     )
                                     cell["cache_rate_sum"] += min(100.0, max(0.0, avg_pct))
                                     cell["cache_rate_cnt"] += 1
@@ -202,12 +202,15 @@ class OmniTelemetryCollector:
                                     continue
                                 cell = buckets.setdefault(
                                     (dep_name, norm_ts),
-                                    {"reqs": 0, "prompt": 0, "cache_read": 0, "output": 0, "cache_rate_sum": 0.0, "cache_rate_cnt": 0},
+                                    {"reqs": 0, "prompt": 0, "max_prompt": 0, "cache_read": 0, "output": 0, "cache_rate_sum": 0.0, "cache_rate_cnt": 0},
                                 )
                                 if m_name == "AzureOpenAIRequests":
                                     cell["reqs"] += val
                                 elif m_name == "ProcessedPromptTokens":
                                     cell["prompt"] += val
+                                    pt_max = int(round(float(pt.get("maximum") or 0.0)))
+                                    if pt_max > cell["max_prompt"]:
+                                        cell["max_prompt"] = pt_max
                                 elif m_name == "GeneratedTokens":
                                     cell["output"] += val
                                 elif m_name == "cacheReadInputTokens":
@@ -216,6 +219,7 @@ class OmniTelemetryCollector:
                     for (dep_name, norm_ts), vals in buckets.items():
                         reqs_i = int(vals["reqs"])
                         prompt_i = int(vals["prompt"])
+                        max_prompt_i = int(vals.get("max_prompt") or 0)
                         cache_read_i = int(vals["cache_read"])
                         output_i = int(vals["output"])
                         if reqs_i == 0 and prompt_i == 0 and output_i == 0:
@@ -225,6 +229,7 @@ class OmniTelemetryCollector:
                             cache_read_i = min(prompt_i, int(round(prompt_i * (match_pct / 100.0))))
                         model_name = dep_models.get((r_name, dep_name), dep_name)
                         uncached_in = max(0, prompt_i - cache_read_i)
+                        eff_calls = max(1, reqs_i)
                         cost_res = self.telemetry.calculate_cost(
                             model_name,
                             {
@@ -233,9 +238,12 @@ class OmniTelemetryCollector:
                                 "cache_write_tokens": 0,
                                 "output_tokens": output_i,
                             },
-                            avg_prompt_per_call=prompt_i / max(1, reqs_i),
+                            avg_prompt_per_call=prompt_i / eff_calls,
+                            max_prompt_per_call=max_prompt_i if max_prompt_i > 0 else None,
+                            calls_count=eff_calls,
                         )
                         bucket_id = hashlib.sha256(f"{r_name}:{dep_name}:{norm_ts}".encode()).hexdigest()[:20]
+                        upserted_bucket_meta.append((bucket_id, "default", max_prompt_i))
                         upserted_rows.append(
                             (
                                 bucket_id,
@@ -272,6 +280,15 @@ class OmniTelemetryCollector:
                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             upserted_rows,
+                        )
+                    if upserted_bucket_meta:
+                        conn.executemany(
+                            """
+                            INSERT OR REPLACE INTO cloud_direct_bucket_tiers (
+                                bucket_id, service_tier, max_prompt_tokens
+                            ) VALUES (?, ?, ?)
+                            """,
+                            upserted_bucket_meta,
                         )
             if queried_resources:
                 self.db.log_meta_cost(

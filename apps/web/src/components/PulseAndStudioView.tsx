@@ -47,7 +47,6 @@ export const PulseView: React.FC<{
   pulse,
   pathFilter,
   windowHours,
-  gatewaysCount = 0,
   isRevalidating = false,
   onChangePathFilter,
   onChangeWindowHours,
@@ -136,9 +135,9 @@ export const PulseView: React.FC<{
   }> = [
     {
       id: "all",
-      badge: "全局去重合算",
-      title: "全景合流 (3 路总览)",
-      subtitle: "直连旁路 + 内置网关 + 远端网关",
+      badge: "4 路去重",
+      title: "全景合流总览",
+      subtitle: "直连 + :8787 + LiteLLM + NewAPI",
       calls: allCombined.calls,
       tokens: allCombined.tokens,
       cost: allCombined.cost_usd,
@@ -149,7 +148,7 @@ export const PulseView: React.FC<{
       id: "direct",
       badge: "零侵入旁路",
       title: "路径 1 · 云端直连",
-      subtitle: "Azure Monitor 捕获原生 Codex/SDK",
+      subtitle: "Azure Monitor 捕获原生调用",
       calls: s?.azure_monitor_direct.calls || 0,
       tokens: s?.azure_monitor_direct.total_tokens || 0,
       cost: s?.azure_monitor_direct.cost_usd || 0,
@@ -160,7 +159,7 @@ export const PulseView: React.FC<{
       id: "builtin",
       badge: "毫秒级 5W1H",
       title: "路径 2 · 内置网关 (:8787)",
-      subtitle: "逐笔身份归因 · 四维缓存与秒级熔断",
+      subtitle: "逐笔身份 · 最小权限 · 单笔长程精算",
       calls: s?.builtin_gateway.calls || 0,
       tokens: s?.builtin_gateway.tokens || 0,
       cost: s?.builtin_gateway.cost_usd || 0,
@@ -168,15 +167,26 @@ export const PulseView: React.FC<{
       dotCls: "bg-[#0071E3]",
     },
     {
-      id: "external",
-      badge: gatewaysCount > 0 ? "Pull + Webhook" : "选配未挂载",
-      title: "路径 3 · 远端独立网关",
-      subtitle: gatewaysCount > 0 ? `已纳管 ${gatewaysCount} 个 LiteLLM / NewAPI 节点` : "选配 · 尚未挂载 LiteLLM / NewAPI",
-      calls: s?.external_gateways.calls || 0,
-      tokens: s?.external_gateways.tokens || 0,
-      cost: s?.external_gateways.cost_usd || 0,
+      id: "litellm",
+      badge: "独立代理",
+      title: "路径 3 · LiteLLM 代理",
+      subtitle: "后端 API /spend/logs + Webhook",
+      calls: s?.litellm_gateway?.calls || 0,
+      tokens: s?.litellm_gateway?.tokens || 0,
+      cost: s?.litellm_gateway?.cost_usd || 0,
       accentRing: "ring-2 ring-amber-500 bg-white shadow-sm",
       dotCls: "bg-amber-500",
+    },
+    {
+      id: "newapi",
+      badge: "渠道门户",
+      title: "路径 4 · NewAPI 渠道",
+      subtitle: "多团队额度分发 /api/log 同步",
+      calls: s?.newapi_gateway?.calls || 0,
+      tokens: s?.newapi_gateway?.tokens || 0,
+      cost: s?.newapi_gateway?.cost_usd || 0,
+      accentRing: "ring-2 ring-violet-600 bg-white shadow-sm",
+      dotCls: "bg-violet-500",
     },
   ];
 
@@ -354,8 +364,8 @@ export const PulseView: React.FC<{
             </div>
           )}
 
-          {/* LAYER 1: Interactive 3-Path Command Selector Cards (Single Source of Truth for Path Switching!) */}
-          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
+          {/* LAYER 1: Interactive 4-Path Command Selector Cards (Single Source of Truth for Path Switching!) */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
             {pathCards.map((pc) => {
               const selected = pathFilter === pc.id;
               return (

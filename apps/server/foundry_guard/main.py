@@ -484,7 +484,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     # --- 1. Dual-Domain Pulse Overview, Benchmark Arena & 4D Telemetry ---
     @app.get("/api/v1/pulse")
     def get_pulse(
-        path_filter: str = Query(default="all", pattern="^(all|direct|builtin|external)$"),
+        path_filter: str = Query(default="all", pattern="^(all|direct|builtin|litellm|newapi|external)$"),
         window_hours: int = Query(default=24, ge=1, le=720),
         account_id: str | None = None,
         subscription_id: str | None = None,
@@ -620,8 +620,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 "SELECT bucket_id, requests_count, prompt_tokens, cache_read_tokens, output_tokens FROM cloud_direct_metrics WHERE model_name = ?",
                 (req.model_name,),
             ).fetchall()
+            tier_lookup = {
+                r["bucket_id"]: (str(r["service_tier"] or "default"), int(r["max_prompt_tokens"] or 0))
+                for r in conn.execute("SELECT bucket_id, service_tier, max_prompt_tokens FROM cloud_direct_bucket_tiers").fetchall()
+            }
             for dr in direct_to_recalc:
                 u_in = max(0, int(dr["prompt_tokens"]) - int(dr["cache_read_tokens"]))
+                eff_c = max(1, int(dr["requests_count"]))
+                d_tier, d_max_p = tier_lookup.get(dr["bucket_id"], ("default", 0))
                 c_new = b.telemetry.calculate_cost(
                     req.model_name,
                     {
@@ -630,7 +636,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
                         "cache_write_tokens": 0,
                         "output_tokens": int(dr["output_tokens"]),
                     },
-                    avg_prompt_per_call=int(dr["prompt_tokens"]) / max(1, int(dr["requests_count"])),
+                    service_tier=d_tier,
+                    avg_prompt_per_call=int(dr["prompt_tokens"]) / eff_c,
+                    max_prompt_per_call=d_max_p if d_max_p > 0 else None,
+                    calls_count=eff_c,
                 )
                 conn.execute(
                     "UPDATE cloud_direct_metrics SET estimated_cost_usd = ? WHERE bucket_id = ?",
@@ -693,11 +702,17 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 r["model_name"]: dict(r)
                 for r in conn.execute("SELECT * FROM model_pricing").fetchall()
             }
+            ledger_tier_map = {
+                r["bucket_id"]: (str(r["service_tier"] or "default"), int(r["max_prompt_tokens"] or 0))
+                for r in conn.execute("SELECT bucket_id, service_tier, max_prompt_tokens FROM cloud_direct_bucket_tiers").fetchall()
+            }
 
         items = [{**it, "prompt_preview": redact_sensitive_text(str(it.get("prompt_preview") or ""))} for it in raw_items]
         direct_buckets = []
         for dr in raw_direct:
             u_in = max(0, int(dr["prompt_tokens"]) - int(dr["cache_read_tokens"]))
+            eff_c = max(1, int(dr["requests_count"]))
+            d_tier, d_max_p = ledger_tier_map.get(dr["bucket_id"], ("default", 0))
             c_calc = b.telemetry.calculate_cost(
                 dr["model_name"],
                 {
@@ -706,7 +721,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     "cache_write_tokens": 0,
                     "output_tokens": int(dr["output_tokens"]),
                 },
-                avg_prompt_per_call=int(dr["prompt_tokens"]) / max(1, int(dr["requests_count"])),
+                service_tier=d_tier,
+                avg_prompt_per_call=int(dr["prompt_tokens"]) / eff_c,
+                max_prompt_per_call=d_max_p if d_max_p > 0 else None,
+                calls_count=eff_c,
             )
             direct_buckets.append({**dr, "uncached_input_tokens": u_in, "cache_write_tokens": 0, **c_calc})
         return {"items": items, "direct_buckets": direct_buckets, "pricing": pricing}

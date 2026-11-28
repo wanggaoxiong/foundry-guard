@@ -180,6 +180,8 @@ class TelemetryEngine:
         sku: str = "GlobalStandard",
         service_tier: str = "default",
         avg_prompt_per_call: float | None = None,
+        max_prompt_per_call: float | None = None,
+        calls_count: int = 1,
     ) -> dict[str, Any]:
         info = self.get_model_rates_info(model_name)
         sku_low = (sku or "GlobalStandard").lower()
@@ -203,29 +205,55 @@ class TelemetryEngine:
         c_read = tokens_4d["cache_read_tokens"]
         c_write = tokens_4d["cache_write_tokens"]
         out_t = tokens_4d["output_tokens"]
+        tot_prompt = u_in + c_read + c_write
 
-        prompt_for_cliff = float(avg_prompt_per_call) if avg_prompt_per_call is not None else float(u_in + c_read + c_write)
+        eff_calls = max(1, int(calls_count or 1))
+        avg_p = float(avg_prompt_per_call) if avg_prompt_per_call is not None else (float(tot_prompt) / eff_calls)
+        max_p = float(max_prompt_per_call) if (max_prompt_per_call is not None and max_prompt_per_call > 0) else avg_p
+
         cliff = int(info.get("context_cliff_tokens") or 0)
         long_mult = float(info.get("long_context_multiplier") or 1.0)
-        is_long_context = bool(cliff > 0 and long_mult > 1.0 and prompt_for_cliff > cliff)
-        is_near_cliff = bool(cliff > 0 and long_mult > 1.0 and not is_long_context and prompt_for_cliff >= cliff * 0.72)
+        out_long_mult = 1.0 + (long_mult - 1.0) * 0.5
 
-        in_ctx_mult = long_mult if is_long_context else 1.0
-        out_ctx_mult = (1.0 + (long_mult - 1.0) * 0.5) if is_long_context else 1.0
+        # Official OpenAI / Azure Foundry rule: Long-Context pricing applies strictly PER SINGLE REQUEST whose total input > cliff!
+        long_share = 0.0
+        long_calls_est = 0
+        if cliff > 0 and long_mult > 1.0 and tot_prompt > 0:
+            if eff_calls == 1:
+                if tot_prompt > cliff:
+                    long_share = 1.0
+                    long_calls_est = 1
+            else:
+                if max_p <= cliff:
+                    # Mathematical certainty from Azure Monitor Maximum: ZERO single requests in this bucket exceeded cliff!
+                    long_share = 0.0
+                    long_calls_est = 0
+                elif avg_p > cliff:
+                    long_share = 1.0
+                    long_calls_est = eff_calls
+                else:
+                    # Mixed PT15M bucket: at least one single request (max_p) crossed cliff while average stayed <= cliff
+                    long_share = min(1.0, max_p / max(1.0, float(tot_prompt)))
+                    long_calls_est = min(eff_calls, max(1, int(round(eff_calls * long_share))))
 
-        in_r = round(info["input_per_1m"] * sku_tier_mult * in_ctx_mult, 6)
-        cr_r = round(info["cache_read_per_1m"] * sku_tier_mult * in_ctx_mult, 6)
-        cw_r = round(info["cache_write_per_1m"] * sku_tier_mult * in_ctx_mult, 6)
-        out_r = round(info["output_per_1m"] * sku_tier_mult * out_ctx_mult, 6)
+        is_long_context = long_calls_est > 0
+        is_near_cliff = bool(cliff > 0 and long_mult > 1.0 and not is_long_context and max_p >= cliff * 0.80)
+
+        blended_in_mult = (1.0 - long_share) * 1.0 + long_share * long_mult
+        blended_out_mult = (1.0 - long_share) * 1.0 + long_share * out_long_mult
+
+        in_r = round(info["input_per_1m"] * sku_tier_mult * blended_in_mult, 6)
+        cr_r = round(info["cache_read_per_1m"] * sku_tier_mult * blended_in_mult, 6)
+        cw_r = round(info["cache_write_per_1m"] * sku_tier_mult * blended_in_mult, 6)
+        out_r = round(info["output_per_1m"] * sku_tier_mult * blended_out_mult, 6)
 
         in_cost = (u_in * in_r) / 1_000_000.0
         cr_cost = (c_read * cr_r) / 1_000_000.0
         cw_cost = (c_write * cw_r) / 1_000_000.0
         out_cost = (out_t * out_r) / 1_000_000.0
         actual_cost = in_cost + cr_cost + cw_cost + out_cost
-        # Baseline is uncached PayGo at the same context tier (measures pure Prompt Cache / PTU / Flex / Batch savings!)
         baseline_cost = (
-            (u_in + c_read + c_write) * (info["input_per_1m"] * in_ctx_mult) + out_t * (info["output_per_1m"] * out_ctx_mult)
+            tot_prompt * (info["input_per_1m"] * blended_in_mult) + out_t * (info["output_per_1m"] * blended_out_mult)
         ) / 1_000_000.0
         savings = max(0.0, baseline_cost - actual_cost)
         rate_src = "ptu_committed" if is_ptu else ("batch_50pct_off" if is_batch else info["rate_source"])
@@ -234,8 +262,6 @@ class TelemetryEngine:
             tier_label = "PTU 预置 ($0边际)"
         elif is_long_context:
             tier_label = f"长程 >{cliff // 1000}K ({long_mult:g}x)"
-        elif is_near_cliff:
-            tier_label = f"近长程线 ({int(round(prompt_for_cliff / 1000))}K/{cliff // 1000}K)"
         elif tier_low == "flex":
             tier_label = "Flex 弹性 (0.5x)"
         elif tier_low == "priority":
@@ -243,7 +269,7 @@ class TelemetryEngine:
         elif is_datazone:
             tier_label = "DataZone (1.1x)"
         else:
-            tier_label = f"标准程 (≤{cliff // 1000}K)" if cliff > 0 else "标准单价"
+            tier_label = f"标准档 ≤{cliff // 1000}K" if cliff > 0 else "标准单价"
 
         return {
             "input_cost_usd": round(in_cost, 6),
@@ -261,6 +287,8 @@ class TelemetryEngine:
             "sku": sku or "GlobalStandard",
             "service_tier": tier_low,
             "is_long_context": is_long_context,
+            "long_context_calls": long_calls_est,
+            "max_single_prompt_tokens": int(round(max_p)),
             "is_near_cliff": is_near_cliff,
             "pricing_tier_label": tier_label,
         }
@@ -383,7 +411,8 @@ class TelemetryEngine:
         cutoff_15m = (datetime.now(timezone.utc) - timedelta(minutes=15)).replace(microsecond=0).isoformat()
         cutoff_30m = (datetime.now(timezone.utc) - timedelta(minutes=30)).replace(microsecond=0).isoformat()
         inc_builtin = path_filter in ("all", "builtin")
-        inc_external = path_filter in ("all", "external")
+        inc_litellm = path_filter in ("all", "external", "litellm")
+        inc_newapi = path_filter in ("all", "external", "newapi")
         inc_direct = path_filter in ("all", "direct")
 
         with self.db.connect() as conn:
@@ -397,12 +426,16 @@ class TelemetryEngine:
                 gw_toks = 0
                 throttled_429 = 0
                 avg_ttft = 0
-                if inc_builtin or inc_external:
+                if inc_builtin or inc_litellm or inc_newapi:
                     tool_clause = ""
-                    if inc_builtin and not inc_external:
+                    if inc_builtin and not inc_litellm and not inc_newapi:
                         tool_clause = "AND client_tool NOT IN ('litellm-proxy', 'newapi-gateway')"
-                    elif inc_external and not inc_builtin:
+                    elif not inc_builtin and inc_litellm and inc_newapi:
                         tool_clause = "AND client_tool IN ('litellm-proxy', 'newapi-gateway')"
+                    elif not inc_builtin and inc_litellm:
+                        tool_clause = "AND client_tool = 'litellm-proxy'"
+                    elif not inc_builtin and inc_newapi:
+                        tool_clause = "AND client_tool = 'newapi-gateway'"
                     stats = conn.execute(
                         f"""
                         SELECT
@@ -486,8 +519,10 @@ class TelemetryEngine:
     @staticmethod
     def _classify_alert_path(alert_row: dict[str, Any]) -> str:
         blob = f"{alert_row.get('title', '')} {alert_row.get('detail', '')} {alert_row.get('payload_preview_json', '')}".lower()
-        if "litellm" in blob or "newapi" in blob or "new-api" in blob:
-            return "external"
+        if "litellm" in blob:
+            return "litellm"
+        if "newapi" in blob or "new-api" in blob:
+            return "newapi"
         if "azure_monitor" in blob or "云端直连" in blob:
             return "direct"
         return "builtin"
@@ -538,8 +573,8 @@ class TelemetryEngine:
                 for r in conn.execute("SELECT * FROM cloud_direct_metrics WHERE bucket_timestamp >= ?", (cutoff_iso,)).fetchall()
             ]
             direct_tier_map = {
-                r["bucket_id"]: str(r["service_tier"] or "default")
-                for r in conn.execute("SELECT bucket_id, service_tier FROM cloud_direct_bucket_tiers").fetchall()
+                r["bucket_id"]: (str(r["service_tier"] or "default"), int(r["max_prompt_tokens"] or 0))
+                for r in conn.execute("SELECT bucket_id, service_tier, max_prompt_tokens FROM cloud_direct_bucket_tiers").fetchall()
             }
             raw_alerts = [
                 dict(r)
@@ -642,7 +677,7 @@ class TelemetryEngine:
             uncached_in = max(0, p_tok - cr_tok)
             d_sku = dep_sku_map.get((d["resource_name"], d["deployment_name"]), "GlobalStandard")
             eff_reqs = max(1, reqs)
-            d_tier = direct_tier_map.get(d["bucket_id"], "default")
+            d_tier, d_max_prompt = direct_tier_map.get(d["bucket_id"], ("default", 0))
             cost_calc = self.calculate_cost(
                 d["model_name"],
                 {
@@ -654,6 +689,8 @@ class TelemetryEngine:
                 sku=d_sku,
                 service_tier=d_tier,
                 avg_prompt_per_call=p_tok / eff_reqs,
+                max_prompt_per_call=d_max_prompt if d_max_prompt > 0 else None,
+                calls_count=eff_reqs,
             )
             net_direct_rows.append(
                 {
@@ -668,9 +705,11 @@ class TelemetryEngine:
             )
 
         builtin_rows = [r for r in ledger_rows if r["client_tool"] not in ("litellm-proxy", "newapi-gateway")]
-        external_rows = [r for r in ledger_rows if r["client_tool"] in ("litellm-proxy", "newapi-gateway")]
+        litellm_rows = [r for r in ledger_rows if r["client_tool"] == "litellm-proxy"]
+        newapi_rows = [r for r in ledger_rows if r["client_tool"] == "newapi-gateway"]
+        external_rows = litellm_rows + newapi_rows
 
-        # Always compute 3-Path Source Totals over the active window_hours (powers Layer-1 Interactive Path Selector Cards!)
+        # Always compute 4-Path Source Totals over the active window_hours (Direct / :8787 / LiteLLM / NewAPI!)
         direct_by_dep_map: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         for nd in net_direct_rows:
             dk = (nd["resource_name"], nd["region"], nd["deployment_name"], nd["model_name"])
@@ -727,6 +766,16 @@ class TelemetryEngine:
                 "tokens": sum(int(r["total_tokens"]) for r in builtin_rows),
                 "cost_usd": round(sum(float(r["cost_usd"]) for r in builtin_rows), 4),
             },
+            "litellm_gateway": {
+                "calls": len(litellm_rows),
+                "tokens": sum(int(r["total_tokens"]) for r in litellm_rows),
+                "cost_usd": round(sum(float(r["cost_usd"]) for r in litellm_rows), 4),
+            },
+            "newapi_gateway": {
+                "calls": len(newapi_rows),
+                "tokens": sum(int(r["total_tokens"]) for r in newapi_rows),
+                "cost_usd": round(sum(float(r["cost_usd"]) for r in newapi_rows), 4),
+            },
             "external_gateways": {
                 "calls": len(external_rows),
                 "tokens": sum(int(r["total_tokens"]) for r in external_rows),
@@ -743,17 +792,24 @@ class TelemetryEngine:
             },
         }
 
-        # Apply active path_filter ("all" | "direct" | "builtin" | "external") strictly across ALL downstream metrics!
+        # Apply active path_filter ("all" | "direct" | "builtin" | "litellm" | "newapi" | "external") strictly across ALL downstream metrics!
         inc_builtin = path_filter in ("all", "builtin")
-        inc_external = path_filter in ("all", "external")
+        inc_litellm = path_filter in ("all", "external", "litellm")
+        inc_newapi = path_filter in ("all", "external", "newapi")
         inc_direct = path_filter in ("all", "direct")
 
-        active_ledger = (builtin_rows if inc_builtin else []) + (external_rows if inc_external else [])
+        active_ledger = (
+            (builtin_rows if inc_builtin else [])
+            + (litellm_rows if inc_litellm else [])
+            + (newapi_rows if inc_newapi else [])
+        )
         active_direct = net_direct_rows if inc_direct else []
         active_alerts = [
             a
             for a in raw_alerts
-            if (path_filter == "all") or (self._classify_alert_path(a) == path_filter)
+            if (path_filter == "all")
+            or (path_filter == "external" and self._classify_alert_path(a) in ("litellm", "newapi"))
+            or (self._classify_alert_path(a) == path_filter)
         ]
 
         tot_reqs = len(active_ledger) + sum(d["requests_count"] for d in active_direct)
@@ -857,6 +913,7 @@ class TelemetryEngine:
                     "paths_set": set(),
                     "calls": 0,
                     "long_context_calls": 0,
+                    "max_single_prompt": 0,
                     "zero_token_calls": 0,
                     "uncached_input_tokens": 0,
                     "cache_read_tokens": 0,
@@ -880,10 +937,18 @@ class TelemetryEngine:
             mm["calls"] += 1
             if r.get("is_long_context"):
                 mm["long_context_calls"] += 1
+            r_single_p = int(r["uncached_input_tokens"]) + int(r["cache_read_tokens"]) + int(r["cache_write_tokens"])
+            if r_single_p > mm["max_single_prompt"]:
+                mm["max_single_prompt"] = r_single_p
             if int(r["total_tokens"]) == 0:
                 mm["zero_token_calls"] += 1
             mm["deployments_set"].add(f"{r['resource_name']} ({r['region']})")
-            mm["paths_set"].add("external" if r["client_tool"] in ("litellm-proxy", "newapi-gateway") else "builtin")
+            if r["client_tool"] == "litellm-proxy":
+                mm["paths_set"].add("litellm")
+            elif r["client_tool"] == "newapi-gateway":
+                mm["paths_set"].add("newapi")
+            else:
+                mm["paths_set"].add("builtin")
             mm["uncached_input_tokens"] += int(r["uncached_input_tokens"])
             mm["cache_read_tokens"] += int(r["cache_read_tokens"])
             mm["cache_write_tokens"] += int(r["cache_write_tokens"])
@@ -901,8 +966,10 @@ class TelemetryEngine:
         for d in active_direct:
             mm = _ensure_model_slot(d["model_name"])
             mm["calls"] += d["requests_count"]
-            if d.get("is_long_context"):
-                mm["long_context_calls"] += d["requests_count"]
+            mm["long_context_calls"] += int(d.get("long_context_calls") or 0)
+            d_max_p = int(d.get("max_single_prompt_tokens") or 0)
+            if d_max_p > mm["max_single_prompt"]:
+                mm["max_single_prompt"] = d_max_p
             if int(d["total_tokens"]) == 0:
                 mm["zero_token_calls"] += d["requests_count"]
             mm["deployments_set"].add(f"{d['resource_name']} ({d['region']})")
@@ -924,12 +991,16 @@ class TelemetryEngine:
             l_mult = float(v["rates"].get("long_context_multiplier") or 1.0)
             prompt_sum = v["uncached_input_tokens"] + v["cache_read_tokens"] + v["cache_write_tokens"]
             avg_p = int(round(prompt_sum / max(1, v["calls"])))
+            peak_p_k = max(1, int(round(v["max_single_prompt"] / 1000.0))) if v["max_single_prompt"] > 0 else 0
+            std_calls = max(0, v["calls"] - v["long_context_calls"])
             if v["long_context_calls"] > 0:
-                tier_badge = f"长程 >{cliff_tok // 1000}K ({v['long_context_calls']}/{v['calls']}次 · {l_mult:g}x)"
-            elif cliff_tok > 0 and avg_p >= cliff_tok * 0.72:
-                tier_badge = f"均 {avg_p // 1000}K/次 · 近 {cliff_tok // 1000}K 长程线"
+                tier_badge = f"⚡ 长程 >{cliff_tok // 1000}K: {v['long_context_calls']}笔 ({l_mult:g}x) · 标准: {std_calls}笔"
             elif cliff_tok > 0:
-                tier_badge = f"标准程 ≤{cliff_tok // 1000}K (均 {max(1, avg_p // 1000)}K/次)"
+                tier_badge = (
+                    f"标准档 ≤{cliff_tok // 1000}K (长程 0笔 · 单笔最高 {peak_p_k}K)"
+                    if peak_p_k > 0
+                    else f"标准档 ≤{cliff_tok // 1000}K (长程 0笔)"
+                )
             else:
                 tier_badge = "统一单价档"
             by_model.append(
@@ -1017,12 +1088,18 @@ class TelemetryEngine:
                     "label": lbl_utc,
                     "direct_calls": 0,
                     "builtin_calls": 0,
+                    "litellm_calls": 0,
+                    "newapi_calls": 0,
                     "external_calls": 0,
                     "direct_tokens": 0,
                     "builtin_tokens": 0,
+                    "litellm_tokens": 0,
+                    "newapi_tokens": 0,
                     "external_tokens": 0,
                     "direct_cost_usd": 0.0,
                     "builtin_cost_usd": 0.0,
+                    "litellm_cost_usd": 0.0,
+                    "newapi_cost_usd": 0.0,
                     "external_cost_usd": 0.0,
                 }
             )
@@ -1042,10 +1119,24 @@ class TelemetryEngine:
                     b_slot["builtin_tokens"] += int(r["total_tokens"])
                     b_slot["builtin_cost_usd"] += float(r["cost_usd"])
 
-        if inc_external:
-            for r in external_rows:
+        if inc_litellm:
+            for r in litellm_rows:
                 b_slot = _assign_bucket(str(r["timestamp"]))
                 if b_slot is not None:
+                    b_slot["litellm_calls"] += 1
+                    b_slot["litellm_tokens"] += int(r["total_tokens"])
+                    b_slot["litellm_cost_usd"] += float(r["cost_usd"])
+                    b_slot["external_calls"] += 1
+                    b_slot["external_tokens"] += int(r["total_tokens"])
+                    b_slot["external_cost_usd"] += float(r["cost_usd"])
+
+        if inc_newapi:
+            for r in newapi_rows:
+                b_slot = _assign_bucket(str(r["timestamp"]))
+                if b_slot is not None:
+                    b_slot["newapi_calls"] += 1
+                    b_slot["newapi_tokens"] += int(r["total_tokens"])
+                    b_slot["newapi_cost_usd"] += float(r["cost_usd"])
                     b_slot["external_calls"] += 1
                     b_slot["external_tokens"] += int(r["total_tokens"])
                     b_slot["external_cost_usd"] += float(r["cost_usd"])
@@ -1067,6 +1158,8 @@ class TelemetryEngine:
             b.pop("_start_sec", None)
             b["direct_cost_usd"] = round(b["direct_cost_usd"], 4)
             b["builtin_cost_usd"] = round(b["builtin_cost_usd"], 4)
+            b["litellm_cost_usd"] = round(b["litellm_cost_usd"], 4)
+            b["newapi_cost_usd"] = round(b["newapi_cost_usd"], 4)
             b["external_cost_usd"] = round(b["external_cost_usd"], 4)
             b["total_calls"] = b["direct_calls"] + b["builtin_calls"] + b["external_calls"]
             b["total_tokens"] = b["direct_tokens"] + b["builtin_tokens"] + b["external_tokens"]

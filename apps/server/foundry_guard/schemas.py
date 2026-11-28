@@ -231,7 +231,7 @@ class CostSimulationRequest(BaseModel):
 
 CloudEnvironment = Literal["AzureCloud", "AzureChinaCloud"]
 AccountAuthType = Literal["host_az_cli", "isolated_az_profile", "service_principal", "bearer_token"]
-PathFilterType = Literal["all", "direct", "builtin", "external"]
+PathFilterType = Literal["all", "direct", "builtin", "litellm", "newapi", "external"]
 
 
 class CloudAccountCreateRequest(BaseModel):

@@ -1,6 +1,6 @@
 # Foundry Guard
 
-**Apple × Figma 极简风格 · Azure Foundry 长程/档位阶梯精算、GitHub Copilot 零配置多账号 AI Credit 与商业折算、动态 SVG 流向图及 LiteLLM / NewAPI 幂等部署平台 (v4.7)**
+**Apple × Figma 极简风格 · Azure Foundry 四路独立采集 (Monitor / :8787 / LiteLLM / NewAPI)、官方单笔长程精算、GitHub Copilot 零配置 FinOps 平台 (v4.8)**
 
 Foundry Guard 为企业安全、可观测、零摩擦地使用 **Microsoft Azure Foundry**（并支持可选协同纳管企业 **GitHub Copilot Business/Enterprise 席位与超额 Azure ACR 账单**）提供一站式闭环控制舱，彻底解决 API Key 共享泄露、Token 被盗刷、跨 Region 盲试配额失败、瀑布流界面难理解、以及多网关/Codex 终端配置割裂等痛点。
 

@@ -56,6 +56,8 @@ export const UnifiedLedgerHubView: React.FC<{
   const [windowHours, setWindowHours] = useState<number>(168);
   const [includeSimulated, setIncludeSimulated] = useState<boolean>(true);
   const [filterRegion, setFilterRegion] = useState<string>("");
+  const [filterChannel, setFilterChannel] = useState<string>("all");
+  const [onlyLongContext, setOnlyLongContext] = useState<boolean>(false);
   const [data, setData] = useState<UnifiedLedgerAnalytics | null>(null);
   const [selectedRow, setSelectedRow] = useState<UnifiedStreamRow | null>(null);
   const [showDrills, setShowDrills] = useState(false);
@@ -190,8 +192,13 @@ export const UnifiedLedgerHubView: React.FC<{
 
   const t = data.totals;
   const gh = data.github_copilot;
-  const pagedStream = data.unified_stream.slice((page - 1) * pageSize, page * pageSize);
-  const totalPages = Math.max(1, Math.ceil(data.unified_stream.length / pageSize));
+  const filteredStream = data.unified_stream.filter((row) => {
+    if (filterChannel !== "all" && row.channel !== filterChannel) return false;
+    if (onlyLongContext && !row.is_long_context) return false;
+    return true;
+  });
+  const pagedStream = filteredStream.slice((page - 1) * pageSize, page * pageSize);
+  const totalPages = Math.max(1, Math.ceil(filteredStream.length / pageSize));
 
   return (
     <div className="space-y-5">
@@ -655,10 +662,42 @@ export const UnifiedLedgerHubView: React.FC<{
 
       {dim === "stream" && (
         <div className="apple-card overflow-hidden">
-          <div className="border-b border-black/[0.05] px-5 py-3 flex items-center justify-between">
+          <div className="border-b border-black/[0.05] px-5 py-3 flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h3 className="text-[14px] font-semibold text-[#1D1D1F]">全链路统一四维账单流（合并受控网关逐笔 + 外部网关 + 云端直连 15m 聚合桶）</h3>
-              <p className="text-[11px] text-[#86868B]">点击任意行可展开右侧四维单价算式核验单</p>
+              <h3 className="text-[14px] font-semibold text-[#1D1D1F]">
+                全链路统一四维账单流（直连旁路 · :8787 网关 · LiteLLM · NewAPI）
+                <HelpTip
+                  term="如何识别哪些请求触发了长程高阶计费？"
+                  what="无需拦截业务请求：每一笔单次总输入跨越模型长程线（GPT/Astra >272K，Claude >200K）的记录都会自动打上紫色「⚡ 长程」标签并按对应长程单价计费；勾选右侧开关可一键只看长程高价请求。"
+                />
+              </h3>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
+              <select
+                value={filterChannel}
+                onChange={(e) => {
+                  setFilterChannel(e.target.value);
+                  setPage(1);
+                }}
+                className="rounded-full border border-black/10 bg-[#F5F5F7] px-3 py-1 text-[11px]"
+              >
+                <option value="all">全部 4 路通道</option>
+                <option value="azure_monitor_direct">路径 1 · 云端直连</option>
+                <option value="builtin_gateway">路径 2 · :8787 网关</option>
+                <option value="litellm_gateway">路径 3 · LiteLLM 代理</option>
+                <option value="newapi_gateway">路径 4 · NewAPI 渠道</option>
+              </select>
+              <label className="inline-flex items-center gap-1.5 rounded-full border border-purple-500/25 bg-purple-50/50 px-3 py-1 text-[11px] font-medium text-purple-900 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={onlyLongContext}
+                  onChange={(e) => {
+                    setOnlyLongContext(e.target.checked);
+                    setPage(1);
+                  }}
+                />
+                ⚡ 仅看长程请求 (&gt;阈值)
+              </label>
             </div>
           </div>
           <div className="overflow-x-auto">
@@ -667,7 +706,7 @@ export const UnifiedLedgerHubView: React.FC<{
                 <tr className="border-b border-black/[0.06] bg-[#F5F5F7]/75 text-[11px] text-[#86868B]">
                   <th className="px-4 py-2.5">本地时间</th>
                   <th className="px-3 py-2.5">通道 & 调用主体</th>
-                  <th className="px-3 py-2.5">资源 / 模型</th>
+                  <th className="px-3 py-2.5">资源 / 模型 / 计费档位</th>
                   <th className="px-3 py-2.5 text-right">Input (未命中)</th>
                   <th className="px-3 py-2.5 text-right">Cache Read</th>
                   <th className="px-3 py-2.5 text-right">Cache Write</th>
@@ -679,7 +718,7 @@ export const UnifiedLedgerHubView: React.FC<{
                 {pagedStream.length === 0 ? (
                   <tr>
                     <td colSpan={8} className="px-4 py-10 text-center text-[#86868B]">
-                      当前筛选范围内暂无调用记录。
+                      {onlyLongContext ? "当前筛选范围内没有触发长程翻倍阈值的请求（全部在标准短程单价档内）。" : "当前筛选范围内暂无调用记录。"}
                     </td>
                   </tr>
                 ) : (
@@ -700,10 +739,20 @@ export const UnifiedLedgerHubView: React.FC<{
                                 ? "bg-emerald-500/12 text-emerald-800"
                                 : item.channel === "builtin_gateway"
                                 ? "bg-[#0071E3]/12 text-[#0071E3]"
+                                : item.channel === "newapi_gateway"
+                                ? "bg-violet-500/15 text-violet-900"
                                 : "bg-amber-500/15 text-amber-900"
                             }`}
                           >
-                            {item.channel === "azure_monitor_direct" ? "直连旁路" : item.channel === "builtin_gateway" ? "内置网关" : "远端网关"}
+                            {item.channel === "azure_monitor_direct"
+                              ? "直连旁路"
+                              : item.channel === "builtin_gateway"
+                              ? "内置网关"
+                              : item.channel === "litellm_gateway"
+                              ? "LiteLLM"
+                              : item.channel === "newapi_gateway"
+                              ? "NewAPI"
+                              : "远端网关"}
                           </span>
                           <span className="font-medium text-[#1D1D1F]">{item.actor_label}</span>
                           {item.is_simulated && (
@@ -715,7 +764,18 @@ export const UnifiedLedgerHubView: React.FC<{
                         </div>
                       </td>
                       <td className="px-3 py-2.5 font-mono-tabular">
-                        <div className="font-semibold text-[#1D1D1F]">{item.deployment_name}</div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-[#1D1D1F]">{item.deployment_name}</span>
+                          {item.is_long_context ? (
+                            <span className="rounded bg-purple-500/15 px-1.5 py-0.5 font-sans text-[10px] font-medium text-purple-900">
+                              ⚡ {item.pricing_tier_label || "长程高阶档"}
+                            </span>
+                          ) : item.pricing_tier_label ? (
+                            <span className="rounded bg-[#F5F5F7] px-1.5 py-0.5 font-sans text-[10px] text-[#515154]">
+                              {item.pricing_tier_label}
+                            </span>
+                          ) : null}
+                        </div>
                         <div className="text-[10px] text-[#86868B]">
                           {item.resource_name} ({item.region}) {item.calls > 1 ? `· ${item.calls} calls` : ""}
                         </div>
@@ -738,7 +798,7 @@ export const UnifiedLedgerHubView: React.FC<{
           </div>
           {totalPages > 1 && (
             <div className="flex items-center justify-between border-t border-black/[0.06] px-4 py-2.5 text-[11px] text-[#515154]">
-              <span>共 {data.unified_stream.length} 条记录 · 第 {page}/{totalPages} 页</span>
+              <span>共 {filteredStream.length} 条记录 · 第 {page}/{totalPages} 页</span>
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"

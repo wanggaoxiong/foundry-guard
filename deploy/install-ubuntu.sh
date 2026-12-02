@@ -88,9 +88,21 @@ if command -v apt-get >/dev/null 2>&1; then
     if [[ -r /proc/meminfo ]]; then
       TOTAL_MEM_MB="$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 4096)"
       SWAP_TOTAL_MB="$(awk '/SwapTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
-      if [[ "${TOTAL_MEM_MB:-4096}" -lt 3600 && "${SWAP_TOTAL_MB:-0}" -lt 1024 ]]; then
-        echo "[foundry-guard-ubuntu] Notice: VM RAM is ${TOTAL_MEM_MB}MB with 0 swap. For co-locating BOTH LiteLLM + NewAPI, >=4GB RAM or a 2GB /swapfile is recommended."
+      if [[ "${TOTAL_MEM_MB:-4096}" -lt 7800 && "${SWAP_TOTAL_MB:-0}" -lt 1024 && ! -f /swapfile ]]; then
+        echo "[foundry-guard-ubuntu] Auto-provisioning 2GB /swapfile for co-located single-VM gateway stability (RAM=${TOTAL_MEM_MB}MB)..."
+        (run_root fallocate -l 2G /swapfile 2>/dev/null || run_root dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none) && \
+          run_root chmod 600 /swapfile && \
+          run_root mkswap /swapfile >/dev/null && \
+          run_root swapon /swapfile && \
+          (grep -q '^/swapfile ' /etc/fstab 2>/dev/null || echo '/swapfile none swap sw 0 0' | run_root tee -a /etc/fstab >/dev/null) || true
       fi
+    fi
+    # Auto-block Docker bridge containers from reading Azure VM IMDS (169.254.169.254) + persist across VM reboots!
+    if command -v iptables >/dev/null 2>&1; then
+      (run_root iptables -N DOCKER-USER 2>/dev/null || true; \
+       run_root iptables -C DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || \
+       run_root iptables -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP 2>/dev/null) && \
+        run_root touch /run/foundry-guard-imds-shield 2>/dev/null || true
     fi
   fi
 
@@ -109,6 +121,11 @@ fi
 
 chmod +x "${REPO_DIR}/service-ctl.sh"
 "${REPO_DIR}/service-ctl.sh" install --host "$HOST" --port "$PORT" --system
+if [[ "$WITH_DOCKER" == "true" && -d /etc/systemd/system ]]; then
+  run_root mkdir -p /etc/systemd/system/foundry-guard.service.d 2>/dev/null || true
+  printf '[Service]\nExecStartPre=+/bin/sh -c "(iptables -N DOCKER-USER 2>/dev/null || true; iptables -C DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP 2>/dev/null) && touch /run/foundry-guard-imds-shield || true"\n' | run_root tee /etc/systemd/system/foundry-guard.service.d/imds-shield.conf >/dev/null 2>&1 || true
+  run_root systemctl daemon-reload 2>/dev/null || true
+fi
 
 cat <<EOF
 

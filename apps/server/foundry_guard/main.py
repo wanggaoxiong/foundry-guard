@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -49,15 +49,18 @@ from .schemas import (
     DeploymentCreateRequest,
     DeploymentScaleRequest,
     GatewayBootstrapRequest,
+    GatewayRotateKeysRequest,
     GatewayTestInferenceRequest,
     GitHubCopilotConfigUpdate,
     GovernanceStageUpdateRequest,
+    KeyHygieneApproveRequest,
     LocalHardenRequest,
     LocalScanRequest,
     NotificationChannelConfig,
     PricingUpsertRequest,
     PrincipalCreateRequest,
     PrincipalPatchRequest,
+    PrincipalRotateKeyRequest,
     ResourceAuthMigrationRequest,
     ResourceConnectivityProbeRequest,
     SecurityModeUpdateRequest,
@@ -241,9 +244,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
             if not sess or str(sess["expires_at"] or "") <= now_iso:
                 return JSONResponse(status_code=401, content={"detail": "Invalid or expired console session", "code": "session_expired"})
             is_sensitive_get = (
-                path == "/api/v1/codex/profile"
-                and request.query_params.get("preview_only", "false").lower() != "true"
-            ) or (path.startswith("/api/v1/gateways/") and path.endswith("/credentials"))
+                (path == "/api/v1/codex/profile" and request.query_params.get("preview_only", "false").lower() != "true")
+                or (path.startswith("/api/v1/gateways/") and path.endswith("/credentials"))
+                or (path.startswith("/api/v1/principals/") and path.endswith("/copy-key"))
+                or path == "/api/v1/security/key-hygiene"
+            )
             if (request.method in ("POST", "PUT", "PATCH", "DELETE") or is_sensitive_get) and sess["role"] != "admin":
                 return JSONResponse(status_code=403, content={"detail": "Admin role required for mutating or credential-export operations", "code": "forbidden_role"})
 
@@ -363,10 +368,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.put("/api/v1/settings/connection")
     def update_connection_settings(req: ConnectionSettingsUpdate) -> dict[str, Any]:
         prev = live_bundle.db.get_setting("connection_settings")
-        merged = req.model_dump()
-        if merged["client_secret"] in ("", "••••••••") and prev.get("client_secret"):
+        merged = req.model_dump(exclude={"clear_client_secret", "clear_bearer_token"})
+        if req.clear_client_secret:
+            merged["client_secret"] = ""
+        elif merged["client_secret"] in ("", "••••••••") and prev.get("client_secret"):
             merged["client_secret"] = prev["client_secret"]
-        if merged["bearer_token"] in ("", "••••••••") and prev.get("bearer_token"):
+        if req.clear_bearer_token:
+            merged["bearer_token"] = ""
+        elif merged["bearer_token"] in ("", "••••••••") and prev.get("bearer_token"):
             merged["bearer_token"] = prev["bearer_token"]
 
         active_mode["mode"] = req.workspace_mode
@@ -556,21 +565,24 @@ def create_app(db_path: str | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         b = ctx()
         inv = None
+        target_lb = max(24, min(168, window_hours))
         if active_mode["mode"] == "azure_live" and not is_twin:
             inv = b.azure_ctl.sync_azure_inventory(
                 force_refresh=False,
                 account_id=account_id,
                 subscription_id=subscription_id,
             )
-            if b.collector._last_monitor_sync_mono == 0.0:
+            if b.collector._last_monitor_sync_mono == 0.0 or b.collector._synced_lookback_hours < target_lb:
                 threading.Thread(
                     target=b.collector.sync_azure_monitor_metrics,
-                    kwargs={"force": False, "lookback_hours": max(24, min(168, window_hours))},
+                    kwargs={"force": False, "lookback_hours": target_lb},
                     daemon=True,
                 ).start()
         return {
             "workspace_mode": active_mode["mode"],
             "cache_meta": inv["cache_meta"] if inv else {"ttl_seconds": 300, "age_seconds": 0, "syncing_in_background": False},
+            "monitor_synced_lookback_hours": b.collector._synced_lookback_hours,
+            "monitor_sync_in_progress": b.collector._lock.locked(),
             "daemon": b.collector.get_daemon_status(),
             **b.telemetry.get_pulse_summary(
                 path_filter=path_filter,
@@ -1091,9 +1103,17 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def list_resource_auth_migrations(limit: int = Query(default=20, ge=1, le=100)) -> dict[str, Any]:
         return {"items": ctx().azure_ctl.list_auth_migrations(limit=limit)}
 
-    # --- 3. Fine-Grained Principals & Zero-Plaintext SHA-256 Virtual Keys ---
+    # --- 3. Fine-Grained Principals & Zero-Plaintext SHA-256 Virtual Keys + 3-Layer Key Hub ---
+    @app.get("/api/v1/security/key-hygiene")
+    def get_key_hygiene_audit_api() -> dict[str, Any]:
+        return ctx().azure_ctl.get_key_hygiene_audit()
+
+    @app.post("/api/v1/security/key-hygiene/approve")
+    def approve_key_hygiene_api(req: KeyHygieneApproveRequest) -> dict[str, Any]:
+        return ctx().azure_ctl.approve_key_hygiene(req)
+
     @app.get("/api/v1/principals")
-    def list_principals() -> dict[str, Any]:
+    def list_principals(include_bridges: bool = False) -> dict[str, Any]:
         now_dt = datetime.now(timezone.utc)
         utc_today = now_dt.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
         utc_month = now_dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
@@ -1114,12 +1134,18 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     (utc_month,),
                 ).fetchall()
             }
+            calls_total_map = {
+                r["principal_email"]: int(r["cnt"])
+                for r in conn.execute("SELECT principal_email, COUNT(*) AS cnt FROM request_ledger GROUP BY principal_email").fetchall()
+            }
             rows = conn.execute("SELECT * FROM principals ORDER BY created_at ASC").fetchall()
             out = []
+            bridges = []
             for r in rows:
                 d = dict(r)
                 d.pop("virtual_key", None)
                 d.pop("virtual_key_hash", None)
+                d.pop("gateway_token_id", None)
                 prev_h = d.pop("prev_virtual_key_hash", "")
                 prev_exp = d.get("prev_key_expires_at") or ""
                 d["has_grace_key"] = bool(prev_h and prev_exp > now_iso)
@@ -1129,11 +1155,20 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 d["allowed_ips"] = json.loads(d.pop("allowed_ips_json"))
                 d["spent_today_usd"] = round(spend_day_map.get(d["email"], 0.0), 4)
                 d["spent_month_usd"] = round(spend_month_map.get(d["email"], 0.0), 4)
-                out.append(d)
-        return {"items": out}
+                d["calls_total"] = calls_total_map.get(d["email"], 0)
+                is_bridge = int(d.get("is_system_bridge") or 0) == 1 or str(d["email"]).endswith("@gateway-bridge.local")
+                d["is_system_bridge"] = is_bridge
+                if is_bridge:
+                    bridges.append(d)
+                    if include_bridges:
+                        out.append(d)
+                else:
+                    out.append(d)
+        return {"items": out, "system_bridges": bridges}
 
     @app.post("/api/v1/principals")
-    def create_principal(req: PrincipalCreateRequest) -> dict[str, Any]:
+    def create_principal(req: PrincipalCreateRequest, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
         if not req.email.strip() or "@" not in req.email:
             raise HTTPException(status_code=400, detail="Valid email address is required")
         raw_vk = f"fg-vk-{req.email.split('@')[0][:8]}-{secrets.token_hex(8)}"
@@ -1142,6 +1177,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
         pid = f"usr-{secrets.token_hex(4)}"
         now_iso = utc_now_iso()
         b = ctx()
+
+        gw_sub: dict[str, str] | None = None
+        if req.target_channel in ("litellm", "newapi"):
+            try:
+                gw_sub = b.azure_ctl.issue_gateway_client_subkey(req)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         with b.db.connect() as conn:
             try:
                 conn.execute(
@@ -1149,8 +1192,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     INSERT INTO principals (
                         id, email, display_name, team, role, auth_mode, virtual_key, virtual_key_masked,
                         allowed_regions_json, allowed_models_json, allowed_resources_json, rpm_limit, tpm_limit, daily_budget_usd,
-                        allowed_ips_json, status, created_at, virtual_key_hash, monthly_budget_usd
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        allowed_ips_json, status, created_at, virtual_key_hash, monthly_budget_usd,
+                        is_system_bridge, owner_node_id, target_channel, bound_gateway_node_id, gateway_token_id, gateway_key_masked
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         pid,
@@ -1172,44 +1216,148 @@ def create_app(db_path: str | None = None) -> FastAPI:
                         now_iso,
                         vk_hash,
                         req.monthly_budget_usd,
+                        0,
+                        "",
+                        req.target_channel,
+                        gw_sub["gateway_node_id"] if gw_sub else "",
+                        gw_sub["gateway_token_id"] if gw_sub else "",
+                        gw_sub["gateway_key_masked"] if gw_sub else "",
                     ),
                 )
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=f"Principal creation failed: {exc}") from exc
 
-        # Store envelope-encrypted sync key so multi-device Codex sync works idempotently without rotating!
+        effective_raw_key = gw_sub["raw_gateway_key"] if gw_sub else raw_vk
+        effective_masked = gw_sub["gateway_key_masked"] if gw_sub else masked_vk
         sync_keys = dict(b.db.get_setting("codex_sync_keys") or {})
-        sync_keys[pid] = b.db.encrypt_secret(raw_vk)
+        sync_keys[pid] = b.db.encrypt_secret(effective_raw_key)
         b.db.set_setting("codex_sync_keys", sync_keys)
-        b.db.log_business_event("principal_key_issued", entity_id=pid, detail=req.email)
+        b.db.log_business_event("principal_key_issued", entity_id=pid, detail=f"{req.email}:{req.target_channel}")
 
         return {
             "id": pid,
             "email": req.email.strip(),
-            "virtual_key": raw_vk,
-            "one_time_notice": "Save this Virtual Key now; only its SHA-256 digest and encrypted sync envelope are persisted.",
+            "target_channel": req.target_channel,
+            "bound_gateway_node_id": gw_sub["gateway_node_id"] if gw_sub else "",
+            "gateway_endpoint": gw_sub["gateway_endpoint"] if gw_sub else "http://127.0.0.1:8787/v1",
+            "virtual_key": effective_raw_key,
+            "one_time_notice": "Save or blind-copy this key; only SHA-256 digest & encrypted sync envelope are persisted.",
             "virtual_key_masked": masked_vk,
+            "gateway_key_masked": effective_masked,
             "allowed_regions": req.allowed_regions,
             "allowed_models": req.allowed_models,
             "allowed_resources": req.allowed_resources,
             "status": "active",
         }
 
-    @app.post("/api/v1/principals/{principal_id}/rotate-key")
-    def rotate_principal_key(principal_id: str) -> dict[str, Any]:
+    @app.get("/api/v1/principals/{principal_id}/copy-key")
+    def blind_copy_principal_key(principal_id: str, response: Response) -> dict[str, Any]:
+        """Blind-copy endpoint: returns current encrypted envelope key in memory (no-store) so UI never renders plaintext on screen."""
+        response.headers["Cache-Control"] = "no-store"
         b = ctx()
-        try:
-            rotated = b.db.rotate_principal_virtual_key(principal_id, grace_hours=24)
-            sync_keys = dict(b.db.get_setting("codex_sync_keys") or {})
-            sync_keys[principal_id] = b.db.encrypt_secret(rotated["one_time_virtual_key"])
+        with b.db.connect() as conn:
+            row = conn.execute("SELECT * FROM principals WHERE id = ?", (principal_id,)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Principal not found")
+            p = dict(row)
+        sync_keys = dict(b.db.get_setting("codex_sync_keys") or {})
+        enc = sync_keys.get(principal_id, "")
+        dec = b.db.decrypt_secret(enc) if enc else ""
+        if not dec:
+            rot = b.db.rotate_principal_virtual_key(principal_id, grace_hours=24)
+            dec = rot["one_time_virtual_key"]
+            sync_keys[principal_id] = b.db.encrypt_secret(dec)
             b.db.set_setting("codex_sync_keys", sync_keys)
-            return rotated
+        return {
+            "id": principal_id,
+            "email": p["email"],
+            "target_channel": p.get("target_channel") or "builtin",
+            "api_key": dec,
+            "masked": p.get("gateway_key_masked") or p["virtual_key_masked"],
+        }
+
+    @app.post("/api/v1/principals/{principal_id}/rotate-key")
+    def rotate_principal_key(
+        principal_id: str,
+        response: Response,
+        req: PrincipalRotateKeyRequest | None = Body(default=None),
+    ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        b = ctx()
+        grace_h = req.grace_hours if req is not None else 24
+        try:
+            with b.db.connect() as conn:
+                row = conn.execute("SELECT * FROM principals WHERE id = ?", (principal_id,)).fetchone()
+                if not row:
+                    raise KeyError(principal_id)
+                p_cur = dict(row)
+
+            rotated = b.db.rotate_principal_virtual_key(principal_id, grace_hours=grace_h)
+            out_key = rotated["one_time_virtual_key"]
+            t_chan = str(p_cur.get("target_channel") or "builtin")
+            if t_chan in ("litellm", "newapi"):
+                b.azure_ctl.revoke_gateway_client_subkey(
+                    t_chan,
+                    str(p_cur.get("bound_gateway_node_id") or ""),
+                    str(p_cur.get("gateway_token_id") or ""),
+                    str(p_cur["email"]),
+                )
+                sub_req = PrincipalCreateRequest(
+                    email=p_cur["email"],
+                    display_name=p_cur["display_name"],
+                    team=p_cur["team"],
+                    role=p_cur["role"],
+                    auth_mode=p_cur["auth_mode"],
+                    target_channel=t_chan,  # type: ignore[arg-type]
+                    bound_gateway_node_id=str(p_cur.get("bound_gateway_node_id") or ""),
+                    allowed_regions=json.loads(p_cur["allowed_regions_json"]),
+                    allowed_models=json.loads(p_cur["allowed_models_json"]),
+                    allowed_resources=json.loads(p_cur.get("allowed_resources_json") or '["*"]'),
+                    rpm_limit=int(p_cur["rpm_limit"]),
+                    tpm_limit=int(p_cur["tpm_limit"]),
+                    daily_budget_usd=float(p_cur["daily_budget_usd"]),
+                    monthly_budget_usd=float(p_cur.get("monthly_budget_usd") or 500.0),
+                )
+                gw_new = b.azure_ctl.issue_gateway_client_subkey(sub_req)
+                out_key = gw_new["raw_gateway_key"]
+                rotated["one_time_virtual_key"] = out_key
+                rotated["virtual_key_masked"] = gw_new["gateway_key_masked"]
+                with b.db.connect() as conn:
+                    conn.execute(
+                        "UPDATE principals SET gateway_token_id = ?, gateway_key_masked = ?, bound_gateway_node_id = ? WHERE id = ?",
+                        (gw_new["gateway_token_id"], gw_new["gateway_key_masked"], gw_new["gateway_node_id"], principal_id),
+                    )
+
+            sync_keys = dict(b.db.get_setting("codex_sync_keys") or {})
+            sync_keys[principal_id] = b.db.encrypt_secret(out_key)
+            b.db.set_setting("codex_sync_keys", sync_keys)
+            b.db.log_business_event("principal_key_rotated", entity_id=principal_id, detail=f"grace={grace_h}h")
+            return {**rotated, "grace_hours": grace_h, "target_channel": t_chan}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.delete("/api/v1/principals/{principal_id}")
+    def delete_principal_api(principal_id: str) -> dict[str, Any]:
+        b = ctx()
+        try:
+            deleted_info = b.db.delete_principal(principal_id)
+            b.azure_ctl.revoke_gateway_client_subkey(
+                str(deleted_info.get("target_channel") or "builtin"),
+                str(deleted_info.get("bound_gateway_node_id") or ""),
+                str(deleted_info.get("gateway_token_id") or ""),
+                str(deleted_info.get("email") or ""),
+            )
+            deleted_info.pop("gateway_token_id", None)
+            return deleted_info
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.patch("/api/v1/principals/{principal_id}")
     def patch_principal(principal_id: str, req: PrincipalPatchRequest) -> dict[str, Any]:
-        with ctx().db.connect() as conn:
+        b = ctx()
+        with b.db.connect() as conn:
             row = conn.execute("SELECT * FROM principals WHERE id = ?", (principal_id,)).fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Principal not found")
@@ -1238,15 +1386,18 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 """,
                 (regions, models, resources_j, ips, rpm, tpm, budget, m_budget, status, auth_mode, exceeded_until, principal_id),
             )
-            updated = dict(conn.execute("SELECT * FROM principals WHERE id = ?", (principal_id,)).fetchone())
-            updated.pop("virtual_key", None)
-            updated.pop("virtual_key_hash", None)
-            updated.pop("prev_virtual_key_hash", None)
-            updated["allowed_regions"] = json.loads(updated.pop("allowed_regions_json"))
-            updated["allowed_models"] = json.loads(updated.pop("allowed_models_json"))
-            updated["allowed_resources"] = json.loads(updated.pop("allowed_resources_json", '["*"]'))
-            updated["allowed_ips"] = json.loads(updated.pop("allowed_ips_json"))
-            return updated
+            full_updated = dict(conn.execute("SELECT * FROM principals WHERE id = ?", (principal_id,)).fetchone())
+        b.azure_ctl.sync_gateway_client_subkey_state(full_updated)
+        updated = dict(full_updated)
+        updated.pop("virtual_key", None)
+        updated.pop("virtual_key_hash", None)
+        updated.pop("prev_virtual_key_hash", None)
+        updated.pop("gateway_token_id", None)
+        updated["allowed_regions"] = json.loads(updated.pop("allowed_regions_json"))
+        updated["allowed_models"] = json.loads(updated.pop("allowed_models_json"))
+        updated["allowed_resources"] = json.loads(updated.pop("allowed_resources_json", '["*"]'))
+        updated["allowed_ips"] = json.loads(updated.pop("allowed_ips_json"))
+        return updated
 
     # --- 4. Local AI Radar, 5D Security Scanner & Encrypted Git-Like Multi-Version Vault ---
     @app.post("/api/v1/local/scan")
@@ -1345,11 +1496,22 @@ def create_app(db_path: str | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/v1/gateways/{node_id}/credentials")
-    def get_gateway_node_credentials_api(node_id: str) -> dict[str, Any]:
+    def get_gateway_node_credentials_api(node_id: str, response: Response, masked: bool = False) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
         try:
-            return ctx().azure_ctl.get_gateway_credentials(node_id)
+            return ctx().azure_ctl.get_gateway_credentials(node_id, reveal_raw=not masked)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/v1/gateways/{node_id}/rotate-keys")
+    def rotate_gateway_node_keys_api(node_id: str, req: GatewayRotateKeysRequest, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return ctx().azure_ctl.rotate_gateway_keys(node_id, req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/gateways/{node_id}/test-inference")
     def test_gateway_node_inference_api(node_id: str, req: GatewayTestInferenceRequest) -> dict[str, Any]:
@@ -1391,9 +1553,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return ctx().azure_ctl.archive_unreachable_gateways()
 
     @app.delete("/api/v1/gateways/{node_id}")
-    def delete_gateway_node_api(node_id: str) -> dict[str, Any]:
+    def delete_gateway_node_api(
+        node_id: str,
+        teardown_mode: str = Query(default="stop_containers", pattern="^(db_only|stop_containers|purge_volumes_and_secrets)$"),
+    ) -> dict[str, Any]:
         try:
-            return ctx().azure_ctl.delete_gateway_node(node_id)
+            return ctx().azure_ctl.delete_gateway_node(node_id, teardown_mode=teardown_mode)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -1487,7 +1652,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
         sync_keys = dict(b.db.get_setting("codex_sync_keys") or {})
         enc_vk = sync_keys.get(p["id"], "")
         dec_vk = b.db.decrypt_secret(enc_vk) if enc_vk else ""
-        if not dec_vk or hash_virtual_key(dec_vk) != (p["virtual_key_hash"] or ""):
+        is_builtin_ch = (str(p["target_channel"] or "builtin") if "target_channel" in p.keys() else "builtin") == "builtin"
+        if not dec_vk or (is_builtin_ch and hash_virtual_key(dec_vk) != (p["virtual_key_hash"] or "")):
             rotated = b.db.rotate_principal_virtual_key(p["id"], grace_hours=24)
             dec_vk = rotated["one_time_virtual_key"]
             sync_keys[p["id"]] = b.db.encrypt_secret(dec_vk)

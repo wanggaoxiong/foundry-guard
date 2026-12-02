@@ -18,7 +18,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { apiFetch, formatNumber, formatUsd } from "../lib/api";
+import { API_BASE, apiFetch, formatNumber, formatUsd, getConsoleSessionToken } from "../lib/api";
 import type { Principal, TabId, UnifiedLedgerAnalytics, UnifiedStreamRow } from "../types/api";
 import { ActionButton, HelpTip, MaskedSecretInput } from "./ActionPrimitives";
 import { formatBucketClock } from "./AnalyticsCharts";
@@ -129,11 +129,16 @@ export const UnifiedLedgerHubView: React.FC<{
   };
 
   const exportCsv = async () => {
-    const tok = window.sessionStorage.getItem("fg_console_session") || "";
-    const resp = await fetch(`/api/v1/ledger/export.csv?${buildAnalyticsQuery()}`, {
+    const tok = getConsoleSessionToken();
+    const resp = await fetch(`${API_BASE}/api/v1/ledger/export.csv?${buildAnalyticsQuery()}`, {
       headers: tok ? { "X-FG-Session": tok } : {},
     });
-    if (!resp.ok) return;
+    if (!resp.ok) {
+      if (resp.status === 401) {
+        window.dispatchEvent(new CustomEvent("fg:auth-required"));
+      }
+      throw new Error(`导出失败 (HTTP ${resp.status})`);
+    }
     const blob = await resp.blob();
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -377,13 +382,15 @@ export const UnifiedLedgerHubView: React.FC<{
               ))}
           </select>
 
-          <button
-            type="button"
-            onClick={() => void exportCsv()}
-            className="inline-flex items-center gap-1 rounded-full border border-black/12 bg-white px-3 py-1 text-[11px] font-medium text-[#1D1D1F] hover:bg-[#F5F5F7]"
-          >
-            <Download className="h-3 w-3" /> 导出 CSV
-          </button>
+          <ActionButton
+            size="sm"
+            variant="secondary"
+            label="导出 CSV"
+            busyLabel="生成中..."
+            doneLabel="已导出"
+            icon={<Download className="h-3 w-3" />}
+            onClick={exportCsv}
+          />
 
           <div className="relative">
             <button
@@ -1285,10 +1292,42 @@ export const UnifiedLedgerHubView: React.FC<{
               </button>
             </div>
 
-            <div className="rounded-2xl bg-[#F5F5F7] p-3.5 text-[12px] space-y-1">
-              <div><strong>主体：</strong>{selectedRow.actor_label} ({selectedRow.team_or_source})</div>
-              <div><strong>目标：</strong>{selectedRow.resource_name} ({selectedRow.region}) / {selectedRow.deployment_name}</div>
-              <div><strong>来源：</strong>{selectedRow.geo_location} ({selectedRow.client_ip})</div>
+            <div className="rounded-2xl bg-[#F5F5F7] p-3.5 text-[12px] space-y-2.5">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-[#86868B]">
+                全链路四跳追踪显化 (End-to-End Hop Trace)
+              </div>
+              <div className="space-y-1.5 text-[11.5px]">
+                <div className="flex items-center justify-between rounded-xl bg-white px-3 py-2 border border-black/[0.05]">
+                  <span className="text-[#86868B]">① 调用身份</span>
+                  <span className="font-mono-tabular font-semibold text-[#1D1D1F] text-right">
+                    {selectedRow.hop_trace?.caller || `${selectedRow.actor_label} (${selectedRow.client_ip})`}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between rounded-xl bg-white px-3 py-2 border border-black/[0.05]">
+                  <span className="text-[#86868B]">② 所持凭证掩码</span>
+                  <span className="font-mono-tabular text-[#515154]">
+                    {selectedRow.hop_trace?.key_masked || "受控凭证"}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between rounded-xl bg-white px-3 py-2 border border-black/[0.05]">
+                  <span className="text-[#86868B]">③ 接入网关与授信</span>
+                  <span className="font-medium text-[#0071E3] text-right">
+                    {selectedRow.hop_trace?.entry_gateway || selectedRow.channel} → {selectedRow.hop_trace?.fg_plane || selectedRow.auth_mode}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between rounded-xl bg-emerald-50/70 px-3 py-2 border border-emerald-500/20">
+                  <span className="text-emerald-900 font-medium">④ 云端落点</span>
+                  <span className="font-mono-tabular font-semibold text-emerald-900 text-right">
+                    {selectedRow.hop_trace?.foundry_target || `${selectedRow.resource_name} (${selectedRow.region}) · ${selectedRow.deployment_name}`}
+                  </span>
+                </div>
+              </div>
+              {selectedRow.latency_ms > 0 && (
+                <div className="pt-0.5 text-[11px] font-mono-tabular text-[#515154] flex justify-between">
+                  <span>首字 TTFT: {selectedRow.ttft_ms}ms</span>
+                  <span>总耗时: {selectedRow.latency_ms}ms · HTTP {selectedRow.status_code}</span>
+                </div>
+              )}
             </div>
 
             <div className="rounded-2xl border border-black/[0.08] p-4 space-y-2 text-[12px] font-mono-tabular">
@@ -1314,7 +1353,7 @@ export const UnifiedLedgerHubView: React.FC<{
               </div>
             </div>
 
-            {principals.some((p) => p.email === selectedRow.actor_label) && (
+            {principals.some((p) => p.email === selectedRow.actor_label && p.id !== "usr-admin-live") && (
               <ActionButton
                 size="full"
                 variant="danger"
@@ -1323,12 +1362,13 @@ export const UnifiedLedgerHubView: React.FC<{
                 doneLabel="已冻结"
                 icon={<ShieldBan className="h-3.5 w-3.5" />}
                 onClick={async () => {
-                  const target = principals.find((p) => p.email === selectedRow.actor_label);
+                  const target = principals.find((p) => p.email === selectedRow.actor_label && p.id !== "usr-admin-live");
                   if (target) {
                     await apiFetch(`/api/v1/principals/${target.id}`, {
                       method: "PATCH",
                       body: JSON.stringify({ status: "frozen" }),
                     });
+                    await loadAnalytics();
                     await onRefreshGlobal();
                     setSelectedRow(null);
                   }

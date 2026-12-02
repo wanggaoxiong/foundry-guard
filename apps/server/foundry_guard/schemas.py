@@ -24,6 +24,8 @@ class ConnectionSettingsUpdate(BaseModel):
     client_id: str = ""
     client_secret: str = ""
     bearer_token: str = ""
+    clear_client_secret: bool = False
+    clear_bearer_token: bool = False
     selected_subscriptions: list[str] = Field(default_factory=list)
     subscriptions_explicitly_configured: bool = False
     prefer_az_cli_mutations: bool = True
@@ -106,6 +108,8 @@ class PrincipalCreateRequest(BaseModel):
     team: str = "Engineering"
     role: str = "developer"
     auth_mode: SecurityMode = "entra_rbac"
+    target_channel: Literal["builtin", "litellm", "newapi"] = "builtin"
+    bound_gateway_node_id: str = ""
     allowed_regions: list[str] = Field(default_factory=lambda: ["eastus", "eastus2", "swedencentral"])
     allowed_models: list[str] = Field(default_factory=lambda: ["gpt-5.4", "gpt-6.2-sol", "gpt-4.1-mini"])
     allowed_resources: list[str] = Field(default_factory=lambda: ["*"])
@@ -114,6 +118,10 @@ class PrincipalCreateRequest(BaseModel):
     daily_budget_usd: float = Field(default=25.0, ge=0.5, le=100000.0)
     monthly_budget_usd: float = Field(default=500.0, ge=1.0, le=1000000.0)
     allowed_ips: list[str] = Field(default_factory=list)
+
+
+class PrincipalRotateKeyRequest(BaseModel):
+    grace_hours: int = Field(default=24, ge=0, le=72)
 
 
 class PrincipalPatchRequest(BaseModel):
@@ -154,7 +162,7 @@ class GatewayBootstrapRequest(BaseModel):
     ssh_port: int = 22
     ssh_key_path: str | None = None
     external_endpoint: str | None = None
-    admin_key: str = ""
+    admin_key: str = Field(default="", pattern=r"^[^\r\n#]*$")
     callback_base_url: str = ""
     engine: GatewayEngine = "litellm"
     mode: Literal["auto", "check-only", "adopt-only", "provision"] = "auto"
@@ -165,13 +173,26 @@ class GatewayBootstrapRequest(BaseModel):
     upstream_mode: Literal["fg_bridge", "azure_direct"] = "fg_bridge"
     upstream_resource_name: str = ""
     fg_bridge_url: str = "http://127.0.0.1:8787/v1"
-    image_registry: str = ""
+    image_registry: str = Field(default="", pattern=r"^[A-Za-z0-9._:/-]*$")
     async_provision: bool = False
 
 
 class GatewayTestInferenceRequest(BaseModel):
     model: str = ""
     prompt: str = "Reply with OK in one short sentence."
+
+
+class GatewayRotateKeysRequest(BaseModel):
+    rotate_bridge_key: bool = True
+    rotate_client_key: bool = True
+    rotate_admin_key: bool = False
+    grace_hours: int = Field(default=24, ge=0, le=72)
+
+
+class KeyHygieneApproveRequest(BaseModel):
+    sweep_zero_call_test_keys: bool = True
+    sweep_orphan_bridge_keys: bool = True
+    archive_dry_run_gateways: bool = True
 
 
 class CodexFleetConfigUpdate(BaseModel):

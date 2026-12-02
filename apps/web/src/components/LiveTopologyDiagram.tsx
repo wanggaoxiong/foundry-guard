@@ -80,7 +80,7 @@ export const CapabilityCompassStrip: React.FC<{
       {open && (
         <>
           <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <div className="absolute right-0 top-full z-50 mt-2 w-[340px] sm:w-[560px] rounded-3xl border border-black/10 bg-white p-4 shadow-2xl space-y-3">
+          <div className="absolute right-0 top-full z-50 mt-2 w-[340px] sm:w-[560px] max-sm:fixed max-sm:left-4 max-sm:right-4 max-sm:top-16 max-sm:w-auto rounded-3xl border border-black/10 bg-white p-4 shadow-2xl space-y-3">
             <div className="flex items-center justify-between">
               <span className="text-[13px] font-semibold text-[#1D1D1F]">Foundry Guard 四大能力域快速导览</span>
               <button
@@ -135,38 +135,58 @@ export const LiveTopologyDiagram: React.FC<{
   activePathFilter: PathFilter;
   onSelectPath: (pf: PathFilter) => void;
   onNavigateTab: (tab: TabId) => void;
-}> = ({ pulse, windowHours, scopeKey = "all", activePathFilter, onSelectPath, onNavigateTab }) => {
+  onRefreshPulse?: () => Promise<void>;
+}> = ({ pulse, windowHours, scopeKey = "all", activePathFilter, onSelectPath, onNavigateTab, onRefreshPulse }) => {
   const [topo, setTopo] = useState<LiveTopologyData | null>(null);
   const [expandedDiagram, setExpandedDiagram] = useState<boolean>(true);
   const [showFoldedClassic, setShowFoldedClassic] = useState<boolean>(false);
-  const [selectedInfo, setSelectedInfo] = useState<{ title: string; body: string; actionTab?: TabId } | null>(null);
+  const [selectedInfo, setSelectedInfo] = useState<{
+    title: string;
+    body?: string;
+    badges?: string[];
+    models?: Array<{ model_name: string; calls: number; cost_usd: number }>;
+    actionTab?: TabId;
+  } | null>(null);
+  const reconciledWindowRef = React.useRef<string>("");
 
-  const liveRefreshSig = `${windowHours}:${scopeKey}:${pulse?.window_24h.total_requests ?? 0}:${pulse?.window_24h.total_tokens ?? 0}:${pulse?.cache_meta?.last_synced_at ?? ""}`;
+  const liveRefreshSig = `${windowHours}:${scopeKey}:${pulse?.window_24h.total_requests ?? 0}:${pulse?.window_24h.total_tokens ?? 0}:${pulse?.three_path_sources?.all_combined?.calls ?? 0}:${pulse?.monitor_synced_lookback_hours ?? 0}:${pulse?.cache_meta?.last_synced_at ?? ""}`;
 
   useEffect(() => {
     const sp = new URLSearchParams({ window_hours: String(windowHours) });
     if (scopeKey.startsWith("acct:")) sp.set("account_id", scopeKey.slice(5));
     if (scopeKey.startsWith("sub:")) sp.set("subscription_id", scopeKey.slice(4));
     void apiFetch<LiveTopologyData>(`/api/v1/topology/live?${sp.toString()}`)
-      .then(setTopo)
+      .then((freshTopo) => {
+        setTopo(freshTopo);
+        const topoDirect = freshTopo.paths.find((p) => p.id === "direct")?.calls || 0;
+        const pulseMatchesWin = pulse?.window_hours === windowHours;
+        const pulseDirect = pulseMatchesWin ? pulse?.three_path_sources?.azure_monitor_direct.calls || 0 : 0;
+        const sig = `${scopeKey}:${windowHours}:${topoDirect}`;
+        if (topoDirect > pulseDirect && onRefreshPulse && reconciledWindowRef.current !== sig) {
+          reconciledWindowRef.current = sig;
+          void onRefreshPulse();
+        }
+      })
       .catch(() => null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [windowHours, scopeKey, liveRefreshSig]);
 
   if (!topo) return null;
 
-  const pDirect = topo.paths.find((p) => p.id === "direct");
-  const pBuiltin = topo.paths.find((p) => p.id === "builtin");
-  const pLitellm = topo.paths.find((p) => p.id === "litellm");
-  const pNewapi = topo.paths.find((p) => p.id === "newapi");
-  const sLive = pulse?.three_path_sources;
-  const directCalls = sLive ? sLive.azure_monitor_direct.calls : pDirect?.calls || 0;
-  const directCost = sLive ? sLive.azure_monitor_direct.cost_usd : pDirect?.cost_usd || 0;
-  const builtinCalls = sLive ? sLive.builtin_gateway.calls : pBuiltin?.calls || 0;
-  const builtinCost = sLive ? sLive.builtin_gateway.cost_usd : pBuiltin?.cost_usd || 0;
-  const litellmCalls = sLive?.litellm_gateway ? sLive.litellm_gateway.calls : pLitellm?.calls || 0;
-  const litellmCost = sLive?.litellm_gateway ? sLive.litellm_gateway.cost_usd : pLitellm?.cost_usd || 0;
-  const newapiCalls = sLive?.newapi_gateway ? sLive.newapi_gateway.calls : pNewapi?.calls || 0;
-  const newapiCost = sLive?.newapi_gateway ? sLive.newapi_gateway.cost_usd : pNewapi?.cost_usd || 0;
+  const topoMatchesWin = topo.window_hours === windowHours;
+  const pDirect = topoMatchesWin ? topo.paths.find((p) => p.id === "direct") : undefined;
+  const pBuiltin = topoMatchesWin ? topo.paths.find((p) => p.id === "builtin") : undefined;
+  const pLitellm = topoMatchesWin ? topo.paths.find((p) => p.id === "litellm") : undefined;
+  const pNewapi = topoMatchesWin ? topo.paths.find((p) => p.id === "newapi") : undefined;
+  const sLive = pulse?.window_hours === windowHours ? pulse?.three_path_sources : undefined;
+  const directCalls = Math.max(sLive ? sLive.azure_monitor_direct.calls : 0, pDirect?.calls || 0);
+  const directCost = Math.max(sLive ? sLive.azure_monitor_direct.cost_usd : 0, pDirect?.cost_usd || 0);
+  const builtinCalls = Math.max(sLive ? sLive.builtin_gateway.calls : 0, pBuiltin?.calls || 0);
+  const builtinCost = Math.max(sLive ? sLive.builtin_gateway.cost_usd : 0, pBuiltin?.cost_usd || 0);
+  const litellmCalls = Math.max(sLive?.litellm_gateway ? sLive.litellm_gateway.calls : 0, pLitellm?.calls || 0);
+  const litellmCost = Math.max(sLive?.litellm_gateway ? sLive.litellm_gateway.cost_usd : 0, pLitellm?.cost_usd || 0);
+  const newapiCalls = Math.max(sLive?.newapi_gateway ? sLive.newapi_gateway.calls : 0, pNewapi?.calls || 0);
+  const newapiCost = Math.max(sLive?.newapi_gateway ? sLive.newapi_gateway.cost_usd : 0, pNewapi?.cost_usd || 0);
 
   const foldedClassicTargets = topo.foundry_targets.filter((t) => t.is_classic_empty_openai);
   const visiblePool = showFoldedClassic
@@ -181,8 +201,8 @@ export const LiveTopologyDiagram: React.FC<{
       y: 34,
       cy: 58,
       color: "#10B981",
-      title: "路径 1 · Azure Monitor 旁路",
-      tag: "零侵入只读 · 单笔峰值感知",
+      title: "路径 1 · Azure Monitor",
+      tag: "零侵入旁路 · 单笔峰值感知",
       calls: directCalls,
       cost: directCost,
       active: directCalls > 0,
@@ -193,8 +213,8 @@ export const LiveTopologyDiagram: React.FC<{
       y: 96,
       cy: 120,
       color: "#0071E3",
-      title: "路径 2 · :8787/v1 受控网关",
-      tag: "5W1H · 最小权限 · 单笔长程精算",
+      title: "路径 2 · :8787 受控网关",
+      tag: "5W1H · 最小权限 · 长程精算",
       calls: builtinCalls,
       cost: builtinCost,
       active: builtinCalls > 0,
@@ -205,8 +225,8 @@ export const LiveTopologyDiagram: React.FC<{
       y: 158,
       cy: 182,
       color: "#F59E0B",
-      title: pLitellm?.title || "路径 3 · LiteLLM 代理网关",
-      tag: "后端 API 代理 · Webhook/Pull",
+      title: "路径 3 · LiteLLM 代理网关",
+      tag: pLitellm?.role_tag || "后端 API 代理 · Webhook/Pull",
       calls: litellmCalls,
       cost: litellmCost,
       active: litellmCalls > 0,
@@ -217,8 +237,8 @@ export const LiveTopologyDiagram: React.FC<{
       y: 220,
       cy: 244,
       color: "#8B5CF6",
-      title: pNewapi?.title || "路径 4 · NewAPI 渠道网关",
-      tag: "多渠道门户分发 · 游标同步",
+      title: "路径 4 · NewAPI 渠道网关",
+      tag: pNewapi?.role_tag || "多渠道门户分发 · 游标同步",
       calls: newapiCalls,
       cost: newapiCost,
       active: newapiCalls > 0,
@@ -245,12 +265,12 @@ export const LiveTopologyDiagram: React.FC<{
           },
         ];
 
-  // Adaptive vertical layout: active resources expand (72px) to display called model pills; idle resources stay compact (48px)
+  // Adaptive vertical layout: active resources get generous 80px breathing room so metadata & model pill never collide!
   let runningY = 34;
-  const gapY = baseTargets.length >= 4 ? 8 : 12;
+  const gapY = baseTargets.length >= 4 ? 10 : 14;
   const targetSlots = baseTargets.map((ft) => {
     const hasActiveModels = (ft.active_models?.length || 0) > 0 || (ft.window_calls || 0) > 0;
-    const h = hasActiveModels && baseTargets.length <= 3 ? 72 : hasActiveModels ? 62 : 48;
+    const h = hasActiveModels ? 80 : 52;
     const slot = {
       ...ft,
       y: runningY,
@@ -346,8 +366,8 @@ export const LiveTopologyDiagram: React.FC<{
         <div className="space-y-2.5">
           <div className="w-full overflow-x-auto rounded-2xl border border-black/[0.05] bg-gradient-to-b from-[#FBFBFC] to-[#F5F5F7]/70 px-2 pt-3 pb-2">
             <svg
-              viewBox={`0 0 980 ${Math.max(286, runningY + 6)}`}
-              className="w-full min-w-[760px] h-auto select-none"
+              viewBox={`0 0 1050 ${Math.max(296, runningY + 10)}`}
+              className="w-full min-w-[780px] h-auto select-none"
               role="img"
               aria-label="Foundry Guard 动态数据流向架构图"
             >
@@ -565,34 +585,39 @@ export const LiveTopologyDiagram: React.FC<{
                 );
               })}
 
-              {/* RIGHT COLUMN NODES: Real Azure Foundry Cloud Resources + Active Called Model Pills */}
+              {/* RIGHT COLUMN NODES: Real Azure Foundry Cloud Resources + Crisp Spacious Active Model Pills */}
               {targetSlots.map((ft) => {
                 const resActive = (ft.window_calls || 0) > 0;
                 const activeModels = ft.active_models || [];
+                const twoModelPair =
+                  activeModels.length === 2
+                    ? `⚡ ${activeModels[0].model_name} (${activeModels[0].calls}笔) · ${activeModels[1].model_name} (${activeModels[1].calls}笔)`
+                    : "";
                 const modelSummaryChip =
                   activeModels.length === 1
-                    ? `⚡ ${activeModels[0].model_name} (${activeModels[0].calls} calls)`
+                    ? `⚡ ${activeModels[0].model_name} · ${activeModels[0].calls} 笔`
+                    : activeModels.length === 2 && twoModelPair.length <= 36
+                    ? twoModelPair
                     : activeModels.length > 1
-                    ? `⚡ ${activeModels[0].model_name} (${activeModels[0].calls}) +${activeModels.length - 1}`
+                    ? `⚡ ${activeModels[0].model_name} (${activeModels[0].calls}笔)  +${activeModels.length - 1} 模型`
                     : "";
-                const fullModelsInspector =
-                  activeModels.length > 0
-                    ? `实际调用模型：${activeModels
-                        .map((m) => `${m.model_name} (${m.calls} calls · ${formatUsd(m.cost_usd)})`)
-                        .join("；")}`
-                    : "当前时间窗内无活跃模型调用";
 
                 return (
                   <g
                     key={ft.id}
                     className="cursor-pointer"
-                    opacity={resActive ? 1 : 0.82}
+                    opacity={resActive ? 1 : 0.85}
                     onClick={() =>
                       setSelectedInfo({
-                        title: `${ft.kind === "OpenAI" ? "经典 Azure OpenAI" : "Microsoft Foundry"} 资产：${ft.name} (${ft.region})`,
-                        body: `${fullModelsInspector} ｜ 资源类型：${
-                          ft.kind === "OpenAI" ? "经典 Azure OpenAI (仅限 OpenAI 模型)" : "Microsoft Foundry (AIServices 多模型)"
-                        } · 所属订阅：${ft.subscription_name || "当前默认订阅"} · 共部署 ${ft.deployments_count} 个模型。`,
+                        title: `${ft.name} (${ft.region})`,
+                        badges: [
+                          ft.kind === "OpenAI" ? "经典 Azure OpenAI" : "Microsoft Foundry",
+                          ft.subscription_name || "默认订阅",
+                          `已部署 ${ft.deployments_count} 个模型`,
+                          ft.disable_local_auth === 1 ? "Entra 免密已开启" : "静态 Key 仍开启",
+                        ],
+                        models: activeModels,
+                        body: activeModels.length === 0 ? "当前时间窗口内暂无活跃模型调用。" : undefined,
                         actionTab: "studio",
                       })
                     }
@@ -600,7 +625,7 @@ export const LiveTopologyDiagram: React.FC<{
                     <rect
                       x="742"
                       y={ft.y}
-                      width="222"
+                      width="290"
                       height={ft.h}
                       rx="14"
                       fill="#FFFFFF"
@@ -614,14 +639,14 @@ export const LiveTopologyDiagram: React.FC<{
                       fill={resActive ? "#10B981" : ft.kind === "OpenAI" ? "#64748B" : "#0071E3"}
                     />
                     <text x="770" y={ft.y + 22} fontSize="11.2" fontWeight="600" fill="#1D1D1F">
-                      {ft.name.length > 14 ? `${ft.name.slice(0, 13)}…` : ft.name}
+                      {ft.name.length > 23 ? `${ft.name.slice(0, 22)}…` : ft.name}
                     </text>
                     {resActive ? (
                       <text
-                        x="952"
+                        x="1018"
                         y={ft.y + 22}
                         textAnchor="end"
-                        fontSize="10"
+                        fontSize="10.5"
                         fontWeight="600"
                         fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
                         fill="#059669"
@@ -630,33 +655,33 @@ export const LiveTopologyDiagram: React.FC<{
                       </text>
                     ) : (
                       <text
-                        x="952"
+                        x="1018"
                         y={ft.y + 21}
                         textAnchor="end"
-                        fontSize="9"
+                        fontSize="9.5"
                         fontWeight="600"
                         fill={ft.kind === "OpenAI" ? "#64748B" : "#0071E3"}
                       >
                         {ft.kind === "OpenAI" ? "经典OpenAI" : "Foundry"}
                       </text>
                     )}
-                    <text x="770" y={ft.y + 37} fontSize="9.5" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#515154">
+                    <text x="770" y={ft.y + 38} fontSize="9.5" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#515154">
                       {resActive
-                        ? `${ft.region} · ${ft.window_calls} calls · 部署 ${ft.deployments_count}`
-                        : `${ft.region} · 已部署 ${ft.deployments_count} 模型`}
+                        ? `${ft.region} · ${ft.window_calls} 笔调用 · 已部署 ${ft.deployments_count}`
+                        : `${ft.region} · 已部署 ${ft.deployments_count} 个模型`}
                     </text>
-                    {resActive && modelSummaryChip && ft.h >= 62 && (
+                    {resActive && modelSummaryChip && ft.h >= 74 && (
                       <g>
-                        <rect x="754" y={ft.y + 44} width="198" height="20" rx="7" fill="#ECFDF5" stroke="#A7F3D0" strokeWidth="1" />
+                        <rect x="754" y={ft.y + 47} width="266" height="23" rx="7.5" fill="#F0FDF4" stroke="#A7F3D0" strokeWidth="1" />
                         <text
-                          x="762"
-                          y={ft.y + 57.5}
+                          x="764"
+                          y={ft.y + 62}
                           fontSize="9.8"
                           fontWeight="600"
                           fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
                           fill="#065F46"
                         >
-                          {modelSummaryChip.length > 27 ? `${modelSummaryChip.slice(0, 26)}…` : modelSummaryChip}
+                          {modelSummaryChip.length > 37 ? `${modelSummaryChip.slice(0, 36)}…` : modelSummaryChip}
                         </text>
                       </g>
                     )}
@@ -687,31 +712,61 @@ export const LiveTopologyDiagram: React.FC<{
             </div>
           )}
 
-          {/* On-Demand Compact Node Inspector Strip (Only appears when user clicks a node!) */}
+          {/* Apple Light-Surface Structured Node Inspector Card (Replaces harsh black text bar!) */}
           {selectedInfo && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[#1D1D1F] px-4 py-2.5 text-[11.5px] text-white">
-              <div className="min-w-0 flex-1">
-                <span className="font-semibold text-emerald-400 mr-2">{selectedInfo.title}</span>
-                <span className="text-white/85">{selectedInfo.body}</span>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                {selectedInfo.actionTab && (
+            <div className="rounded-2xl border border-black/[0.07] bg-[#F5F5F7]/90 px-4 py-3 text-[12px] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="h-2 w-2 rounded-full bg-emerald-500 shrink-0" />
+                  <span className="font-semibold text-[#1D1D1F]">{selectedInfo.title}</span>
+                  {(selectedInfo.badges || []).map((b) => (
+                    <span
+                      key={b}
+                      className="rounded-full border border-black/[0.06] bg-white px-2.5 py-0.5 text-[10.5px] font-medium text-[#515154]"
+                    >
+                      {b}
+                    </span>
+                  ))}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {selectedInfo.actionTab && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigateTab(selectedInfo.actionTab!)}
+                      className="rounded-full bg-[#0071E3] px-3 py-1 text-[11px] font-medium text-white hover:bg-[#0062C4]"
+                    >
+                      前往配置 →
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => onNavigateTab(selectedInfo.actionTab!)}
-                    className="rounded-full bg-[#0071E3] px-3 py-1 text-[11px] font-medium text-white hover:bg-[#0062C4]"
+                    onClick={() => setSelectedInfo(null)}
+                    className="rounded-full p-1 text-[#86868B] hover:bg-black/5 hover:text-[#1D1D1F]"
                   >
-                    前往配置 →
+                    <X className="h-3.5 w-3.5" />
                   </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setSelectedInfo(null)}
-                  className="rounded-full p-1 text-white/60 hover:text-white"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
+                </div>
               </div>
+
+              {selectedInfo.models && selectedInfo.models.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-[#86868B] mr-0.5">实际被调模型：</span>
+                  {selectedInfo.models.map((m) => (
+                    <span
+                      key={m.model_name}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/25 bg-white px-2.5 py-1 font-mono-tabular text-[11px] text-[#1D1D1F] shadow-2xs"
+                    >
+                      <span className="font-semibold text-emerald-800">⚡ {m.model_name}</span>
+                      <span className="text-[#86868B]">·</span>
+                      <span>{m.calls} 笔</span>
+                      <span className="text-[#86868B]">·</span>
+                      <span className="font-semibold text-emerald-700">{formatUsd(m.cost_usd)}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {selectedInfo.body && <div className="text-[11.5px] text-[#515154]">{selectedInfo.body}</div>}
             </div>
           )}
         </div>

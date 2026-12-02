@@ -384,7 +384,13 @@ class Database:
                     prev_virtual_key_hash TEXT NOT NULL DEFAULT '',
                     prev_key_expires_at TEXT NOT NULL DEFAULT '',
                     monthly_budget_usd REAL NOT NULL DEFAULT 500.0,
-                    budget_exceeded_until TEXT NOT NULL DEFAULT ''
+                    budget_exceeded_until TEXT NOT NULL DEFAULT '',
+                    is_system_bridge INTEGER NOT NULL DEFAULT 0,
+                    owner_node_id TEXT NOT NULL DEFAULT '',
+                    target_channel TEXT NOT NULL DEFAULT 'builtin',
+                    bound_gateway_node_id TEXT NOT NULL DEFAULT '',
+                    gateway_token_id TEXT NOT NULL DEFAULT '',
+                    gateway_key_masked TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS request_ledger (
@@ -540,7 +546,10 @@ class Database:
                     admin_key TEXT NOT NULL DEFAULT '',
                     callback_url TEXT NOT NULL DEFAULT '',
                     last_polled_at TEXT,
-                    ingested_count INTEGER NOT NULL DEFAULT 0
+                    ingested_count INTEGER NOT NULL DEFAULT 0,
+                    client_key_enc TEXT NOT NULL DEFAULT '',
+                    client_key_masked TEXT NOT NULL DEFAULT '',
+                    keys_rotated_at TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS ingested_external_logs (
@@ -653,9 +662,27 @@ class Database:
                 ("monthly_budget_usd", "REAL NOT NULL DEFAULT 500.0"),
                 ("budget_exceeded_until", "TEXT NOT NULL DEFAULT ''"),
                 ("allowed_resources_json", "TEXT NOT NULL DEFAULT '[\"*\"]'"),
+                ("is_system_bridge", "INTEGER NOT NULL DEFAULT 0"),
+                ("owner_node_id", "TEXT NOT NULL DEFAULT ''"),
+                ("target_channel", "TEXT NOT NULL DEFAULT 'builtin'"),
+                ("bound_gateway_node_id", "TEXT NOT NULL DEFAULT ''"),
+                ("gateway_token_id", "TEXT NOT NULL DEFAULT ''"),
+                ("gateway_key_masked", "TEXT NOT NULL DEFAULT ''"),
             ]:
                 if col_name not in p_cols:
                     conn.execute(f"ALTER TABLE principals ADD COLUMN {col_name} {col_def}")
+            conn.execute(
+                "UPDATE principals SET is_system_bridge = 1 WHERE email LIKE '%@gateway-bridge.local' AND is_system_bridge = 0"
+            )
+
+            gnc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(gateway_node_credentials)").fetchall()}
+            for col_name, col_def in [
+                ("client_key_enc", "TEXT NOT NULL DEFAULT ''"),
+                ("client_key_masked", "TEXT NOT NULL DEFAULT ''"),
+                ("keys_rotated_at", "TEXT NOT NULL DEFAULT ''"),
+            ]:
+                if col_name not in gnc_cols:
+                    conn.execute(f"ALTER TABLE gateway_node_credentials ADD COLUMN {col_name} {col_def}")
 
             g_cols = {r["name"] for r in conn.execute("PRAGMA table_info(gateway_nodes)").fetchall()}
             for col_name, col_def in [
@@ -727,11 +754,17 @@ class Database:
             )
 
             # Backfill hashes & migrate any legacy plaintext secrets to encrypted envelopes
-            for row in conn.execute("SELECT id, virtual_key, virtual_key_hash FROM principals").fetchall():
+            for row in conn.execute("SELECT id, virtual_key, virtual_key_hash, gateway_token_id FROM principals").fetchall():
                 if not row["virtual_key_hash"] and row["virtual_key"] and not row["virtual_key"].startswith("["):
                     conn.execute(
                         "UPDATE principals SET virtual_key = '[sha256-hashed-only]', virtual_key_hash = ? WHERE id = ?",
                         (hash_virtual_key(row["virtual_key"]), row["id"]),
+                    )
+                gw_tid = str(row["gateway_token_id"] or "")
+                if gw_tid and not gw_tid.startswith("fg:") and not gw_tid.startswith(ENC_PREFIX):
+                    conn.execute(
+                        "UPDATE principals SET gateway_token_id = ? WHERE id = ?",
+                        (self.encrypt_secret(gw_tid), row["id"]),
                     )
 
             for row in conn.execute("SELECT id, client_secret, bearer_token FROM cloud_accounts").fetchall():
@@ -742,12 +775,17 @@ class Database:
                         (self.encrypt_secret(cs) if cs else "", self.encrypt_secret(bt) if bt else "", row["id"]),
                     )
 
-            for row in conn.execute("SELECT node_id, admin_key FROM gateway_node_credentials").fetchall():
+            for row in conn.execute("SELECT node_id, admin_key, client_key_enc FROM gateway_node_credentials").fetchall():
                 ak = row["admin_key"] or ""
-                if ak and not ak.startswith(ENC_PREFIX):
+                ck = row["client_key_enc"] or ""
+                if (ak and not ak.startswith(ENC_PREFIX)) or (ck and not ck.startswith(ENC_PREFIX)):
                     conn.execute(
-                        "UPDATE gateway_node_credentials SET admin_key = ? WHERE node_id = ?",
-                        (self.encrypt_secret(ak), row["node_id"]),
+                        "UPDATE gateway_node_credentials SET admin_key = ?, client_key_enc = ? WHERE node_id = ?",
+                        (
+                            self.encrypt_secret(ak) if ak else "",
+                            self.encrypt_secret(ck) if ck else "",
+                            row["node_id"],
+                        ),
                     )
 
             for s_key, fields in SENSITIVE_SETTINGS_FIELDS.items():
@@ -1357,26 +1395,101 @@ class Database:
                 "grace_expires_at": grace_exp,
             }
 
-    def ensure_service_bridge_principal(self, alias_tag: str = "gw-bridge", allowed_resources: list[str] | None = None) -> str:
-        """Creates or rotates a dedicated long-lived gateway bridge Virtual Key for NewAPI / LiteLLM -> :8787/v1."""
-        email = f"{alias_tag}@gateway-bridge.local"
+    def delete_principal(self, principal_id: str) -> dict[str, Any]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM principals WHERE id = ?", (principal_id,)).fetchone()
+            if not row:
+                raise KeyError(f"Principal {principal_id} not found")
+            row_d = dict(row)
+            if row_d["id"] == "usr-admin-live":
+                raise ValueError("默认控制面兜底槽位 (usr-admin-live) 不可物理删除，可执行紧急轮换或冻结。")
+            conn.execute("DELETE FROM principals WHERE id = ?", (principal_id,))
+
+        sync_keys = dict(self.get_setting("codex_sync_keys") or {})
+        if principal_id in sync_keys:
+            sync_keys.pop(principal_id, None)
+            self.set_setting("codex_sync_keys", sync_keys)
+        self.log_business_event("principal_deleted", entity_id=principal_id, detail=row_d["email"])
+        return {
+            "deleted": principal_id,
+            "email": row_d["email"],
+            "target_channel": row_d.get("target_channel") or "builtin",
+            "bound_gateway_node_id": row_d.get("bound_gateway_node_id") or "",
+            "gateway_token_id": row_d.get("gateway_token_id") or "",
+        }
+
+    def resolve_principal_from_gateway_log(self, raw_ident: str, token_name: str = "") -> tuple[str, str] | None:
+        candidates = []
+        for val in (raw_ident, token_name):
+            clean = str(val or "").strip()
+            if not clean:
+                continue
+            if clean.startswith("fg:"):
+                clean = clean[3:].strip()
+            candidates.append(clean)
+        if not candidates:
+            return None
+        with self.connect() as conn:
+            for cand in candidates:
+                row = conn.execute(
+                    "SELECT email, team FROM principals WHERE is_system_bridge = 0 AND (LOWER(email) = LOWER(?) OR id = ?) LIMIT 1",
+                    (cand, cand),
+                ).fetchone()
+                if row:
+                    return str(row["email"]), str(row["team"])
+        return None
+
+    def ensure_service_bridge_principal(
+        self,
+        alias_tag: str = "gw-bridge",
+        allowed_resources: list[str] | None = None,
+        owner_node_id: str = "",
+        grace_hours: int = 72,
+    ) -> str:
+        """Creates or rotates a collision-free dedicated gateway bridge Virtual Key for NewAPI / LiteLLM -> :8787/v1."""
+        eff_owner = owner_node_id.strip() or alias_tag.strip() or "gw-bridge"
+        node_digest = hashlib.sha256(eff_owner.encode("utf-8")).hexdigest()[:10]
+        email = f"{eff_owner[:24]}-{node_digest}@gateway-bridge.local" if owner_node_id else f"{alias_tag}@gateway-bridge.local"
         now_iso = utc_now_iso()
         raw_vk = f"fg-vk-bridge-{secrets.token_hex(10)}"
         masked = f"{raw_vk[:10]}••••••••{raw_vk[-4:]}"
         vk_hash = hash_virtual_key(raw_vk)
         res_json = json.dumps(allowed_resources if allowed_resources else ["*"])
         with self.connect() as conn:
-            existing = conn.execute("SELECT id, virtual_key_hash FROM principals WHERE email = ?", (email,)).fetchone()
+            existing = None
+            if owner_node_id:
+                existing = conn.execute(
+                    "SELECT id, virtual_key_hash FROM principals WHERE owner_node_id = ? OR email = ? LIMIT 1",
+                    (owner_node_id, f"{owner_node_id[:18]}@gateway-bridge.local"),
+                ).fetchone()
+            if existing is None:
+                existing = conn.execute("SELECT id, virtual_key_hash FROM principals WHERE email = ?", (email,)).fetchone()
+
             if existing:
-                grace_exp = (datetime.now(timezone.utc) + timedelta(hours=72)).replace(microsecond=0).isoformat()
+                old_h = existing["virtual_key_hash"] or ""
+                grace_exp = (
+                    (datetime.now(timezone.utc) + timedelta(hours=max(0, grace_hours))).replace(microsecond=0).isoformat()
+                    if old_h and grace_hours > 0
+                    else ""
+                )
                 conn.execute(
                     """
                     UPDATE principals
-                    SET virtual_key_masked = ?, virtual_key_hash = ?, prev_virtual_key_hash = ?, prev_key_expires_at = ?,
-                        allowed_regions_json = '[]', allowed_resources_json = ?, status = 'active'
+                    SET email = ?, virtual_key_masked = ?, virtual_key_hash = ?, prev_virtual_key_hash = ?, prev_key_expires_at = ?,
+                        allowed_regions_json = '[]', allowed_resources_json = ?, status = 'active',
+                        is_system_bridge = 1, owner_node_id = ?
                     WHERE id = ?
                     """,
-                    (masked, vk_hash, existing["virtual_key_hash"] or "", grace_exp, res_json, existing["id"]),
+                    (
+                        email,
+                        masked,
+                        vk_hash,
+                        old_h if grace_exp else "",
+                        grace_exp,
+                        res_json,
+                        owner_node_id,
+                        existing["id"],
+                    ),
                 )
             else:
                 conn.execute(
@@ -1384,13 +1497,14 @@ class Database:
                     INSERT INTO principals (
                         id, email, display_name, team, role, auth_mode, virtual_key, virtual_key_masked,
                         allowed_regions_json, allowed_models_json, allowed_resources_json, rpm_limit, tpm_limit, daily_budget_usd,
-                        allowed_ips_json, status, created_at, virtual_key_hash, monthly_budget_usd
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        allowed_ips_json, status, created_at, virtual_key_hash, monthly_budget_usd,
+                        is_system_bridge, owner_node_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        f"usr-gw-{secrets.token_hex(3)}",
+                        f"usr-gw-{secrets.token_hex(4)}",
                         email,
-                        "Managed Gateway Bridge",
+                        f"Gateway Bridge ({owner_node_id or alias_tag})",
                         "Gateway Infrastructure",
                         "service-principal",
                         "entra_rbac",
@@ -1407,6 +1521,8 @@ class Database:
                         now_iso,
                         vk_hash,
                         100000.0,
+                        1,
+                        owner_node_id,
                     ),
                 )
         return raw_vk

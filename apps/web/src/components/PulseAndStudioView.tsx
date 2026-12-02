@@ -339,7 +339,49 @@ export const PulseView: React.FC<{
             activePathFilter={pathFilter}
             onSelectPath={onChangePathFilter}
             onNavigateTab={onNavigateTab}
+            onRefreshPulse={onRefreshPulse}
           />
+
+          {/* Zero-Config Single-VM / Host Runtime & IMDS Isolation Health Bar */}
+          {pulse.daemon?.host_health && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-black/[0.05] bg-white/85 px-4 py-2 text-[11px] text-[#515154]">
+              <div className="flex flex-wrap items-center gap-3 font-mono-tabular">
+                <span className="inline-flex items-center gap-1.5 font-sans font-medium text-[#1D1D1F]">
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      pulse.daemon.background_collector_alive ? "bg-emerald-500" : "bg-amber-500"
+                    }`}
+                  />
+                  治理宿主机稳态 ({pulse.daemon.os}/{pulse.daemon.arch})
+                </span>
+                {pulse.daemon.host_health.mem_total_mb > 0 && (
+                  <span>
+                    内存可用 {(pulse.daemon.host_health.mem_avail_mb / 1024).toFixed(1)}G /{" "}
+                    {(pulse.daemon.host_health.mem_total_mb / 1024).toFixed(1)}G
+                    {pulse.daemon.host_health.swap_total_mb > 0
+                      ? ` · Swap ${(pulse.daemon.host_health.swap_total_mb / 1024).toFixed(1)}G`
+                      : ""}
+                  </span>
+                )}
+                {pulse.daemon.host_health.disk_free_gb > 0 && (
+                  <span>磁盘余量 {pulse.daemon.host_health.disk_free_gb}GB</span>
+                )}
+                <span>账本库 {pulse.daemon.host_health.sqlite_size_mb}MB</span>
+              </div>
+              <span
+                className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-medium ${
+                  pulse.daemon.host_health.imds_docker_isolated
+                    ? "bg-emerald-500/10 text-emerald-800"
+                    : "bg-amber-500/15 text-amber-900"
+                }`}
+                title="防止同机 LiteLLM/NewAPI 容器越权直连 169.254.169.254 窃取宿主机 Azure VM 托管身份令牌"
+              >
+                {pulse.daemon.host_health.imds_docker_isolated
+                  ? "✓ 同机容器 IMDS 免密隔离已生效"
+                  : "提示：同机混跑建议运行 install-ubuntu.sh 启用容器 IMDS 隔离"}
+              </span>
+            </div>
+          )}
 
           {/* Compact 1-Line Drill Attribution Pill + ? Popover */}
           {(pulse.top_callers || []).some(

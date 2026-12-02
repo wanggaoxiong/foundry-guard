@@ -2843,6 +2843,199 @@ def test_v52_strict_subscription_selection_gateway_archive_delete_and_probe_dual
     assert "-" not in na_cred["inference_api_key"][3:]
 
 
+def test_v53_three_layer_key_lifecycle_zero_leak_hygiene_and_ubuntu_imds_shield(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from foundry_guard.crypto_and_redaction import ENC_PREFIX
+    from foundry_guard.main import create_app
+
+    bundle = client.app.state.demo_bundle
+
+    # 1. Layer 2: Unified Gateway Sub-Key Issuance (`litellm`), Encrypted At-Rest `gateway_token_id`,
+    #    Codex Profile Preservation, 0h Emergency Revocation, Attribution Mapping & Permanent Delete!
+    gw_l = client.post(
+        "/api/v1/gateways/bootstrap",
+        json={"target_type": "local", "engine": "litellm", "port": 59601, "dry_run": True},
+    ).json()
+    p_litellm = client.post(
+        "/api/v1/principals",
+        json={
+            "email": "dev.litellm@contoso.com",
+            "display_name": "LiteLLM Dev",
+            "team": "Platform Eng",
+            "target_channel": "litellm",
+            "bound_gateway_node_id": gw_l["node_id"],
+            "allowed_regions": [],
+            "allowed_models": ["*"],
+        },
+    ).json()
+    pid = p_litellm["id"]
+    issued_key = p_litellm["virtual_key"]
+    assert issued_key.startswith("sk-litellm-")
+    assert "••••" in p_litellm["gateway_key_masked"]
+
+    # SQLite `gateway_token_id` MUST be envelope-encrypted (`enc:v1:...`), NEVER raw `sk-...`!
+    with bundle.db.connect() as conn:
+        raw_row = conn.execute("SELECT gateway_token_id FROM principals WHERE id = ?", (pid,)).fetchone()
+        assert str(raw_row["gateway_token_id"]).startswith(ENC_PREFIX)
+        assert issued_key not in str(raw_row["gateway_token_id"])
+
+    # `GET /api/v1/codex/profile` must NOT clobber non-builtin `codex_sync_keys[pid]`!
+    prof_res = client.get("/api/v1/codex/profile?email=dev.litellm@contoso.com").json()
+    assert prof_res["api_key"] == issued_key
+    blind_cp = client.get(f"/api/v1/principals/{pid}/copy-key").json()
+    assert blind_cp["api_key"] == issued_key
+
+    # Attribution mapping: LiteLLM webhook/spend log with `fg:dev.litellm@contoso.com` resolves to real human principal + hop_trace!
+    bundle.collector.ingest_litellm_webhook(
+        [
+            {
+                "request_id": "req-v53-attr-001",
+                "model": "gpt-6.2-sol",
+                "prompt_tokens": 1200,
+                "completion_tokens": 200,
+                "metadata": {"user_api_key_alias": "fg:dev.litellm@contoso.com", "requester_ip_address": "10.20.30.40"},
+            }
+        ],
+        node_id=gw_l["node_id"],
+    )
+    ledger_an = client.get("/api/v1/ledger/analytics?window_hours=24").json()
+    mapped_item = next(r for r in ledger_an["unified_stream"] if r["actor_label"] == "dev.litellm@contoso.com")
+    assert "Platform Eng" in mapped_item["team_or_source"]
+    assert mapped_item["hop_trace"]["entry_gateway"].startswith("LiteLLM")
+
+    # 0h Emergency Revocation (`grace_hours=0`) immediately wipes `prev_virtual_key_hash`!
+    rot0 = client.post(f"/api/v1/principals/{pid}/rotate-key", json={"grace_hours": 0}).json()
+    assert rot0["grace_hours"] == 0
+    assert rot0["grace_expires_at"] == ""
+    with bundle.db.connect() as conn:
+        prev_h = conn.execute("SELECT prev_virtual_key_hash FROM principals WHERE id = ?", (pid,)).fetchone()["prev_virtual_key_hash"]
+        assert prev_h == ""
+
+    # Member RBAC check: `role="member"` MUST get 403 on `/principals/{id}/copy-key` and `/security/key-hygiene`!
+    monkeypatch.setenv("FG_REQUIRE_CONSOLE_AUTH", "true")
+    monkeypatch.setenv("FG_ADMIN_PASSCODE", "v53-test-passcode-9988")
+    auth_app = create_app(db_path=str(tmp_path / "rbac_v53.db"))
+    with TestClient(auth_app) as ac:
+        m_tok = ac.post(
+            "/api/v1/auth/login",
+            json={"email": "viewer@contoso.com", "passcode": "v53-test-passcode-9988", "role": "member"},
+        ).json()["session_token"]
+        m_hdr = {"X-FG-Session": m_tok}
+        p_items = ac.get("/api/v1/principals", headers=m_hdr).json()["items"]
+        assert ac.get(f"/api/v1/principals/{p_items[0]['id']}/copy-key", headers=m_hdr).status_code == 403
+        assert ac.get("/api/v1/security/key-hygiene", headers=m_hdr).status_code == 403
+    monkeypatch.delenv("FG_REQUIRE_CONSOLE_AUTH", raising=False)
+    monkeypatch.delenv("FG_ADMIN_PASSCODE", raising=False)
+
+    # 2. HITL Hygiene Age Guard: Brand-new 0-call key (<14d) MUST NOT be flagged, whereas >=14d unused key IS swept!
+    fresh_emp = client.post(
+        "/api/v1/principals",
+        json={"email": "brandnew.hire@contoso.com", "display_name": "New Hire", "team": "Core"},
+    ).json()
+    stale_emp = client.post(
+        "/api/v1/principals",
+        json={"email": "stale.poc@contoso.com", "display_name": "Stale PoC", "team": "Temp"},
+    ).json()
+    old_iso = (datetime.now(timezone.utc) - timedelta(days=20)).replace(microsecond=0).isoformat()
+    with bundle.db.connect() as conn:
+        conn.execute("UPDATE principals SET created_at = ? WHERE id = ?", (old_iso, stale_emp["id"]))
+    bundle.db.ensure_service_bridge_principal(alias_tag="orphan-gw", owner_node_id="gw-deleted-node-9999")
+
+    hyg = client.get("/api/v1/security/key-hygiene").json()
+    flagged_emails = {k["email"] for k in hyg["zero_call_or_frozen_keys"]}
+    assert "brandnew.hire@contoso.com" not in flagged_emails
+    assert "stale.poc@contoso.com" in flagged_emails
+    assert len(hyg["orphan_bridge_keys"]) >= 1
+
+    approved = client.post(
+        "/api/v1/security/key-hygiene/approve",
+        json={"sweep_zero_call_test_keys": True, "sweep_orphan_bridge_keys": True, "archive_dry_run_gateways": True},
+    ).json()
+    assert approved["swept_test_keys"] >= 1
+    assert approved["swept_orphan_bridges"] >= 1
+    assert approved["post_audit"]["cleanable_total"] == 0
+    remaining_emails = {p["email"] for p in client.get("/api/v1/principals").json()["items"]}
+    assert "brandnew.hire@contoso.com" in remaining_emails
+    assert "stale.poc@contoso.com" not in remaining_emails
+
+    # Permanent Delete removes test principal & strips `gateway_token_id`
+    del_resp = client.delete(f"/api/v1/principals/{pid}")
+    assert del_resp.status_code == 200
+    assert "gateway_token_id" not in del_resp.json()
+
+    # 3. Layer 3: Masked Credentials, Atomic Gateway Key Rotation (preserving bridge grace slot!), Compose Zero-Inline-Secret & Symlink-Safe Purge!
+    gw_rot_node = client.post(
+        "/api/v1/gateways/bootstrap",
+        json={"target_type": "local", "engine": "newapi", "port": 59602, "dry_run": True},
+    ).json()
+    nid = gw_rot_node["node_id"]
+    masked_cred = client.get(f"/api/v1/gateways/{nid}/credentials?masked=true").json()
+    assert masked_cred["admin_key"] == ""
+    assert masked_cred["inference_api_key"] == ""
+    assert "••••" in masked_cred["sample_curl"]
+
+    # First mint bridge slot, then rotate gateway keys with 24h grace -> prev_virtual_key_hash MUST NOT be double-evicted!
+    bundle.db.ensure_service_bridge_principal(alias_tag=nid[:18], owner_node_id=nid, grace_hours=24)
+    rot_gw = client.post(
+        f"/api/v1/gateways/{nid}/rotate-keys",
+        json={"rotate_bridge_key": True, "rotate_client_key": True, "rotate_admin_key": True, "grace_hours": 24},
+    )
+    assert rot_gw.status_code == 200
+    assert set(rot_gw.json()["rotated_layers"]) == {"admin_master_key", "fg_bridge_key", "client_inference_key"}
+
+    # Verify compose & litellm_config hold ZERO plaintext admin keys, and `--mode purge` refuses symlinks!
+    purge_target = tmp_path / "gateway-newapi-59609"
+    subprocess.run(
+        [
+            "bash",
+            str(BOOTSTRAP_SH),
+            "--engine",
+            "litellm",
+            "--port",
+            "59609",
+            "--admin-key",
+            "sk-fg-supersecret99887766",
+            "--install-dir",
+            str(purge_target),
+            "--dry-run",
+            "--json-only",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    assert "sk-fg-supersecret99887766" not in (purge_target / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "sk-fg-supersecret99887766" not in (purge_target / "litellm_config.yaml").read_text(encoding="utf-8")
+
+    # Symlink attack check: `--mode purge` on a symlink named `gateway-evil/` MUST NOT delete real target!
+    victim_dir = tmp_path / "precious-victim"
+    victim_dir.mkdir()
+    (victim_dir / "docker-compose.yml").write_text("keep", encoding="utf-8")
+    evil_link = tmp_path / "gateway-evil"
+    evil_link.symlink_to(victim_dir)
+    subprocess.run(
+        ["bash", str(BOOTSTRAP_SH), "--engine", "litellm", "--mode", "purge", "--install-dir", f"{evil_link}/", "--json-only"],
+        check=True,
+        capture_output=True,
+    )
+    assert (victim_dir / "docker-compose.yml").is_file()
+
+    # Real gateway directory with marker file IS cleanly purged
+    subprocess.run(
+        ["bash", str(BOOTSTRAP_SH), "--engine", "litellm", "--mode", "purge", "--install-dir", str(purge_target), "--json-only"],
+        check=True,
+        capture_output=True,
+    )
+    assert not purge_target.exists()
+
+    # Verify Ubuntu installer includes IMDS Docker container shield (`169.254.169.254/32 -j DROP`) & systemd reboot persistence
+    ubuntu_txt = (REPO_ROOT / "deploy" / "install-ubuntu.sh").read_text(encoding="utf-8")
+    assert "169.254.169.254/32 -j DROP" in ubuntu_txt
+    assert "imds-shield.conf" in ubuntu_txt
+
+
+
 
 
 

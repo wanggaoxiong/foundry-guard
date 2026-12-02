@@ -199,10 +199,23 @@ export const App: React.FC = () => {
   );
 
   const pulseKey = `${scopeKey}:${windowHours}:${pathFilter}`;
+  const activePulseKeyRef = useRef(pulseKey);
+  activePulseKeyRef.current = pulseKey;
+  const syncPollTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (syncPollTimerRef.current !== null) {
+        window.clearTimeout(syncPollTimerRef.current);
+        syncPollTimerRef.current = null;
+      }
+    };
+  }, [pulseKey]);
 
   const fetchPulseScoped = useCallback(
-    async (bypassCache = false) => {
-      const cached = !bypassCache ? pulseCacheRef.current.get(pulseKey) : undefined;
+    async (bypassCache = false, retryLeft = 3) => {
+      const reqKey = pulseKey;
+      const cached = !bypassCache ? pulseCacheRef.current.get(reqKey) : undefined;
       if (cached) {
         setPulse(cached);
       } else if (pulse) {
@@ -212,12 +225,26 @@ export const App: React.FC = () => {
         const fresh = await apiFetch<PulseSummary>(
           `/api/v1/pulse${buildScopeQuery({ path_filter: pathFilter, window_hours: String(windowHours) })}`
         );
-        pulseCacheRef.current.set(pulseKey, fresh);
+        if (activePulseKeyRef.current !== reqKey) return;
+        pulseCacheRef.current.set(reqKey, fresh);
         setPulse(fresh);
+        const needLookback = Math.min(168, Math.max(24, windowHours));
+        if (
+          retryLeft > 0 &&
+          fresh.workspace_mode === "azure_live" &&
+          (fresh.monitor_sync_in_progress || (fresh.monitor_synced_lookback_hours ?? 0) < needLookback)
+        ) {
+          if (syncPollTimerRef.current !== null) window.clearTimeout(syncPollTimerRef.current);
+          syncPollTimerRef.current = window.setTimeout(() => {
+            if (activePulseKeyRef.current !== reqKey) return;
+            pulseCacheRef.current.delete(reqKey);
+            void fetchPulseScoped(true, retryLeft - 1);
+          }, 2400);
+        }
       } catch (err) {
-        if (!cached) setError((err as Error).message);
+        if (!cached && activePulseKeyRef.current === reqKey) setError((err as Error).message);
       } finally {
-        setPulseRevalidating(false);
+        if (activePulseKeyRef.current === reqKey) setPulseRevalidating(false);
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -273,10 +300,18 @@ export const App: React.FC = () => {
   }, [buildScopeQuery, pathFilter, pulseKey, windowHours]);
 
   const refreshGatewaysOnly = useCallback(async () => {
-    const gw = await apiFetch<{ items: never[]; archived_items?: never[] }>("/api/v1/gateways");
+    pulseCacheRef.current.clear();
+    const [gw, p] = await Promise.all([
+      apiFetch<{ items: never[]; archived_items?: never[] }>("/api/v1/gateways"),
+      apiFetch<PulseSummary>(
+        `/api/v1/pulse${buildScopeQuery({ path_filter: pathFilter, window_hours: String(windowHours) })}`
+      ),
+    ]);
     setGateways(gw.items);
     setArchivedGateways(gw.archived_items || []);
-  }, []);
+    pulseCacheRef.current.set(pulseKey, p);
+    setPulse(p);
+  }, [buildScopeQuery, pathFilter, pulseKey, windowHours]);
 
   const refreshCodexAndAlertsOnly = useCallback(async () => {
     const [cf, al] = await Promise.all([
@@ -414,7 +449,7 @@ export const App: React.FC = () => {
             </div>
             <div>
               <div className="text-[14px] font-semibold tracking-tight text-[#1D1D1F]">Foundry Guard</div>
-              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance · v5.2</div>
+              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance · v5.3</div>
             </div>
           </div>
 
@@ -728,17 +763,19 @@ export const App: React.FC = () => {
                 <BenchmarkArenaView availableModels={availableModels} deployments={pulse.watermarks} />
               )}
 
-              {/* 3.3 Two-Layer Access & Key Rotation */}
+              {/* 3.3 Three-Layer Unified Key Governance Hub */}
               {activeTab === "access" && (
                 <AccessAndKeysView
                   resources={inventory.resources}
                   principals={principals}
+                  gateways={gateways}
                   rotations={inventory.recent_rotations}
                   authMigrations={inventory.recent_auth_migrations || []}
                   availableModels={availableModels}
                   deployments={pulse.watermarks}
                   onRefreshInventory={() => refreshInventoryOnly(false)}
                   onRefreshPrincipals={refreshPrincipalsOnly}
+                  onRefreshGateways={refreshGatewaysOnly}
                 />
               )}
 

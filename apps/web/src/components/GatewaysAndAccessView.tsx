@@ -2,15 +2,20 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
   Check,
+  ChevronUp,
   Copy,
   Eye,
   KeyRound,
   Lock,
+  MoreHorizontal,
+  Plus,
   RefreshCw,
   RotateCw,
-  Server,
+  Settings2,
   Shield,
   ShieldCheck,
+  Sparkles,
+  Trash2,
   Unlock,
   UserPlus,
   X,
@@ -80,6 +85,8 @@ export const GatewaysBootstrapView: React.FC<{
   resources?: FoundryResource[];
   onRefreshGateways: () => Promise<void>;
 }> = ({ gateways, archivedGateways = [], resources = [], onRefreshGateways }) => {
+  const [showDeployForm, setShowDeployForm] = useState<boolean>(gateways.length === 0);
+  const [showAdvancedOpts, setShowAdvancedOpts] = useState(false);
   const [targetType, setTargetType] = useState<"local" | "ssh" | "external_url">("local");
   const [sshHost, setSshHost] = useState("ubuntu@10.0.1.24");
   const [sshPort, setSshPort] = useState(22);
@@ -96,14 +103,25 @@ export const GatewaysBootstrapView: React.FC<{
   const [port, setPort] = useState(4000);
   const [dryRun, setDryRun] = useState(false);
   const [copiedGenKey, setCopiedGenKey] = useState(false);
+  const [copiedCliCmd, setCopiedCliCmd] = useState(false);
   const [gwViewTab, setGwViewTab] = useState<"active" | "archived">("active");
-  const [expandedGwModels, setExpandedGwModels] = useState<Record<string, boolean>>({});
+  const [showAllModelPills, setShowAllModelPills] = useState<Record<string, boolean>>({});
+  const [showMaskedCurl, setShowMaskedCurl] = useState<Record<string, boolean>>({});
+  const [openMenuGwId, setOpenMenuGwId] = useState<string | null>(null);
   const [selectedTestModels, setSelectedTestModels] = useState<Record<string, string>>({});
   const [gwTestResults, setGwTestResults] = useState<Record<string, GatewayInferenceTestResult>>({});
-  const [gwSampleCurls, setGwSampleCurls] = useState<Record<string, string>>({});
+  const [gwMaskedCurls, setGwMaskedCurls] = useState<Record<string, string>>({});
   const [deletingGwIds, setDeletingGwIds] = useState<string[]>([]);
-  const [pendingDeleteGw, setPendingDeleteGw] = useState<{ gw: GatewayNode; timerId: number } | null>(null);
-  const pendingDeleteRef = useRef<{ gw: GatewayNode; timerId: number } | null>(null);
+  const [pendingDeleteGw, setPendingDeleteGw] = useState<{
+    gw: GatewayNode;
+    teardownMode: "stop_containers" | "purge_volumes_and_secrets";
+    timerId: number;
+  } | null>(null);
+  const pendingDeleteRef = useRef<{
+    gw: GatewayNode;
+    teardownMode: "stop_containers" | "purge_volumes_and_secrets";
+    timerId: number;
+  } | null>(null);
 
   const hasProvisioningNode = gateways.some((g) => g.action === "provisioning_async");
   useEffect(() => {
@@ -114,9 +132,12 @@ export const GatewaysBootstrapView: React.FC<{
     return () => window.clearInterval(iv);
   }, [hasProvisioningNode, onRefreshGateways]);
 
-  const commitGatewayDeleteNow = async (nodeId: string) => {
+  const commitGatewayDeleteNow = async (
+    nodeId: string,
+    teardownMode: "stop_containers" | "purge_volumes_and_secrets" = "stop_containers"
+  ) => {
     try {
-      await apiFetch(`/api/v1/gateways/${nodeId}`, { method: "DELETE" });
+      await apiFetch(`/api/v1/gateways/${nodeId}?teardown_mode=${teardownMode}`, { method: "DELETE" });
       await onRefreshGateways();
     } catch {
       // Ignore already-deleted or transient failure; refresh settles UI state
@@ -133,10 +154,14 @@ export const GatewaysBootstrapView: React.FC<{
     return () => {
       if (pendingDeleteRef.current) {
         window.clearTimeout(pendingDeleteRef.current.timerId);
-        void apiFetch(`/api/v1/gateways/${pendingDeleteRef.current.gw.id}`, { method: "DELETE" }).catch(() => null);
+        void apiFetch(
+          `/api/v1/gateways/${pendingDeleteRef.current.gw.id}?teardown_mode=${pendingDeleteRef.current.teardownMode}`,
+          { method: "DELETE" }
+        ).catch(() => null);
       }
     };
   }, []);
+
   const [previewData, setPreviewData] = useState<{
     discovered_models: string[];
     effective_bridge_url?: string;
@@ -146,7 +171,22 @@ export const GatewaysBootstrapView: React.FC<{
   } | null>(null);
   const [previewTab, setPreviewTab] = useState<"config" | "compose">("config");
   const [probeMsg, setProbeMsg] = useState<string | null>(null);
+  const [pendingSyncCopyGw, setPendingSyncCopyGw] = useState<{ label: string; text: string } | null>(null);
   const [lastReport, setLastReport] = useState<Record<string, unknown> | null>(null);
+
+  const performBlindCopyGw = async (rawText: string, successNotice: string, shortLabel: string) => {
+    if (!rawText) {
+      throw new Error("当前节点暂无可复制的密钥，请确认已完成部署或配置 Admin Key");
+    }
+    const ok = await copyTextSafely(rawText);
+    if (ok) {
+      setPendingSyncCopyGw(null);
+      setProbeMsg(successNotice);
+    } else {
+      setPendingSyncCopyGw({ label: shortLabel, text: rawText });
+      setProbeMsg(`浏览器限制异步写入剪贴板（HTTP 非加密域名常见），请点击下方「一键确认写入剪贴板」按钮。`);
+    }
+  };
 
   const buildPayload = () => ({
     target_type: targetType,
@@ -183,13 +223,15 @@ export const GatewaysBootstrapView: React.FC<{
         body: JSON.stringify(buildPayload()),
       });
       setLastReport(res);
+      setCopiedGenKey(false);
       await onRefreshGateways();
+      if (!dryRun) setShowDeployForm(false);
     } catch (err) {
       const msg = (err as Error).message || "";
       if (msg.toLowerCase().includes("failed to fetch") || msg.toLowerCase().includes("network")) {
         await new Promise((r) => window.setTimeout(r, 1500));
         await onRefreshGateways();
-        setProbeMsg("网关容器正在后台拉取与启动中（公网连接抖动已自动重连恢复），请观察下方卡片状态变绿。");
+        setProbeMsg("网关容器正在后台自动拉取与注入模型（公网瞬断已重连恢复），请观察下方卡片变绿。");
         return;
       }
       throw err;
@@ -197,90 +239,224 @@ export const GatewaysBootstrapView: React.FC<{
   };
 
   const pollRemoteLogs = async () => {
-    const res = await apiFetch<Record<string, unknown>>("/api/v1/gateways/poll", { method: "POST" });
-    setLastReport(res);
+    const res = await apiFetch<{ polled_nodes?: number; total_ingested?: number }>("/api/v1/gateways/poll", {
+      method: "POST",
+    });
+    setProbeMsg(`已完成 ${res.polled_nodes ?? 0} 个网关日志轮询，新归集 ${res.total_ingested ?? 0} 条调用入账。`);
     await onRefreshGateways();
   };
 
+  const scheduleGatewayDelete = (
+    gw: GatewayNode,
+    teardownMode: "stop_containers" | "purge_volumes_and_secrets"
+  ) => {
+    setOpenMenuGwId(null);
+    if (pendingDeleteGw) {
+      window.clearTimeout(pendingDeleteGw.timerId);
+      void commitGatewayDeleteNow(pendingDeleteGw.gw.id, pendingDeleteGw.teardownMode);
+    }
+    setDeletingGwIds((prev) => (prev.includes(gw.id) ? prev : [...prev, gw.id]));
+    const timerId = window.setTimeout(() => {
+      setPendingDeleteGw((cur) => (cur?.gw.id === gw.id ? null : cur));
+      void commitGatewayDeleteNow(gw.id, teardownMode);
+    }, 3200);
+    setPendingDeleteGw({ gw, teardownMode, timerId });
+  };
+
+  const sanitizedReportJson = lastReport
+    ? (() => {
+        const clone = { ...lastReport };
+        if ("generated_admin_key" in clone) {
+          delete clone.generated_admin_key;
+        }
+        return JSON.stringify(clone, null, 2);
+      })()
+    : "";
+
+  const standaloneCliCmd = `./packages/bootstrap/bootstrap-gateway.sh --engine ${engine} --mode auto`;
+
   return (
-    <div className="space-y-6">
-      <ModuleGuideBanner
-        storageKey="gateways_bootstrap"
-        title="NewAPI / LiteLLM 跨平台幂等部署舱"
-        summary="支持 Ubuntu、CentOS 与 macOS：先探测环境是否已有实例，存在则自动无损纳管，绝不重复覆盖安装"
-        steps={[
-          { label: "① 幂等嗅探机制", detail: "自动扫描目标端口健康接口 (/health、/api/status)、Docker 容器与本地进程表。" },
-          { label: "② 存在即跳过 (Adopt)", detail: "若检测到存量网关，直接跳过安装并把你的 Azure Foundry 模型同步至网关渠道。" },
-          { label: "③ 安全预演模式", detail: "默认勾选预演（仅生成标准 docker-compose 与配置文件），取消勾选才拉起容器。" },
-        ]}
-      />
+    <div className="space-y-4">
+      {/* Compact Header Toolbar: Segmented View + 1-Click Deploy Drawer Toggle */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <ModuleGuideBanner
+            storageKey="gateways_bootstrap"
+            title="LiteLLM / NewAPI 幂等代理中心"
+            summary="自动探测存量实例并注入 Foundry 模型；所有密钥全程掩码盲复制，零明文上屏"
+            steps={[
+              { label: "① 自动探测与免密桥接", detail: "存量网关自动跳过重装；默认经 :8787 托管身份长效桥接，彻底消除 60m Token 过期断流。" },
+              { label: "② 零明文盲复制", detail: "界面仅展示掩码指纹，点击「复制调用 curl」在内存直接写入剪贴板，防截屏泄密。" },
+              { label: "③ 全生命周期轮换与销毁", detail: "卡片右侧「⋯」支持一键热轮换网关密钥，或连同本地容器与磁盘密钥彻底销毁。" },
+            ]}
+          />
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
-        <div className="apple-card p-6 space-y-4 lg:col-span-2">
-          <div className="flex items-center gap-2">
-            <Server className="h-4 w-4 text-[#0071E3]" />
+          <div className="inline-flex rounded-2xl border border-black/[0.06] bg-white p-1 text-[12px] shadow-2xs">
+            <button
+              type="button"
+              onClick={() => setGwViewTab("active")}
+              className={`rounded-xl px-3.5 py-1.5 font-medium transition ${
+                gwViewTab === "active" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
+              }`}
+            >
+              在线纳管 ({gateways.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setGwViewTab("archived")}
+              className={`rounded-xl px-3.5 py-1.5 font-medium transition ${
+                gwViewTab === "archived" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
+              }`}
+            >
+              已归档 ({archivedGateways.length})
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {gwViewTab === "active" &&
+            gateways.some(
+              (g) =>
+                g.action === "dry_run_prepared" ||
+                Boolean(
+                  g.last_poll_status &&
+                    !["ok", "ready", "dry_run_preview", "missing_admin_key"].includes(g.last_poll_status)
+                )
+            ) && (
+              <ActionButton
+                size="sm"
+                variant="secondary"
+                label="归档预演/离线节点"
+                busyLabel="归档中..."
+                doneLabel="已归档"
+                onClick={async () => {
+                  const res = await apiFetch<{ archived_count: number }>("/api/v1/gateways/archive-unreachable", {
+                    method: "POST",
+                  });
+                  setProbeMsg(`已将 ${res.archived_count} 个预演或未就绪网关移入归档视图。`);
+                  await onRefreshGateways();
+                }}
+              />
+            )}
+          <ActionButton
+            size="sm"
+            variant="secondary"
+            label="同步网关日志"
+            busyLabel="拉取中..."
+            doneLabel="已同步"
+            icon={<RefreshCw className="h-3 w-3" />}
+            onClick={pollRemoteLogs}
+          />
+          <button
+            type="button"
+            onClick={() => setShowDeployForm((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-medium transition ${
+              showDeployForm
+                ? "bg-[#1D1D1F] text-white"
+                : "bg-[#0071E3] text-white hover:bg-[#0077ED] shadow-xs"
+            }`}
+          >
+            {showDeployForm ? <ChevronUp className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
+            <span>{showDeployForm ? "收起部署面板" : "部署 / 纳管新网关"}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Collapsible Minimalist Provisioning Panel (3 Core Choices + Folded Advanced Network Knobs) */}
+      {showDeployForm && (
+        <div className="apple-card p-5 space-y-4 border border-[#0071E3]/20">
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
             <div>
-              <h3 className="text-[15px] font-semibold text-[#1D1D1F]">网关引擎与目标主机配置</h3>
-              <p className="text-[12px] text-[#86868B]">兼容 `/v1/responses` 与 Prompt Caching 透传</p>
+              <label className="block text-[11px] font-medium text-[#515154] mb-1.5">① 选择网关引擎</label>
+              <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[#F5F5F7] p-1 text-[12px]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEngine("litellm");
+                    setPort(4000);
+                  }}
+                  className={`rounded-lg py-1.5 font-medium transition ${
+                    engine === "litellm" ? "bg-white shadow-xs text-[#1D1D1F]" : "text-[#86868B]"
+                  }`}
+                >
+                  LiteLLM (:4000)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEngine("newapi");
+                    setPort(3000);
+                  }}
+                  className={`rounded-lg py-1.5 font-medium transition ${
+                    engine === "newapi" ? "bg-white shadow-xs text-[#1D1D1F]" : "text-[#86868B]"
+                  }`}
+                >
+                  NewAPI (:3000)
+                </button>
+              </div>
             </div>
-          </div>
 
-          <div className="grid grid-cols-2 gap-2 rounded-xl bg-[#F5F5F7] p-1 text-[12px]">
-            <button
-              type="button"
-              onClick={() => {
-                setEngine("litellm");
-                setPort(4000);
-              }}
-              className={`rounded-lg py-1.5 font-medium transition ${engine === "litellm" ? "bg-white shadow-sm text-[#1D1D1F]" : "text-[#86868B]"}`}
-            >
-              LiteLLM Proxy
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setEngine("newapi");
-                setPort(3000);
-              }}
-              className={`rounded-lg py-1.5 font-medium transition ${engine === "newapi" ? "bg-white shadow-sm text-[#1D1D1F]" : "text-[#86868B]"}`}
-            >
-              NewAPI Gateway
-            </button>
-          </div>
+            <div>
+              <label className="block text-[11px] font-medium text-[#515154] mb-1.5">② 部署或纳管方式</label>
+              <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#F5F5F7] p-1 text-[11.5px]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTargetType("local");
+                    if (fgBridgeUrl.includes("10.0.1.")) setFgBridgeUrl("http://host.docker.internal:8787/v1");
+                  }}
+                  className={`rounded-lg py-1.5 font-medium transition ${
+                    targetType === "local" ? "bg-white shadow-xs text-[#1D1D1F]" : "text-[#86868B]"
+                  }`}
+                >
+                  本机部署
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTargetType("ssh");
+                    if (fgBridgeUrl.includes("host.docker.internal")) setFgBridgeUrl("http://10.0.1.5:8787/v1");
+                  }}
+                  className={`rounded-lg py-1.5 font-medium transition ${
+                    targetType === "ssh" ? "bg-white shadow-xs text-[#1D1D1F]" : "text-[#86868B]"
+                  }`}
+                >
+                  远端 SSH
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTargetType("external_url")}
+                  className={`rounded-lg py-1.5 font-medium transition ${
+                    targetType === "external_url" ? "bg-white shadow-xs text-[#1D1D1F]" : "text-[#86868B]"
+                  }`}
+                >
+                  已有 URL
+                </button>
+              </div>
+            </div>
 
-          <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#F5F5F7] p-1 text-[11px]">
-            <button
-              type="button"
-              onClick={() => {
-                setTargetType("local");
-                if (fgBridgeUrl.includes("10.0.1.")) setFgBridgeUrl("http://host.docker.internal:8787/v1");
-              }}
-              className={`rounded-lg py-1.5 font-medium transition ${targetType === "local" ? "bg-white shadow-sm text-[#1D1D1F]" : "text-[#86868B]"}`}
-            >
-              本机部署
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setTargetType("ssh");
-                if (fgBridgeUrl.includes("host.docker.internal")) setFgBridgeUrl("http://10.0.1.5:8787/v1");
-              }}
-              className={`rounded-lg py-1.5 font-medium transition ${targetType === "ssh" ? "bg-white shadow-sm text-[#1D1D1F]" : "text-[#86868B]"}`}
-            >
-              远端 SSH 部署
-            </button>
-            <button
-              type="button"
-              onClick={() => setTargetType("external_url")}
-              className={`rounded-lg py-1.5 font-medium transition ${targetType === "external_url" ? "bg-white shadow-sm text-[#1D1D1F]" : "text-[#86868B]"}`}
-            >
-              纳管已有远端 URL
-            </button>
+            <div>
+              <label className="block text-[11px] font-medium text-[#515154] mb-1.5">③ 自动注入的 Foundry 资源</label>
+              <select
+                value={upstreamResourceName}
+                onChange={(e) => setUpstreamResourceName(e.target.value)}
+                className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 text-[12px]"
+              >
+                <option value="">全部已勾选订阅的 Foundry 资源 (自动聚合)</option>
+                {resources
+                  .filter((r) => !r.is_classic_empty_openai)
+                  .map((r) => (
+                    <option key={r.id} value={r.name}>
+                      {r.name} ({r.region} · {r.subscription_name || r.account_alias || "Azure"})
+                    </option>
+                  ))}
+              </select>
+            </div>
           </div>
 
           {targetType === "external_url" && (
             <div>
-              <label className="block text-[11px] text-[#86868B] mb-1">远端网关访问地址 (支持跨内网主动拉取日志)</label>
+              <label className="block text-[11px] text-[#86868B] mb-1">远端网关访问地址</label>
               <input
                 value={externalUrl}
                 onChange={(e) => setExternalUrl(e.target.value)}
@@ -312,697 +488,719 @@ export const GatewaysBootstrapView: React.FC<{
             </div>
           )}
 
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-[11px] text-[#86868B] mb-1">执行策略</label>
-              <select
-                value={mode}
-                onChange={(e) => setMode(e.target.value as "auto" | "check-only" | "provision")}
-                className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 text-[12px]"
-              >
-                <option value="auto">Auto (存在则跳过并纳管)</option>
-                <option value="check-only">仅嗅探环境不修改</option>
-                <option value="provision">标准构建与渠道同步</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-[11px] text-[#86868B] mb-1">监听端口</label>
-              <input
-                type="number"
-                value={port}
-                onChange={(e) => setPort(Number(e.target.value))}
-                className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 font-mono-tabular text-[12px]"
+          {/* Progressive Disclosure for Low-Frequency Infra Knobs */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-black/[0.05]">
+            <button
+              type="button"
+              onClick={() => setShowAdvancedOpts((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[#515154] hover:text-[#1D1D1F]"
+            >
+              <Settings2 className="h-3.5 w-3.5 text-[#0071E3]" />
+              <span>{showAdvancedOpts ? "收起高级网络与预演选项 ▴" : "高级网络、端口与预演选项 (已自动优化默认值) ▾"}</span>
+            </button>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <ActionButton
+                variant="secondary"
+                size="sm"
+                label="预览生成清单"
+                busyLabel="生成中..."
+                doneLabel="已预览"
+                icon={<Eye className="h-3.5 w-3.5" />}
+                onClick={runPreviewManifests}
+              />
+              <ActionButton
+                size="sm"
+                label={dryRun ? "仅生成预演清单" : `一键部署 ${engine.toUpperCase()} 并注入模型`}
+                busyLabel={dryRun ? "生成中..." : "后台拉起容器与注入中..."}
+                doneLabel="已提交装配"
+                onClick={runBootstrap}
               />
             </div>
           </div>
 
-          <div className="space-y-2.5 text-[12px]">
-            <div>
-              <label className="block text-[11px] text-[#86868B] mb-1">
-                绑定上游 Azure 账号 / Foundry 资源（多账号场景支持定向隔离绑定）
-              </label>
-              <select
-                value={upstreamResourceName}
-                onChange={(e) => setUpstreamResourceName(e.target.value)}
-                className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 text-[12px]"
-              >
-                <option value="">全部已纳管 Foundry 资源 (自动聚合路由)</option>
-                {resources
-                  .filter((r) => !r.is_classic_empty_openai)
-                  .map((r) => (
-                    <option key={r.id} value={r.name}>
-                      {r.name} ({r.region} · {r.subscription_name || r.account_alias || "Azure"})
-                    </option>
-                  ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-[11px] text-[#86868B] mb-1">
-                上游模型接通模式（解决 Entra 禁用明文 Key 后 60m 令牌过期断流）
-              </label>
-              <select
-                value={upstreamMode}
-                onChange={(e) => setUpstreamMode(e.target.value as "fg_bridge" | "azure_direct")}
-                className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 text-[12px]"
-              >
-                <option value="fg_bridge">Foundry Guard 免密长效桥接 (:8787/v1 · 推荐 · 零 60m 断流)</option>
-                <option value="azure_direct">直连 Azure Foundry 资源 (后台 36m 自动幂等热推令牌)</option>
-              </select>
-            </div>
-            {upstreamMode === "fg_bridge" && (
+          {showAdvancedOpts && (
+            <div className="rounded-2xl bg-[#F5F5F7]/70 p-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 text-[12px]">
               <div>
-                <label className="block text-[11px] text-[#86868B] mb-1">
-                  容器可达的 Foundry Guard 桥接地址（同机 Docker 自动走 `host.docker.internal`，跨机填内网 IP）
-                </label>
-                <input
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={fgBridgeUrl}
-                  onChange={(e) => setFgBridgeUrl(e.target.value)}
-                  placeholder="同机: http://host.docker.internal:8787/v1 | 远端VM填: http://<FG主机IP>:8787/v1"
-                  className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 font-mono-tabular text-[11px]"
-                />
+                <label className="block text-[11px] text-[#86868B] mb-1">监听端口 & 执行策略</label>
+                <div className="flex gap-2">
+                  <input
+                    type="number"
+                    value={port}
+                    onChange={(e) => setPort(Number(e.target.value))}
+                    className="w-24 rounded-xl border border-black/10 bg-white px-2.5 py-1.5 font-mono-tabular text-[12px]"
+                  />
+                  <select
+                    value={mode}
+                    onChange={(e) => setMode(e.target.value as "auto" | "check-only" | "provision")}
+                    className="flex-1 rounded-xl border border-black/10 bg-white px-2.5 py-1.5 text-[12px]"
+                  >
+                    <option value="auto">Auto (存在即跳过)</option>
+                    <option value="check-only">仅嗅探环境</option>
+                    <option value="provision">标准构建与同步</option>
+                  </select>
+                </div>
               </div>
-            )}
-            {targetType !== "external_url" && (
+
+              {targetType !== "external_url" && (
+                <div>
+                  <label className="block text-[11px] text-[#86868B] mb-1">监听网卡策略 (防绕过 UFW)</label>
+                  <select
+                    value={bindHost}
+                    onChange={(e) => setBindHost(e.target.value as "127.0.0.1" | "0.0.0.0")}
+                    className="w-full rounded-xl border border-black/10 bg-white px-2.5 py-1.5 text-[12px]"
+                  >
+                    <option value="127.0.0.1">仅本机 / SSH 隧道 (127.0.0.1 · 推荐)</option>
+                    <option value="0.0.0.0">开放局域网 / 公网 (0.0.0.0 · 需配 NSG)</option>
+                  </select>
+                </div>
+              )}
+
               <div>
-                <label className="block text-[11px] text-[#86868B] mb-1">
-                  Ubuntu / Linux 容器监听网卡策略（防 Docker 默认绕过 UFW 暴露公网）
-                </label>
+                <label className="block text-[11px] text-[#86868B] mb-1">上游鉴权接通模式</label>
                 <select
-                  value={bindHost}
-                  onChange={(e) => setBindHost(e.target.value as "127.0.0.1" | "0.0.0.0")}
-                  className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 text-[11.5px]"
+                  value={upstreamMode}
+                  onChange={(e) => setUpstreamMode(e.target.value as "fg_bridge" | "azure_direct")}
+                  className="w-full rounded-xl border border-black/10 bg-white px-2.5 py-1.5 text-[12px]"
                 >
-                  <option value="127.0.0.1">仅本机 / SSH 隧道安全访问 (127.0.0.1 · 推荐防裸奔)</option>
-                  <option value="0.0.0.0">开放局域网 / 公网直接调用 (0.0.0.0 · 请配合 Azure NSG 白名单)</option>
+                  <option value="fg_bridge">Foundry Guard 免密桥接 (:8787/v1 · 推荐)</option>
+                  <option value="azure_direct">直连 Azure (后台 36m 热推令牌)</option>
                 </select>
               </div>
-            )}
-            <div>
-              <label className="block text-[11px] text-[#86868B] mb-1">
-                网关 Admin / Master Key（留空自动生成强随机密钥并信封加密入库）
-              </label>
-              <MaskedSecretInput
-                value={adminKey}
-                onChange={setAdminKey}
-                placeholder="留空自动生成 sk-fg-... 或粘贴已有网关 Root Token"
-                ariaLabel="Gateway Admin Key"
-                className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 text-[12px]"
-              />
-            </div>
-            {targetType !== "external_url" && (
-              <div>
-                <label className="block text-[11px] text-[#86868B] mb-1">
-                  企业内网私有镜像源前缀（选填 · 受限内网免连 Docker Hub/GHCR）
-                </label>
-                <input
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={imageRegistry}
-                  onChange={(e) => setImageRegistry(e.target.value)}
-                  placeholder="例如 registry.corp.internal/ai-mirrors (公网环境留空)"
-                  className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 font-mono-tabular text-[11px]"
-                />
-              </div>
-            )}
-            {engine === "litellm" && targetType !== "external_url" && (
-              <div>
-                <label className="block text-[11px] text-[#86868B] mb-1">
-                  Foundry Guard 可达回调地址（选填 · 同网段服务器可开启实时 Webhook 推送）
-                </label>
-                <input
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={callbackBase}
-                  onChange={(e) => setCallbackBase(e.target.value)}
-                  placeholder="例如 http://10.0.1.5:8787 (本机在内网可留空，自动走 Pull 拉取)"
-                  className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 font-mono-tabular text-[11px]"
-                />
-              </div>
-            )}
-          </div>
 
-          {targetType !== "external_url" && (
-            <label className="flex items-center gap-2 text-[12px] text-[#515154]">
-              <input type="checkbox" checked={dryRun} onChange={(e) => setDryRun(e.target.checked)} />
-              安全预演模式（仅生成 Compose 与真实渠道清单，不拉起容器）
-            </label>
-          )}
-
-          <div className="grid grid-cols-2 gap-2">
-            <ActionButton
-              variant="secondary"
-              size="full"
-              label="1. 预览真实配置"
-              busyLabel="生成预览..."
-              doneLabel="已生成预览"
-              icon={<Eye className="h-3.5 w-3.5" />}
-              onClick={runPreviewManifests}
-            />
-            <ActionButton
-              size="full"
-              label={dryRun ? "2. 仅生成预演清单" : `2. 部署 ${engine.toUpperCase()} 并注入模型`}
-              busyLabel={dryRun ? "生成清单中..." : "拉起容器并注入模型 (首次约1~2m)..."}
-              doneLabel="装配完成"
-              onClick={runBootstrap}
-            />
-          </div>
-        </div>
-
-        <div className="apple-card p-6 lg:col-span-3 flex flex-col justify-between space-y-4">
-          <div>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-[15px] font-semibold text-[#1D1D1F]">流水线执行回执与已纳管网关节点</h3>
-                <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[11.5px]">
-                  <button
-                    type="button"
-                    onClick={() => setGwViewTab("active")}
-                    className={`rounded-lg px-2.5 py-1 font-medium transition ${
-                      gwViewTab === "active" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"
-                    }`}
-                  >
-                    在线纳管 ({gateways.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setGwViewTab("archived")}
-                    className={`rounded-lg px-2.5 py-1 font-medium transition ${
-                      gwViewTab === "archived" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"
-                    }`}
-                  >
-                    已归档 ({archivedGateways.length})
-                  </button>
+              {upstreamMode === "fg_bridge" && (
+                <div>
+                  <label className="block text-[11px] text-[#86868B] mb-1">容器回连桥接地址</label>
+                  <input
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={fgBridgeUrl}
+                    onChange={(e) => setFgBridgeUrl(e.target.value)}
+                    className="w-full rounded-xl border border-black/10 bg-white px-2.5 py-1.5 font-mono-tabular text-[11.5px]"
+                  />
                 </div>
+              )}
+
+              <div>
+                <label className="block text-[11px] text-[#86868B] mb-1">自定义 Admin Key (留空自动生成并加密托管)</label>
+                <MaskedSecretInput
+                  value={adminKey}
+                  onChange={setAdminKey}
+                  placeholder="留空自动生成 sk-fg-..."
+                  ariaLabel="Gateway Admin Key"
+                  className="rounded-xl border border-black/10 bg-white px-2.5 py-1.5 text-[12px]"
+                />
               </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {gwViewTab === "active" &&
-                  gateways.some(
-                    (g) =>
-                      g.action === "dry_run_prepared" ||
-                      Boolean(
-                        g.last_poll_status &&
-                          !["ok", "ready", "dry_run_preview", "missing_admin_key"].includes(g.last_poll_status)
-                      )
-                  ) && (
-                    <ActionButton
-                      size="sm"
-                      variant="secondary"
-                      label="一键归档预演/离线节点"
-                      busyLabel="归档中..."
-                      doneLabel="已归档"
-                      onClick={async () => {
-                        const res = await apiFetch<{ archived_count: number }>("/api/v1/gateways/archive-unreachable", {
-                          method: "POST",
-                        });
-                        setProbeMsg(`已将 ${res.archived_count} 个预演或未就绪网关移入归档视图，停止后台无效轮询。`);
-                        await onRefreshGateways();
-                      }}
+
+              {targetType !== "external_url" && (
+                <div className="space-y-1.5">
+                  <label className="block text-[11px] text-[#86868B]">私有镜像源 / 预演模式</label>
+                  <input
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={imageRegistry}
+                    onChange={(e) => setImageRegistry(e.target.value)}
+                    placeholder="私有镜像前缀 (公网留空)"
+                    className="w-full rounded-xl border border-black/10 bg-white px-2.5 py-1.5 font-mono-tabular text-[11.5px]"
+                  />
+                  {engine === "litellm" && (
+                    <input
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={callbackBase}
+                      onChange={(e) => setCallbackBase(e.target.value)}
+                      placeholder="Webhook 回调地址 (可留空自动 Pull)"
+                      className="w-full rounded-xl border border-black/10 bg-white px-2.5 py-1.5 font-mono-tabular text-[11.5px]"
                     />
                   )}
-                <ActionButton
-                  size="sm"
-                  variant="secondary"
-                  label="立即拉取远端网关日志"
-                  busyLabel="正在轮询远端日志..."
-                  doneLabel="日志已同步至账本"
-                  actionHint="主动请求已注册 LiteLLM (/spend/logs) 与 NewAPI (/api/log) 接口，穿透内网 NAT 拉回调用明细并去重入库"
-                  icon={<RefreshCw className="h-3 w-3" />}
-                  onClick={pollRemoteLogs}
-                />
-              </div>
+                  <label className="inline-flex items-center gap-1.5 text-[11.5px] text-[#515154] pt-0.5">
+                    <input type="checkbox" checked={dryRun} onChange={(e) => setDryRun(e.target.checked)} />
+                    安全预演模式（仅生成配置，不启动容器）
+                  </label>
+                </div>
+              )}
             </div>
+          )}
 
-            {probeMsg && (
-              <div className="mt-3 rounded-xl bg-emerald-50 border border-emerald-500/20 px-3.5 py-2 text-[12px] font-mono-tabular text-emerald-900 flex items-center justify-between gap-2">
-                <span>{probeMsg}</span>
-                <button
-                  type="button"
-                  onClick={() => setProbeMsg(null)}
-                  className="shrink-0 rounded-full px-2 py-0.5 text-[11px] text-emerald-900 hover:bg-emerald-500/15"
-                >
-                  关闭 ×
-                </button>
-              </div>
-            )}
-
-            {/* Pure Read-Only WYSIWYG Config & Channel Mapping Previewer */}
-            {previewData && (
-              <div className="mt-4 rounded-2xl border border-black/10 bg-[#1D1D1F] p-4 text-white space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                  <span className="font-semibold text-emerald-400">
-                    所见即所得配置预演（零落库副作用 · 已自动注入 {previewData.discovered_models.length} 个 Foundry 模型）
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    <div className="inline-flex rounded-lg bg-white/10 p-0.5">
-                      <button
-                        type="button"
-                        onClick={() => setPreviewTab("config")}
-                        className={`rounded-md px-2.5 py-0.5 ${previewTab === "config" ? "bg-white text-[#1D1D1F] font-semibold" : "text-white/80"}`}
-                      >
-                        {engine === "litellm" ? "litellm_config.yaml" : "NewAPI Channel JSON"}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setPreviewTab("compose")}
-                        className={`rounded-md px-2.5 py-0.5 ${previewTab === "compose" ? "bg-white text-[#1D1D1F] font-semibold" : "text-white/80"}`}
-                      >
-                        docker-compose.yml
-                      </button>
-                    </div>
+          {previewData && (
+            <div className="rounded-2xl border border-black/10 bg-[#1D1D1F] p-4 text-white space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="font-semibold text-emerald-400">
+                  配置预演（零落库副作用 · 自动注入 {previewData.discovered_models.length} 个模型 · 零内联明文密钥）
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <div className="inline-flex rounded-lg bg-white/10 p-0.5">
                     <button
                       type="button"
-                      onClick={() => setPreviewData(null)}
-                      className="rounded-md bg-white/10 px-2 py-0.5 text-white/80 hover:bg-white/20"
+                      onClick={() => setPreviewTab("config")}
+                      className={`rounded-md px-2.5 py-0.5 ${
+                        previewTab === "config" ? "bg-white text-[#1D1D1F] font-semibold" : "text-white/80"
+                      }`}
                     >
-                      收起 ×
+                      {engine === "litellm" ? "litellm_config.yaml" : "NewAPI Channel"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewTab("compose")}
+                      className={`rounded-md px-2.5 py-0.5 ${
+                        previewTab === "compose" ? "bg-white text-[#1D1D1F] font-semibold" : "text-white/80"
+                      }`}
+                    >
+                      docker-compose.yml
                     </button>
                   </div>
-                </div>
-                <pre className="max-h-56 overflow-auto text-[11px] font-mono-tabular text-white/90">
-                  {previewTab === "compose"
-                    ? previewData.docker_compose_yaml
-                    : engine === "litellm"
-                    ? previewData.litellm_config_yaml
-                    : JSON.stringify(previewData.newapi_channel_json, null, 2)}
-                </pre>
-              </div>
-            )}
-
-            {typeof lastReport?.generated_admin_key === "string" && lastReport.generated_admin_key && (
-              <div className="mt-4 rounded-xl border border-emerald-500/30 bg-emerald-50/80 p-3.5 flex flex-wrap items-center justify-between gap-2 text-[12px]">
-                <div>
-                  <div className="font-semibold text-emerald-950">
-                    {lastReport.admin_key_source === "reused_existing"
-                      ? "✓ 已自动复用该网关持久加密托管的 Admin / Root Key（幂等不变更 · 不会冲掉运行中容器鉴权）："
-                      : "✓ 首次自动签发并加密托管该网关 Admin / Root Key（后续重复执行将固定复用此密钥）："}
-                  </div>
-                  <code className="mt-1 inline-block select-all rounded bg-white px-2.5 py-0.5 font-mono-tabular text-[#1D1D1F] border border-black/10">
-                    {lastReport.generated_admin_key}
-                  </code>
-                </div>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    if (await copyTextSafely(String(lastReport.generated_admin_key))) setCopiedGenKey(true);
-                  }}
-                  className="inline-flex items-center gap-1 rounded-full bg-[#1D1D1F] px-3 py-1 text-[11px] font-medium text-white"
-                >
-                  {copiedGenKey ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-                  {copiedGenKey ? "已复制" : "复制 Admin Key"}
-                </button>
-              </div>
-            )}
-
-            {lastReport && (
-              <div className="mt-4 rounded-xl bg-[#1D1D1F] p-4 text-[12px] text-white font-mono-tabular overflow-x-auto">
-                <div className="flex items-center justify-between gap-2 mb-1">
-                  <span className="text-emerald-400">
-                    # Execution Result: {String(lastReport.action || "completed")} | skipped_install={String(lastReport.skipped_install)}
-                  </span>
                   <button
                     type="button"
-                    onClick={() => setLastReport(null)}
-                    className="rounded-md bg-white/10 px-2 py-0.5 font-sans text-[11px] text-white/80 hover:bg-white/20"
+                    onClick={() => setPreviewData(null)}
+                    className="rounded-md bg-white/10 px-2 py-0.5 text-white/80 hover:bg-white/20"
                   >
-                    收起回执 ×
+                    收起 ×
                   </button>
                 </div>
-                <pre className="text-[11px] text-white/85">{JSON.stringify(lastReport, null, 2)}</pre>
               </div>
+              <pre className="max-h-52 overflow-auto text-[11px] font-mono-tabular text-white/90">
+                {previewTab === "compose"
+                  ? previewData.docker_compose_yaml
+                  : engine === "litellm"
+                  ? previewData.litellm_config_yaml
+                  : JSON.stringify(previewData.newapi_channel_json, null, 2)}
+              </pre>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Masked Feedback Banners (Zero Plaintext Secrets Rendered in DOM!) */}
+      {probeMsg && (
+        <div className="rounded-2xl bg-emerald-50 border border-emerald-500/20 px-4 py-2.5 text-[12px] text-emerald-950 flex flex-wrap items-center justify-between gap-2">
+          <span>{probeMsg}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            {pendingSyncCopyGw && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const ok = await copyTextSafely(pendingSyncCopyGw.text);
+                  if (ok) {
+                    setProbeMsg(`✓ 已将 ${pendingSyncCopyGw.label} 写入系统剪贴板（零明文上屏）。`);
+                    setPendingSyncCopyGw(null);
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-full bg-[#1D1D1F] px-3 py-1 text-[11px] font-medium text-white"
+              >
+                <Copy className="h-3 w-3" /> 一键确认写入剪贴板 ({pendingSyncCopyGw.label})
+              </button>
             )}
+            <button
+              type="button"
+              onClick={() => {
+                setProbeMsg(null);
+                setPendingSyncCopyGw(null);
+              }}
+              className="rounded-full px-2 py-0.5 text-[11px] text-emerald-900 hover:bg-emerald-500/15"
+            >
+              关闭 ×
+            </button>
+          </div>
+        </div>
+      )}
 
-            <div className="mt-4 space-y-3">
-              {(() => {
-                const visibleList = (gwViewTab === "active" ? gateways : archivedGateways).filter(
-                  (g) => !deletingGwIds.includes(g.id)
-                );
-                if (visibleList.length === 0) {
-                  return (
-                    <div className="rounded-xl border border-dashed border-black/10 p-6 text-center text-[13px] text-[#86868B]">
-                      {gwViewTab === "active"
-                        ? "尚未纳管活跃外部网关。取消勾选左侧「安全预演模式」并点击装配，即可一键部署或纳管节点。"
-                        : "暂无已归档网关节点。"}
+      {typeof lastReport?.generated_admin_key === "string" && lastReport.generated_admin_key && (
+        <div className="rounded-2xl border border-emerald-500/25 bg-emerald-50/75 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[12px]">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-semibold text-emerald-950">
+              {lastReport.admin_key_source === "reused_existing"
+                ? "✓ 已幂等复用加密托管的网关主密钥："
+                : "✓ 已自动生成并信封加密托管网关主密钥："}
+            </span>
+            <code className="rounded-lg bg-white px-2.5 py-0.5 font-mono-tabular text-[#1D1D1F] border border-black/10">
+              {String(lastReport.generated_admin_key_masked || "sk-fg-••••••••")}
+            </code>
+            <span className="text-[11px] text-emerald-800">(防截屏泄密已掩码)</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={async () => {
+                if (await copyTextSafely(String(lastReport.generated_admin_key))) setCopiedGenKey(true);
+              }}
+              className="inline-flex items-center gap-1 rounded-full bg-[#1D1D1F] px-3 py-1 text-[11px] font-medium text-white"
+            >
+              {copiedGenKey ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+              {copiedGenKey ? "已盲复制主密钥" : "盲复制 Admin Key"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setLastReport(null)}
+              className="rounded-full px-2.5 py-1 text-[11px] text-[#515154] hover:bg-black/5"
+            >
+              收起回执 ×
+            </button>
+          </div>
+        </div>
+      )}
+
+      {lastReport && !lastReport.generated_admin_key && (
+        <div className="rounded-2xl border border-black/[0.07] bg-white px-4 py-3 text-[12px] flex items-center justify-between gap-2">
+          <span className="font-mono-tabular text-[#515154] truncate">{sanitizedReportJson}</span>
+          <button
+            type="button"
+            onClick={() => setLastReport(null)}
+            className="shrink-0 rounded-full bg-[#F5F5F7] px-2.5 py-1 text-[11px] text-[#515154]"
+          >
+            收起回执 ×
+          </button>
+        </div>
+      )}
+
+      {/* Full-Width 2-Row Apple Atomic Gateway Cards (Zero 80px Flex Squeeze & Zero Duplicate Model Lists!) */}
+      <div className="space-y-3">
+        {(() => {
+          const visibleList = (gwViewTab === "active" ? gateways : archivedGateways).filter(
+            (g) => !deletingGwIds.includes(g.id)
+          );
+          if (visibleList.length === 0) {
+            return (
+              <div className="apple-card p-8 text-center text-[13px] text-[#86868B]">
+                {gwViewTab === "active"
+                  ? "当前尚未纳管活跃外部网关。点击右上角「部署 / 纳管新网关」即可一键装配 LiteLLM 或 NewAPI。"
+                  : "暂无已归档网关节点。"}
+              </div>
+            );
+          }
+
+          return visibleList.map((gw) => {
+            const isDryRunNode = gw.action === "dry_run_prepared";
+            const isProvisioning = gw.action === "provisioning_async";
+            const isFailedNode = gw.action === "provision_failed";
+            const boundModels = gw.bound_models || [];
+            const activeModelForTest =
+              selectedTestModels[gw.id] ||
+              gw.recommended_test_model ||
+              boundModels[0]?.deployment_name ||
+              "gpt-5.4";
+            const showAllPills = Boolean(showAllModelPills[gw.id]);
+            const displayedModels = showAllPills ? boundModels : boundModels.slice(0, 8);
+            const testRes = gwTestResults[gw.id];
+            const menuOpen = openMenuGwId === gw.id;
+            const pollOk =
+              !isDryRunNode &&
+              !isProvisioning &&
+              !isFailedNode &&
+              (!gw.last_poll_status || gw.last_poll_status === "ok" || gw.last_poll_status === "ready");
+
+            return (
+              <div key={gw.id} className="apple-card p-4 sm:p-5 space-y-3">
+                {/* Row 1: Identity & Status (Left) + 2 Primary Actions & Overflow Menu (Right) */}
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-[240px] flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`h-2.5 w-2.5 rounded-full shrink-0 ${
+                          isProvisioning ? "bg-[#0071E3] animate-pulse" : pollOk ? "bg-emerald-500" : "bg-amber-500"
+                        }`}
+                      />
+                      <span className="text-[15px] font-semibold text-[#1D1D1F]">{gw.name}</span>
+                      <span
+                        className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium border ${
+                          isProvisioning
+                            ? "bg-[#0071E3]/10 text-[#0071E3] border-[#0071E3]/20"
+                            : isFailedNode
+                            ? "bg-red-50 text-red-700 border-red-500/20"
+                            : isDryRunNode
+                            ? "bg-amber-50 text-amber-800 border-amber-500/20"
+                            : "bg-emerald-500/10 text-emerald-800 border-emerald-500/20"
+                        }`}
+                      >
+                        {isProvisioning
+                          ? "⏳ 正在后台拉起容器..."
+                          : isDryRunNode
+                          ? "预演清单 (未启动容器)"
+                          : isFailedNode
+                          ? "⚠ 部署异常"
+                          : gw.skipped_install
+                          ? "✓ 存量无损纳管"
+                          : "✓ 容器在线"}
+                      </span>
+                      {gw.upstream_resource_name && (
+                        <span className="rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[11px] font-mono-tabular text-[#515154]">
+                          上游: {gw.upstream_resource_name}
+                        </span>
+                      )}
                     </div>
-                  );
-                }
-                return visibleList.map((gw) => {
-                  const isDryRunNode = gw.action === "dry_run_prepared";
-                  const isProvisioning = gw.action === "provisioning_async";
-                  const isFailedNode = gw.action === "provision_failed";
-                  const boundModels = gw.bound_models || [];
-                  const activeModelForTest =
-                    selectedTestModels[gw.id] ||
-                    gw.recommended_test_model ||
-                    boundModels[0]?.deployment_name ||
-                    "gpt-5.4";
-                  const isModelsOpen = Boolean(expandedGwModels[gw.id]);
-                  const testRes = gwTestResults[gw.id];
-                  const pollOk =
-                    !isDryRunNode &&
-                    !isProvisioning &&
-                    !isFailedNode &&
-                    (!gw.last_poll_status || gw.last_poll_status === "ok" || gw.last_poll_status === "ready");
-                  return (
-                    <div key={gw.id} className="rounded-xl border border-black/[0.06] bg-[#F5F5F7]/60 p-4 space-y-3">
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="min-w-0 flex-1 space-y-1.5">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span
-                              className={`h-2 w-2 rounded-full ${
-                                isProvisioning ? "bg-[#0071E3] animate-pulse" : pollOk ? "bg-emerald-500" : "bg-amber-500"
-                              }`}
-                            />
-                            <span className="text-[14px] font-semibold text-[#1D1D1F]">{gw.name}</span>
-                            <span
-                              className={`rounded-full px-2.5 py-0.5 text-[11px] font-mono-tabular border ${
-                                isProvisioning
-                                  ? "bg-[#0071E3]/10 text-[#0071E3] border-[#0071E3]/20"
-                                  : isFailedNode
-                                  ? "bg-red-50 text-red-700 border-red-500/20"
-                                  : "bg-white border-black/[0.06]"
-                              }`}
-                            >
-                              {isProvisioning
-                                ? "⏳ 正在后台拉取镜像并启动容器..."
-                                : isDryRunNode
-                                ? "预演清单 (未拉起容器)"
-                                : isFailedNode
-                                ? "⚠ 部署异常"
-                                : gw.skipped_install
-                                ? "✓ 已存在 · 跳过重复安装 (Adopted)"
-                                : "✓ 容器已部署"}
-                            </span>
-                            {gw.upstream_resource_name && (
-                              <span className="rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[10.5px] font-mono-tabular text-[#0071E3]">
-                                上游: {gw.upstream_resource_name}
-                              </span>
-                            )}
-                            {!pollOk && !isDryRunNode && (
-                              <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-mono-tabular text-amber-900">
-                                状态: {gw.last_poll_status}
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[12px] text-[#515154] font-mono-tabular">
-                            OS: {gw.os_family} · Endpoint: {gw.endpoint} · 网卡: {gw.bind_host || "127.0.0.1"} · 模式: {gw.upstream_mode || "fg_bridge"}
-                          </div>
 
-                          {/* Visible Bound Model Pills + Expandable Full List & curl Helper */}
-                          {boundModels.length > 0 && (
-                            <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                              <span className="text-[11px] text-[#86868B] mr-0.5">可用模型:</span>
-                              {boundModels.slice(0, 5).map((bm) => (
-                                <button
-                                  key={bm.deployment_name}
-                                  type="button"
-                                  onClick={() => {
-                                    setSelectedTestModels((prev) => ({ ...prev, [gw.id]: bm.deployment_name }));
-                                    setExpandedGwModels((prev) => ({ ...prev, [gw.id]: true }));
-                                  }}
-                                  className={`rounded-md px-1.5 py-0.5 text-[10.5px] font-mono-tabular border transition ${
-                                    activeModelForTest === bm.deployment_name
-                                      ? "border-[#0071E3] bg-[#0071E3]/10 text-[#0071E3] font-semibold"
-                                      : "border-black/10 bg-white text-[#1D1D1F] hover:border-[#0071E3]/40"
-                                  }`}
-                                  title={`${bm.resource_name} (${bm.region}) · 点击选为测试模型`}
-                                >
-                                  {bm.deployment_name}
-                                </button>
-                              ))}
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11.5px] font-mono-tabular text-[#86868B]">
+                      <span>{gw.endpoint}</span>
+                      <span>· 绑定 {boundModels.length || gw.synced_models_count} 个模型</span>
+                      <span>· 已归集 {gw.ingested_count ?? 0} 条日志</span>
+                      <span>· {gw.upstream_mode === "azure_direct" ? "直连热推令牌" : ":8787 免密桥接"}</span>
+                    </div>
+                  </div>
+
+                  {/* Strictly 2 Primary Buttons + `⋯` Menu — Never Crushes Left Column! */}
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {gwViewTab === "active" && isDryRunNode && gw.target_type === "local" && (
+                      <ActionButton
+                        size="sm"
+                        variant="blue"
+                        label="▶ 立即拉起容器"
+                        busyLabel="启动中..."
+                        doneLabel="已转后台启动"
+                        onClick={async () => {
+                          await apiFetch("/api/v1/gateways/bootstrap", {
+                            method: "POST",
+                            body: JSON.stringify({
+                              target_type: "local",
+                              engine: gw.engine,
+                              mode: "auto",
+                              port: gw.port,
+                              bind_host: gw.bind_host || "127.0.0.1",
+                              dry_run: false,
+                              wire_foundry_channels: true,
+                              upstream_mode: gw.upstream_mode || "fg_bridge",
+                              upstream_resource_name: gw.upstream_resource_name || "",
+                              fg_bridge_url: gw.fg_bridge_url || "http://host.docker.internal:8787/v1",
+                              async_provision: true,
+                            }),
+                          });
+                          setProbeMsg(`已在后台启动 ${gw.name} 容器拉取与模型注入，约 1~2 分钟自动就绪。`);
+                          await onRefreshGateways();
+                        }}
+                      />
+                    )}
+
+                    {gwViewTab === "active" && !isDryRunNode && !isProvisioning && (
+                      <ActionButton
+                        size="sm"
+                        variant="blue"
+                        label={`⚡ 实测 ${activeModelForTest}`}
+                        busyLabel="实测中..."
+                        doneLabel="实测完成"
+                        onClick={async () => {
+                          const tr = await apiFetch<GatewayInferenceTestResult>(
+                            `/api/v1/gateways/${gw.id}/test-inference`,
+                            {
+                              method: "POST",
+                              body: JSON.stringify({ model: activeModelForTest }),
+                            }
+                          );
+                          setGwTestResults((prev) => ({ ...prev, [gw.id]: tr }));
+                          if (tr.curl_command) {
+                            setGwMaskedCurls((prev) => ({ ...prev, [gw.id]: tr.curl_command }));
+                          }
+                          await onRefreshGateways();
+                        }}
+                      />
+                    )}
+
+                    {Boolean(gw.has_admin_key) && !isDryRunNode && !isProvisioning && (
+                      <ActionButton
+                        size="sm"
+                        variant="secondary"
+                        label="复制调用 curl"
+                        busyLabel="复制中..."
+                        doneLabel="已盲复制"
+                        icon={<Copy className="h-3 w-3" />}
+                        onClick={async () => {
+                          const cred = await apiFetch<{
+                            inference_api_key: string;
+                            inference_api_key_masked?: string;
+                            endpoint: string;
+                            engine: string;
+                          }>(`/api/v1/gateways/${gw.id}/credentials`);
+                          if (!cred.inference_api_key) {
+                            throw new Error("该网关暂无可用调用密钥");
+                          }
+                          const rawCurl = `curl -sS ${cred.endpoint}/v1/chat/completions \\\n  -H "Authorization: Bearer ${cred.inference_api_key}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${activeModelForTest}","messages":[{"role":"user","content":"Ping via ${cred.engine.toUpperCase()}"}]}'`;
+                          const maskedCurl = `curl -sS ${cred.endpoint}/v1/chat/completions \\\n  -H "Authorization: Bearer ${cred.inference_api_key_masked || "sk-••••••••"}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${activeModelForTest}","messages":[{"role":"user","content":"Ping via ${cred.engine.toUpperCase()}"}]}'`;
+                          setGwMaskedCurls((prev) => ({ ...prev, [gw.id]: maskedCurl }));
+                          await performBlindCopyGw(
+                            rawCurl,
+                            `已盲复制 ${gw.name} 客户端调用命令至剪贴板（凭证 ${cred.inference_api_key_masked || "已掩码"} 未上屏）。`,
+                            `${gw.name} 调用 curl`
+                          );
+                        }}
+                      />
+                    )}
+
+                    {gwViewTab === "archived" && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await apiFetch(`/api/v1/gateways/${gw.id}/unarchive`, { method: "POST" });
+                          await onRefreshGateways();
+                        }}
+                        className="rounded-full border border-[#0071E3]/30 bg-white px-3 py-1.5 text-[11.5px] font-medium text-[#0071E3] hover:bg-[#0071E3]/10"
+                      >
+                        恢复纳管
+                      </button>
+                    )}
+
+                    {/* Apple `⋯` Overflow Action Popover (390px Mobile Viewport-Safe!) */}
+                    <div className="relative">
+                      <button
+                        type="button"
+                        aria-label="更多网关操作"
+                        onClick={() => setOpenMenuGwId(menuOpen ? null : gw.id)}
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-black/10 bg-white text-[#515154] hover:bg-[#F5F5F7] hover:text-[#1D1D1F]"
+                      >
+                        <MoreHorizontal className="h-4 w-4" />
+                      </button>
+
+                      {menuOpen && (
+                        <>
+                          <div className="fixed inset-0 z-30" onClick={() => setOpenMenuGwId(null)} />
+                          <div className="absolute right-0 top-full z-40 mt-1.5 w-64 max-sm:fixed max-sm:left-4 max-sm:right-4 max-sm:bottom-6 max-sm:top-auto max-sm:w-auto rounded-2xl border border-black/10 bg-white p-1.5 shadow-xl text-[12px] space-y-0.5">
+                            {Boolean(gw.has_admin_key) && (
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  const nextOpen = !isModelsOpen;
-                                  setExpandedGwModels((prev) => ({ ...prev, [gw.id]: nextOpen }));
-                                  if (nextOpen && !gwSampleCurls[gw.id] && gw.has_admin_key) {
-                                    try {
-                                      const cred = await apiFetch<{ sample_curl?: string; inference_api_key?: string }>(
-                                        `/api/v1/gateways/${gw.id}/credentials`
-                                      );
-                                      if (cred.sample_curl) {
-                                        setGwSampleCurls((prev) => ({ ...prev, [gw.id]: String(cred.sample_curl) }));
-                                      }
-                                    } catch {
-                                      // ignore
-                                    }
-                                  }
-                                }}
-                                className="rounded-md px-2 py-0.5 text-[10.5px] font-medium text-[#0071E3] hover:bg-[#0071E3]/10"
-                              >
-                                {isModelsOpen
-                                  ? "收起列表 ▴"
-                                  : `查看全部 ${boundModels.length} 个模型 & curl ▾`}
-                              </button>
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="text-right text-[12px] space-y-1.5">
-                          <div className="font-semibold text-[#1D1D1F]">
-                            已绑定 {boundModels.length || gw.synced_models_count} 个模型 · 归集 {gw.ingested_count ?? 0} 条日志
-                          </div>
-                          <div className="flex flex-wrap items-center justify-end gap-1.5">
-                            {gwViewTab === "active" && isDryRunNode && gw.target_type === "local" && (
-                              <ActionButton
-                                size="sm"
-                                variant="blue"
-                                label="▶ 立即拉起容器"
-                                busyLabel="启动任务中..."
-                                doneLabel="已转后台启动"
-                                onClick={async () => {
-                                  await apiFetch("/api/v1/gateways/bootstrap", {
-                                    method: "POST",
-                                    body: JSON.stringify({
-                                      target_type: "local",
-                                      engine: gw.engine,
-                                      mode: "auto",
-                                      port: gw.port,
-                                      bind_host: gw.bind_host || "127.0.0.1",
-                                      dry_run: false,
-                                      wire_foundry_channels: true,
-                                      upstream_mode: gw.upstream_mode || "fg_bridge",
-                                      upstream_resource_name: gw.upstream_resource_name || "",
-                                      fg_bridge_url: gw.fg_bridge_url || "http://host.docker.internal:8787/v1",
-                                      async_provision: true,
-                                    }),
-                                  });
-                                  setProbeMsg(`已启动 ${gw.name} 容器拉取与模型自动注入，约 1~2 分钟自动就绪。`);
-                                  await onRefreshGateways();
-                                }}
-                              />
-                            )}
-                            {gwViewTab === "active" && !isDryRunNode && !isProvisioning && (
-                              <ActionButton
-                                size="sm"
-                                variant="blue"
-                                label={`实测 ${activeModelForTest}`}
-                                busyLabel="调用实测中..."
-                                doneLabel="实测完成"
-                                icon={<Activity className="h-3 w-3" />}
-                                onClick={async () => {
-                                  const tr = await apiFetch<GatewayInferenceTestResult>(
-                                    `/api/v1/gateways/${gw.id}/test-inference`,
-                                    {
-                                      method: "POST",
-                                      body: JSON.stringify({ model: activeModelForTest }),
-                                    }
-                                  );
-                                  setGwTestResults((prev) => ({ ...prev, [gw.id]: tr }));
-                                  if (tr.curl_command) {
-                                    setGwSampleCurls((prev) => ({ ...prev, [gw.id]: tr.curl_command }));
-                                  }
-                                  await onRefreshGateways();
-                                }}
-                              />
-                            )}
-                            {Boolean(gw.has_admin_key) && !isDryRunNode && !isProvisioning && (
-                              <ActionButton
-                                size="sm"
-                                variant="secondary"
-                                label="复制调用 curl"
-                                busyLabel="生成中..."
-                                doneLabel="已复制 curl"
-                                icon={<Copy className="h-3 w-3" />}
-                                onClick={async () => {
-                                  const cred = await apiFetch<{
-                                    inference_api_key: string;
-                                    endpoint: string;
-                                    engine: string;
-                                  }>(`/api/v1/gateways/${gw.id}/credentials`);
-                                  const cmdTxt = `curl -sS ${cred.endpoint}/v1/chat/completions \\\n  -H "Authorization: Bearer ${cred.inference_api_key}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${activeModelForTest}","messages":[{"role":"user","content":"Ping via ${cred.engine.toUpperCase()}"}]}'`;
-                                  await copyTextSafely(cmdTxt);
-                                  setGwSampleCurls((prev) => ({ ...prev, [gw.id]: cmdTxt }));
-                                  setExpandedGwModels((prev) => ({ ...prev, [gw.id]: true }));
-                                  setProbeMsg(
-                                    cred.engine === "newapi"
-                                      ? `已复制 ${gw.name} 客户端调用命令（已自动签发 NewAPI 专用客户端 sk-... 令牌，区别于管理台 Root Key）`
-                                      : `已复制 ${gw.name} 调用命令（模型: ${activeModelForTest}）`
-                                  );
-                                }}
-                              />
-                            )}
-                            {Boolean(gw.has_admin_key) && (
-                              <ActionButton
-                                size="sm"
-                                variant="secondary"
-                                label="管理密钥"
-                                busyLabel="读取中..."
-                                doneLabel="已复制"
-                                icon={<KeyRound className="h-3 w-3" />}
-                                onClick={async () => {
+                                  setOpenMenuGwId(null);
                                   const cred = await apiFetch<{
                                     admin_key: string;
-                                    inference_api_key?: string;
-                                    engine: string;
-                                    newapi_root_password?: string;
+                                    admin_key_masked?: string;
                                   }>(`/api/v1/gateways/${gw.id}/credentials`);
-                                  if (cred.admin_key) {
-                                    await copyTextSafely(cred.admin_key);
-                                    const extraPw =
-                                      cred.engine === "newapi"
-                                        ? ` | 后台 root 密码: ${cred.newapi_root_password || "见配置文件"}（注：调 /v1 接口请点左侧「复制调用 curl」使用客户端令牌 ${cred.inference_api_key || ""}）`
-                                        : "";
-                                    setProbeMsg(`已复制 ${gw.name} 管理台 Admin Key (${cred.admin_key})${extraPw}`);
-                                  }
+                                  await performBlindCopyGw(
+                                    cred.admin_key,
+                                    `已盲复制 ${gw.name} 管理台 Root/Master Key (${cred.admin_key_masked || "sk-fg-••••"}) 至剪贴板。`,
+                                    `${gw.name} Master Key`
+                                  );
                                 }}
-                              />
+                                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[#1D1D1F] hover:bg-[#F5F5F7]"
+                              >
+                                <KeyRound className="h-3.5 w-3.5 text-[#0071E3]" /> 盲复制管理台 Master Key
+                              </button>
                             )}
-                            {gwViewTab === "active" && !isDryRunNode && !isProvisioning && (
-                              <ActionButton
-                                size="sm"
-                                variant="secondary"
-                                label="同步渠道"
-                                busyLabel="推送中..."
-                                doneLabel="已推送"
+
+                            {gwViewTab === "active" && !isDryRunNode && (
+                              <button
+                                type="button"
                                 onClick={async () => {
+                                  setOpenMenuGwId(null);
+                                  const rot = await apiFetch<{
+                                    inference_api_key_masked: string;
+                                    bridge_key_masked: string;
+                                  }>(`/api/v1/gateways/${gw.id}/rotate-keys`, {
+                                    method: "POST",
+                                    body: JSON.stringify({
+                                      rotate_bridge_key: true,
+                                      rotate_client_key: true,
+                                      rotate_admin_key: false,
+                                      grace_hours: 0,
+                                    }),
+                                  });
+                                  setProbeMsg(
+                                    `已完成 ${gw.name} 客户端调用 Key (${rot.inference_api_key_masked}) 与上游桥接键无感热轮换（旧客户端令牌立即作废）。`
+                                  );
+                                  await onRefreshGateways();
+                                }}
+                                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[#1D1D1F] hover:bg-[#F5F5F7]"
+                              >
+                                <RotateCw className="h-3.5 w-3.5 text-emerald-600" /> 热轮换客户端 & 桥接密钥
+                              </button>
+                            )}
+
+                            {gwViewTab === "active" && !isDryRunNode && gw.target_type === "local" && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  setOpenMenuGwId(null);
+                                  const rot = await apiFetch<{ admin_key_masked: string }>(
+                                    `/api/v1/gateways/${gw.id}/rotate-keys`,
+                                    {
+                                      method: "POST",
+                                      body: JSON.stringify({
+                                        rotate_bridge_key: true,
+                                        rotate_client_key: true,
+                                        rotate_admin_key: true,
+                                        grace_hours: 0,
+                                      }),
+                                    }
+                                  );
+                                  setProbeMsg(
+                                    `已完成 ${gw.name} 全量密钥重签（含 Master/Root Key → ${rot.admin_key_masked}）。`
+                                  );
+                                  await onRefreshGateways();
+                                }}
+                                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-amber-900 hover:bg-amber-50"
+                              >
+                                <ShieldCheck className="h-3.5 w-3.5 text-amber-600" /> 深度重签含 Master/Root Key
+                              </button>
+                            )}
+
+                            {gwViewTab === "active" && !isDryRunNode && !isProvisioning && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  setOpenMenuGwId(null);
                                   const sr = await apiFetch<{ status: string; pushed_models: number }>(
                                     `/api/v1/gateways/${gw.id}/sync-channels`,
                                     { method: "POST" }
                                   );
-                                  setProbeMsg(`${gw.name} 渠道同步结果: ${sr.status} (${sr.pushed_models} models)`);
+                                  setProbeMsg(`${gw.name} 模型渠道已重新同步: ${sr.status} (${sr.pushed_models} 个模型)`);
                                   await onRefreshGateways();
                                 }}
-                              />
+                                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[#1D1D1F] hover:bg-[#F5F5F7]"
+                              >
+                                <RefreshCw className="h-3.5 w-3.5 text-[#515154]" /> 重新同步上游模型渠道
+                              </button>
                             )}
+
                             {gwViewTab === "active" && (
                               <button
                                 type="button"
                                 onClick={async () => {
+                                  setOpenMenuGwId(null);
                                   await apiFetch(`/api/v1/gateways/${gw.id}/archive`, { method: "POST" });
                                   await onRefreshGateways();
                                 }}
-                                className="rounded-full border border-black/10 bg-white px-2.5 py-1 text-[11px] font-medium text-[#515154] hover:bg-black/5"
+                                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[#515154] hover:bg-[#F5F5F7]"
                               >
-                                归档
+                                归档隐藏该节点
                               </button>
                             )}
-                            {gwViewTab === "archived" && (
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  await apiFetch(`/api/v1/gateways/${gw.id}/unarchive`, { method: "POST" });
-                                  await onRefreshGateways();
-                                }}
-                                className="rounded-full border border-[#0071E3]/30 bg-white px-2.5 py-1 text-[11px] font-medium text-[#0071E3] hover:bg-[#0071E3]/10"
-                              >
-                                恢复纳管
-                              </button>
-                            )}
+
+                            <div className="my-1 border-t border-black/[0.06]" />
+
                             <button
                               type="button"
-                              onClick={() => {
-                                if (pendingDeleteGw) {
-                                  window.clearTimeout(pendingDeleteGw.timerId);
-                                  void commitGatewayDeleteNow(pendingDeleteGw.gw.id);
-                                }
-                                setDeletingGwIds((prev) => (prev.includes(gw.id) ? prev : [...prev, gw.id]));
-                                const timerId = window.setTimeout(() => {
-                                  setPendingDeleteGw((cur) => (cur?.gw.id === gw.id ? null : cur));
-                                  void commitGatewayDeleteNow(gw.id);
-                                }, 3200);
-                                setPendingDeleteGw({ gw, timerId });
-                              }}
-                              className="rounded-full border border-red-500/20 bg-white px-2.5 py-1 text-[11px] font-medium text-red-700 hover:bg-red-50"
+                              onClick={() => scheduleGatewayDelete(gw, "stop_containers")}
+                              className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-red-700 hover:bg-red-50"
                             >
-                              删除
+                              <Trash2 className="h-3.5 w-3.5" /> 停止容器并移除节点 (保留卷)
                             </button>
-                          </div>
-                        </div>
-                      </div>
 
-                      {testRes && (
-                        <div
-                          className={`rounded-xl border px-3 py-2 text-[11.5px] font-mono-tabular ${
-                            testRes.ok
-                              ? "border-emerald-500/30 bg-emerald-50/80 text-emerald-950"
-                              : "border-red-500/25 bg-red-50/80 text-red-800"
-                          }`}
-                        >
-                          <div className="font-semibold">
-                            {testRes.ok ? "✓ 网关全链路调用实测通过" : "⚠ 网关调用异常"} · 模型: {testRes.model_tested} · HTTP{" "}
-                            {testRes.status_code} ({testRes.latency_ms}ms)
-                          </div>
-                          <div className="mt-0.5 font-sans text-[11px] break-words">
-                            {testRes.ok ? `模型返回: ${testRes.reply_preview}` : testRes.error_detail}
-                          </div>
-                        </div>
-                      )}
-
-                      {isModelsOpen && boundModels.length > 0 && (
-                        <div className="rounded-xl border border-black/[0.06] bg-white p-3 space-y-2.5 text-[11px]">
-                          <div className="flex flex-wrap items-center justify-between gap-2 text-[#515154]">
-                            <span>点击任一模型即可切换为实测与 `curl` 目标模型（共 {boundModels.length} 个）：</span>
-                            <span className="font-mono-tabular text-[#0071E3]">当前已选: {activeModelForTest}</span>
-                          </div>
-                          <div className="flex flex-wrap gap-1.5">
-                            {boundModels.map((bm) => (
+                            {gw.target_type === "local" && (
                               <button
-                                key={bm.deployment_name}
                                 type="button"
-                                onClick={() => setSelectedTestModels((prev) => ({ ...prev, [gw.id]: bm.deployment_name }))}
-                                className={`rounded-lg px-2 py-1 font-mono-tabular text-[11px] border transition ${
-                                  activeModelForTest === bm.deployment_name
-                                    ? "border-[#0071E3] bg-[#0071E3] text-white font-semibold"
-                                    : "border-black/10 bg-[#F5F5F7]/70 text-[#1D1D1F] hover:bg-white"
-                                }`}
+                                onClick={() => scheduleGatewayDelete(gw, "purge_volumes_and_secrets")}
+                                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left font-medium text-red-800 hover:bg-red-100/70"
                               >
-                                {bm.deployment_name}{" "}
-                                <span className="opacity-70 text-[10px]">({bm.resource_name} · {bm.region})</span>
+                                <Trash2 className="h-3.5 w-3.5" /> 彻底销毁容器 + 数据卷 + 磁盘密钥
                               </button>
-                            ))}
+                            )}
                           </div>
-                          {gwSampleCurls[gw.id] && (
-                            <pre className="rounded-lg bg-[#1D1D1F] p-2.5 text-[10.5px] font-mono-tabular text-emerald-300 overflow-x-auto">
-                              {gwSampleCurls[gw.id].replace(/"model":"[^"]+"/, `"model":"${activeModelForTest}"`)}
-                            </pre>
-                          )}
-                        </div>
+                        </>
                       )}
                     </div>
-                  );
-                });
-              })()}
-            </div>
-          </div>
+                  </div>
+                </div>
 
-          <UndoToastBar
-            message={pendingDeleteGw ? `即将移除网关节点「${pendingDeleteGw.gw.name}」（保留历史账本记录）` : null}
-            onUndo={() => {
-              if (pendingDeleteGw) {
-                window.clearTimeout(pendingDeleteGw.timerId);
-                setDeletingGwIds((prev) => prev.filter((id) => id !== pendingDeleteGw.gw.id));
-                setPendingDeleteGw(null);
-              }
-            }}
-            onDismiss={() => setPendingDeleteGw(null)}
-          />
+                {/* Row 2: Single-Track Model Pill Selector (Zero Duplicate Model Boxes!) */}
+                {boundModels.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 border-t border-black/[0.05] pt-2.5">
+                    <span className="text-[11px] text-[#86868B] mr-0.5">切换实测 / 调用模型：</span>
+                    {displayedModels.map((bm) => {
+                      const selected = activeModelForTest === bm.deployment_name;
+                      return (
+                        <button
+                          key={bm.deployment_name}
+                          type="button"
+                          onClick={() => setSelectedTestModels((prev) => ({ ...prev, [gw.id]: bm.deployment_name }))}
+                          title={`${bm.resource_name} (${bm.region}) · 点击选为实测与 curl 模型`}
+                          className={`rounded-full px-2.5 py-0.5 text-[11px] font-mono-tabular border transition ${
+                            selected
+                              ? "border-[#0071E3] bg-[#0071E3] text-white font-semibold shadow-2xs"
+                              : "border-black/10 bg-[#F5F5F7]/70 text-[#1D1D1F] hover:bg-white hover:border-[#0071E3]/40"
+                          }`}
+                        >
+                          {bm.deployment_name}
+                        </button>
+                      );
+                    })}
+                    {boundModels.length > 8 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllModelPills((prev) => ({ ...prev, [gw.id]: !showAllPills }))}
+                        className="rounded-full px-2.5 py-0.5 text-[11px] font-medium text-[#0071E3] hover:bg-[#0071E3]/10"
+                      >
+                        {showAllPills ? "收起 ▴" : `+${boundModels.length - 8} 展开全部`}
+                      </button>
+                    )}
+                    {gwMaskedCurls[gw.id] && (
+                      <button
+                        type="button"
+                        onClick={() => setShowMaskedCurl((prev) => ({ ...prev, [gw.id]: !prev[gw.id] }))}
+                        className="ml-auto text-[11px] font-medium text-[#515154] hover:text-[#1D1D1F]"
+                      >
+                        {showMaskedCurl[gw.id] ? "隐藏命令预览 ▴" : "查看掩码 curl ▾"}
+                      </button>
+                    )}
+                  </div>
+                )}
 
-          <div className="rounded-xl bg-[#F5F5F7] p-3.5 text-[12px] text-[#515154]">
-            命令行独立一键执行：<code className="font-mono-tabular text-[#1D1D1F]">./packages/bootstrap/bootstrap-gateway.sh --engine litellm --mode auto</code>
+                {testRes && (
+                  <div
+                    className={`rounded-xl border px-3.5 py-2 text-[11.5px] font-mono-tabular flex flex-wrap items-center justify-between gap-2 ${
+                      testRes.ok
+                        ? "border-emerald-500/30 bg-emerald-50/80 text-emerald-950"
+                        : "border-red-500/25 bg-red-50/80 text-red-800"
+                    }`}
+                  >
+                    <div>
+                      <span className="font-semibold">
+                        {testRes.ok ? "✓ 全链路调用实测通过" : "⚠ 调用异常"} · {testRes.model_tested} · HTTP{" "}
+                        {testRes.status_code} ({testRes.latency_ms}ms)
+                      </span>
+                      <span className="ml-2 font-sans text-[11px]">
+                        {testRes.ok ? `返回: ${testRes.reply_preview}` : testRes.error_detail}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {showMaskedCurl[gw.id] && gwMaskedCurls[gw.id] && (
+                  <pre className="rounded-xl bg-[#1D1D1F] p-3 text-[11px] font-mono-tabular text-emerald-300 overflow-x-auto">
+                    {gwMaskedCurls[gw.id].replace(/"model":"[^"]+"/, `"model":"${activeModelForTest}"`)}
+                  </pre>
+                )}
+              </div>
+            );
+          });
+        })()}
+      </div>
+
+      <UndoToastBar
+        message={
+          pendingDeleteGw
+            ? pendingDeleteGw.teardownMode === "purge_volumes_and_secrets"
+              ? `即将彻底销毁「${pendingDeleteGw.gw.name}」容器、数据卷与磁盘密钥文件`
+              : `即将停止容器并移除网关节点「${pendingDeleteGw.gw.name}」`
+            : null
+        }
+        onUndo={() => {
+          if (pendingDeleteGw) {
+            window.clearTimeout(pendingDeleteGw.timerId);
+            setDeletingGwIds((prev) => prev.filter((id) => id !== pendingDeleteGw.gw.id));
+            setPendingDeleteGw(null);
+          }
+        }}
+        onDismiss={() => setPendingDeleteGw(null)}
+      />
+
+      {/* Retained & Clarified Headless DevOps / Ansible CLI Reference Pill */}
+      <div className="rounded-2xl border border-black/[0.06] bg-white/85 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[12px]">
+        <div className="min-w-0 flex-1 space-y-0.5">
+          <div className="font-semibold text-[#1D1D1F]">
+            跨机无人值守 / Ansible 一键部署命令
+            <span className="ml-2 font-normal text-[#86868B]">
+              （仅当网关装在另一台无界面的服务器时在目标机运行；本机部署直接点上方按钮即可）
+            </span>
           </div>
+          <code className="block truncate font-mono-tabular text-[11.5px] text-[#515154]">{standaloneCliCmd}</code>
         </div>
+        <button
+          type="button"
+          onClick={async () => {
+            if (await copyTextSafely(standaloneCliCmd)) {
+              setCopiedCliCmd(true);
+              window.setTimeout(() => setCopiedCliCmd(false), 2000);
+            }
+          }}
+          className="shrink-0 inline-flex items-center gap-1 rounded-full border border-black/12 bg-[#F5F5F7] px-3 py-1.5 text-[11px] font-medium text-[#1D1D1F] hover:bg-black/5"
+        >
+          {copiedCliCmd ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+          {copiedCliCmd ? "已复制脚本命令" : "复制命令"}
+        </button>
       </div>
     </div>
   );
@@ -1011,6 +1209,7 @@ export const GatewaysBootstrapView: React.FC<{
 export const AccessAndKeysView: React.FC<{
   resources: FoundryResource[];
   principals: Principal[];
+  gateways?: GatewayNode[];
   rotations: Array<{
     id: string;
     resource_name: string;
@@ -1024,26 +1223,90 @@ export const AccessAndKeysView: React.FC<{
   deployments?: Watermark[];
   onRefreshInventory: () => Promise<void>;
   onRefreshPrincipals: () => Promise<void>;
+  onRefreshGateways?: () => Promise<void>;
 }> = ({
   resources,
   principals,
+  gateways = [],
   rotations,
   authMigrations = [],
   availableModels,
   deployments = [],
   onRefreshInventory,
   onRefreshPrincipals,
+  onRefreshGateways,
 }) => {
   const [newEmail, setNewEmail] = useState("");
   const [newName, setNewName] = useState("");
   const [newTeam, setNewTeam] = useState("AI Product");
+  const [newTargetChannel, setNewTargetChannel] = useState<"builtin" | "litellm" | "newapi">("builtin");
   const [emailInvalid, setEmailInvalid] = useState(false);
   const [copiedBannerKey, setCopiedBannerKey] = useState(false);
-  const [oneTimeKeyBanner, setOneTimeKeyBanner] = useState<{ email: string; key: string } | null>(null);
+  const [oneTimeKeyBanner, setOneTimeKeyBanner] = useState<{
+    email: string;
+    key: string;
+    masked: string;
+    channel: string;
+    graceNote?: string;
+  } | null>(null);
   const [undoInfo, setUndoInfo] = useState<{ msg: string; restore: () => Promise<void> } | null>(null);
+  const [pendingSyncCopyAccess, setPendingSyncCopyAccess] = useState<{ label: string; text: string } | null>(null);
   const [accessLayerTab, setAccessLayerTab] = useState<"layer1" | "layer2" | "rotations">("layer1");
   const [principalStatusFilter, setPrincipalStatusFilter] = useState<"active" | "frozen">("active");
   const [principalPage, setPrincipalPage] = useState(1);
+  const [expandedPrincipalMatrixId, setExpandedPrincipalMatrixId] = useState<string | null>(null);
+  const [hygieneAudit, setHygieneAudit] = useState<{
+    cleanable_total: number;
+    foundry_static_key_open_count: number;
+    zero_call_or_frozen_keys: Array<{ id: string; email: string; masked: string }>;
+    orphan_bridge_keys: Array<{ id: string; email: string; masked: string }>;
+    stale_test_gateways: Array<{ id: string; name: string }>;
+  } | null>(null);
+  const [gwCredSummaries, setGwCredSummaries] = useState<
+    Record<
+      string,
+      {
+        admin_key_masked: string;
+        inference_api_key_masked: string;
+        bridge_key_masked: string;
+        using_dedicated_client_key: boolean;
+        keys_rotated_at: string;
+      }
+    >
+  >({});
+
+  const refreshHygieneAudit = async () => {
+    try {
+      const h = await apiFetch<NonNullable<typeof hygieneAudit>>("/api/v1/security/key-hygiene");
+      setHygieneAudit(h);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    void refreshHygieneAudit();
+  }, [principals.length, gateways.length, resources.length]);
+
+  useEffect(() => {
+    if (accessLayerTab !== "rotations" || gateways.length === 0) return;
+    void Promise.all(
+      gateways.map(async (gw) => {
+        try {
+          const c = await apiFetch<{
+            admin_key_masked: string;
+            inference_api_key_masked: string;
+            bridge_key_masked: string;
+            using_dedicated_client_key: boolean;
+            keys_rotated_at: string;
+          }>(`/api/v1/gateways/${gw.id}/credentials?masked=true`);
+          setGwCredSummaries((prev) => ({ ...prev, [gw.id]: c }));
+        } catch {
+          // ignore
+        }
+      })
+    );
+  }, [accessLayerTab, gateways]);
 
   // Transactional Auth Migration & Pre/Post Active Model Connectivity Workbench state
   const [wizardResId, setWizardResId] = useState<string | null>(null);
@@ -1276,39 +1539,94 @@ export const AccessAndKeysView: React.FC<{
     }
   };
 
+  const onlineLitellmExists = gateways.some(
+    (g) => g.engine === "litellm" && !["dry_run_prepared", "provision_failed", "provisioning_async"].includes(g.action)
+  );
+  const onlineNewapiExists = gateways.some(
+    (g) => g.engine === "newapi" && !["dry_run_prepared", "provision_failed", "provisioning_async"].includes(g.action)
+  );
+
+  const performBlindCopyAccess = async (rawText: string, shortLabel: string) => {
+    if (!rawText) {
+      throw new Error("当前暂无可复制的密钥凭据");
+    }
+    const ok = await copyTextSafely(rawText);
+    if (ok) {
+      setPendingSyncCopyAccess(null);
+    } else {
+      setPendingSyncCopyAccess({ label: shortLabel, text: rawText });
+    }
+  };
+
   const addPrincipal = async () => {
     if (!newEmail.trim() || !newEmail.includes("@")) {
       setEmailInvalid(true);
       return false;
     }
-    const created = await apiFetch<{ email: string; virtual_key: string }>("/api/v1/principals", {
+    const created = await apiFetch<{
+      email: string;
+      virtual_key: string;
+      virtual_key_masked: string;
+      gateway_key_masked?: string;
+      target_channel?: string;
+    }>("/api/v1/principals", {
       method: "POST",
       body: JSON.stringify({
         email: newEmail.trim(),
         display_name: newName.trim() || newEmail.split("@")[0],
         team: newTeam,
         auth_mode: "entra_rbac",
-        allowed_regions: ["eastus", "eastus2", "swedencentral"],
-        allowed_models: ["gpt-6.2-sol", "gpt-5.4-mini"],
+        target_channel: newTargetChannel,
+        allowed_regions: [],
+        allowed_models: ["*"],
         rpm_limit: 60,
         tpm_limit: 100000,
         daily_budget_usd: 20.0,
       }),
     });
     setCopiedBannerKey(false);
-    setOneTimeKeyBanner({ email: created.email, key: created.virtual_key });
+    setOneTimeKeyBanner({
+      email: created.email,
+      key: created.virtual_key,
+      masked: created.gateway_key_masked || created.virtual_key_masked,
+      channel: created.target_channel || newTargetChannel,
+    });
     setNewEmail("");
     setNewName("");
     await onRefreshPrincipals();
     return true;
   };
 
-  const rotatePrincipalVirtualKey = async (p: Principal) => {
-    const rotated = await apiFetch<{ email: string; one_time_virtual_key: string }>(`/api/v1/principals/${p.id}/rotate-key`, {
+  const rotatePrincipalVirtualKey = async (p: Principal, graceHours = 24) => {
+    const rotated = await apiFetch<{
+      email: string;
+      one_time_virtual_key: string;
+      virtual_key_masked: string;
+      target_channel?: string;
+    }>(`/api/v1/principals/${p.id}/rotate-key`, {
       method: "POST",
+      body: JSON.stringify({ grace_hours: graceHours }),
     });
-    setOneTimeKeyBanner({ email: rotated.email, key: rotated.one_time_virtual_key });
+    setCopiedBannerKey(false);
+    setOneTimeKeyBanner({
+      email: rotated.email,
+      key: rotated.one_time_virtual_key,
+      masked: rotated.virtual_key_masked,
+      channel: rotated.target_channel || p.target_channel || "builtin",
+      graceNote: graceHours === 0 ? "0h 紧急吊销生效 · 旧密钥已立即作废" : "24h 平滑过渡 · 不会中断在途终端",
+    });
     await onRefreshPrincipals();
+  };
+
+  const blindCopyPrincipalKey = async (p: Principal) => {
+    const res = await apiFetch<{ api_key: string; masked: string }>(`/api/v1/principals/${p.id}/copy-key`);
+    await performBlindCopyAccess(res.api_key, `${p.email} 密钥`);
+  };
+
+  const deletePrincipalPermanent = async (p: Principal) => {
+    await apiFetch(`/api/v1/principals/${p.id}`, { method: "DELETE" });
+    await onRefreshPrincipals();
+    await refreshHygieneAudit();
   };
 
   const modeBadgeStyle = (res: FoundryResource) => {
@@ -1367,16 +1685,16 @@ export const AccessAndKeysView: React.FC<{
       <div className="flex flex-wrap items-center justify-between gap-3">
         <ModuleGuideBanner
           storageKey="access_keys_two_layer"
-          title="两层权限与密钥治理"
-          summary="第 1 层管平台到微软云的免密/轮换鉴权；第 2 层管研发员工按订阅与模型的最小权限子密钥"
+          title="三层全生命周期密钥控制塔"
+          summary="以 Foundry 免密授信为核心，统一发卡并追踪 :8787 / LiteLLM / NewAPI 人员子密钥与网关主密钥，全程零明文上屏"
           steps={[
-            { label: "① 第 1 层云端鉴权", detail: "每个资源三选一互斥生效，推荐 Entra RBAC 免密并禁用云端静态 Key。" },
-            { label: "② 第 2 层子密钥限权", detail: "员工仅持 fg-vk 子密钥（库内 SHA-256 哈希），按订阅/资源勾选可调模型。" },
-            { label: "③ 冻结自动归档", detail: "冻结后的员工账号自动归入「已冻结归档」视图，保持日常列表清爽。" },
+            { label: "① 第 1 层 Foundry 源头授信", detail: "推荐 VM 托管身份 / Entra 免密关停云端静态 Key；支持 Key Vault 与双槽零停机轮换。" },
+            { label: "② 第 2 层统一人员发卡", detail: "支持直发 :8787 或同步下发至 LiteLLM/NewAPI 子令牌（自动绑定人员归因），支持 0h 紧急作废与彻底删除。" },
+            { label: "③ 第 3 层网关主密钥与清扫", detail: "集中托管并热轮换 LiteLLM/NewAPI Master Key、客户端调用 Key 与桥接键；自动扫描测试残留供一键 Approve 清理。" },
           ]}
         />
 
-        <div className="inline-flex rounded-2xl border border-black/[0.06] bg-white p-1 text-[12px] shadow-2xs">
+        <div className="inline-flex flex-wrap rounded-2xl border border-black/[0.06] bg-white p-1 text-[12px] shadow-2xs">
           <button
             type="button"
             onClick={() => setAccessLayerTab("layer1")}
@@ -1384,7 +1702,7 @@ export const AccessAndKeysView: React.FC<{
               accessLayerTab === "layer1" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
             }`}
           >
-            第 1 层 · 云端资源鉴权 ({resources.length})
+            ☁️ Foundry 源头授信 ({resources.length})
           </button>
           <button
             type="button"
@@ -1393,7 +1711,7 @@ export const AccessAndKeysView: React.FC<{
               accessLayerTab === "layer2" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
             }`}
           >
-            第 2 层 · 员工子密钥 ({activePrincipals.length})
+            👤 人员与网关子密钥 ({activePrincipals.length})
           </button>
           <button
             type="button"
@@ -1402,10 +1720,85 @@ export const AccessAndKeysView: React.FC<{
               accessLayerTab === "rotations" ? "bg-[#1D1D1F] text-white" : "text-[#515154] hover:text-[#1D1D1F]"
             }`}
           >
-            轮换与改造归档 ({rotations.length + authMigrations.length})
+            🛡️ 网关主密钥与轮换审计 ({gateways.length})
           </button>
         </div>
       </div>
+
+      {pendingSyncCopyAccess && (
+        <div className="rounded-2xl border border-[#0071E3]/25 bg-[#0071E3]/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#1D1D1F]">
+          <span>当前浏览器需要一次同步点击以完成「{pendingSyncCopyAccess.label}」剪贴板写入（零明文上屏保护）：</span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={async () => {
+                if (await copyTextSafely(pendingSyncCopyAccess.text)) {
+                  setPendingSyncCopyAccess(null);
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded-full bg-[#0071E3] px-3.5 py-1 text-[11px] font-medium text-white"
+            >
+              <Copy className="h-3 w-3" /> 一键确认写入剪贴板
+            </button>
+            <button
+              type="button"
+              onClick={() => setPendingSyncCopyAccess(null)}
+              className="rounded-full px-2 py-0.5 text-[11px] text-[#515154]"
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Automatic Zero-Config Key Hygiene Audit + 1-Click HITL Review & Approve Banner */}
+      {hygieneAudit && hygieneAudit.cleanable_total > 0 && (
+        <div className="rounded-2xl border border-amber-500/25 bg-amber-50/75 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[12px]">
+          <div className="min-w-[240px] flex-1 space-y-1 text-amber-950">
+            <div className="flex flex-wrap items-center gap-2">
+              <Sparkles className="h-4 w-4 text-amber-600 shrink-0" />
+              <span className="font-semibold">自动巡检待审核清理项 (HITL Review)：</span>
+              {hygieneAudit.zero_call_or_frozen_keys.length > 0 && (
+                <span className="rounded-full bg-white px-2.5 py-0.5 text-[11px] border border-amber-500/20">
+                  {hygieneAudit.zero_call_or_frozen_keys.length} 把 ≥14天未调用僵尸子密钥 (
+                  {hygieneAudit.zero_call_or_frozen_keys.slice(0, 3).map((k) => k.email).join(", ")})
+                </span>
+              )}
+              {hygieneAudit.orphan_bridge_keys.length > 0 && (
+                <span className="rounded-full bg-white px-2.5 py-0.5 text-[11px] border border-amber-500/20">
+                  {hygieneAudit.orphan_bridge_keys.length} 把孤儿网关桥接键
+                </span>
+              )}
+              {hygieneAudit.stale_test_gateways.length > 0 && (
+                <span className="rounded-full bg-white px-2.5 py-0.5 text-[11px] border border-amber-500/20">
+                  {hygieneAudit.stale_test_gateways.length} 个预演/异常测试网关 (
+                  {hygieneAudit.stale_test_gateways.slice(0, 2).map((g) => g.name).join(", ")})
+                </span>
+              )}
+            </div>
+          </div>
+          <ActionButton
+            size="sm"
+            variant="amber"
+            label="✓ 审核通过 · 一键清理测试残留"
+            busyLabel="执行清扫中..."
+            doneLabel="已清理完毕"
+            onClick={async () => {
+              await apiFetch("/api/v1/security/key-hygiene/approve", {
+                method: "POST",
+                body: JSON.stringify({
+                  sweep_zero_call_test_keys: true,
+                  sweep_orphan_bridge_keys: true,
+                  archive_dry_run_gateways: true,
+                }),
+              });
+              await onRefreshPrincipals();
+              if (onRefreshGateways) await onRefreshGateways();
+              await refreshHygieneAudit();
+            }}
+          />
+        </div>
+      )}
 
       {/* Layer 1: Mutually-Exclusive Resource Security Cards + Transactional Migration & Auto-Rollback Workbench */}
       {accessLayerTab === "layer1" && (
@@ -1925,10 +2318,128 @@ export const AccessAndKeysView: React.FC<{
       </div>
       )}
 
-      {/* Dedicated Archived Key Rotation & Transactional Auth Migration History Tab */}
+      {/* Layer 3: Gateway Infrastructure Master/Client/Bridge Key Vault + Rotation & Auth Migration History */}
       {accessLayerTab === "rotations" && (
-        <div className="apple-card p-6 space-y-5">
-          {authMigrations.length > 0 && (
+        <div className="space-y-4">
+          <div className="apple-card p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
+                  已纳管网关底座主密钥保险箱（LiteLLM / NewAPI · 全程掩码防截屏泄密）
+                </h3>
+                <p className="text-[11.5px] text-[#86868B]">
+                  集中纳管各网关的 Master/Root Key、默认客户端调用 Key 与上游 FG 桥接键；支持盲复制与无停机热轮换
+                </p>
+              </div>
+            </div>
+
+            {gateways.length === 0 ? (
+              <div className="rounded-xl bg-[#F5F5F7]/70 p-6 text-center text-[12.5px] text-[#86868B]">
+                尚未纳管 LiteLLM 或 NewAPI 外部网关（当前仅使用内置 :8787 受控网关与 Azure Foundry 源头授信）。
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {gateways.map((gw) => {
+                  const cs = gwCredSummaries[gw.id];
+                  const isReadyVaultGw =
+                    Boolean(gw.has_admin_key) &&
+                    !["dry_run_prepared", "provision_failed", "provisioning_async"].includes(gw.action);
+                  return (
+                    <div
+                      key={gw.id}
+                      className="rounded-2xl border border-black/[0.06] bg-[#F5F5F7]/55 p-4 flex flex-wrap items-center justify-between gap-3"
+                    >
+                      <div className="min-w-[240px] flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[14px] font-semibold text-[#1D1D1F]">{gw.name}</span>
+                          <span className="rounded-full bg-white px-2.5 py-0.5 text-[10.5px] font-mono-tabular text-[#515154] border border-black/[0.06]">
+                            {gw.endpoint}
+                          </span>
+                          {cs?.using_dedicated_client_key && (
+                            <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-800">
+                              ✓ 管理键与调用键已分离
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono-tabular text-[#515154]">
+                          <span>Master/Root: {cs?.admin_key_masked || (gw.has_admin_key ? "sk-fg-••••••••" : "未配置")}</span>
+                          <span>客户端调用 Key: {cs?.inference_api_key_masked || (isReadyVaultGw ? "sk-••••••••" : "待启动容器")}</span>
+                          {cs?.bridge_key_masked && <span>上游桥接键: {cs.bridge_key_masked}</span>}
+                          {cs?.keys_rotated_at && <span>最近轮换: {cs.keys_rotated_at.slice(0, 19).replace("T", " ")}</span>}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {isReadyVaultGw && (
+                          <ActionButton
+                            size="sm"
+                            variant="secondary"
+                            label="盲复制客户端 Key"
+                            busyLabel="复制中..."
+                            doneLabel="已盲复制"
+                            icon={<Copy className="h-3 w-3" />}
+                            onClick={async () => {
+                              const full = await apiFetch<{ inference_api_key: string }>(
+                                `/api/v1/gateways/${gw.id}/credentials`
+                              );
+                              await performBlindCopyAccess(full.inference_api_key, `${gw.name} 客户端调用 Key`);
+                            }}
+                          />
+                        )}
+                        {Boolean(gw.has_admin_key) && (
+                          <ActionButton
+                            size="sm"
+                            variant="secondary"
+                            label="盲复制 Master Key"
+                            busyLabel="复制中..."
+                            doneLabel="已盲复制"
+                            icon={<KeyRound className="h-3 w-3" />}
+                            onClick={async () => {
+                              const full = await apiFetch<{ admin_key: string }>(`/api/v1/gateways/${gw.id}/credentials`);
+                              await performBlindCopyAccess(full.admin_key, `${gw.name} Master Key`);
+                            }}
+                          />
+                        )}
+                        {isReadyVaultGw && (
+                          <ActionButton
+                            size="sm"
+                            variant="blue"
+                            label="一键轮换网关键"
+                            busyLabel="热轮换中..."
+                            doneLabel="已轮换"
+                            icon={<RotateCw className="h-3 w-3" />}
+                            onClick={async () => {
+                              await apiFetch(`/api/v1/gateways/${gw.id}/rotate-keys`, {
+                                method: "POST",
+                                body: JSON.stringify({
+                                  rotate_bridge_key: true,
+                                  rotate_client_key: true,
+                                  rotate_admin_key: gw.target_type === "local",
+                                  grace_hours: 0,
+                                }),
+                              });
+                              const refreshed = await apiFetch<{
+                                admin_key_masked: string;
+                                inference_api_key_masked: string;
+                                bridge_key_masked: string;
+                                using_dedicated_client_key: boolean;
+                                keys_rotated_at: string;
+                              }>(`/api/v1/gateways/${gw.id}/credentials?masked=true`);
+                              setGwCredSummaries((prev) => ({ ...prev, [gw.id]: refreshed }));
+                              if (onRefreshGateways) await onRefreshGateways();
+                            }}
+                          />
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="apple-card p-6 space-y-5">
+            {authMigrations.length > 0 && (
             <div className="space-y-3">
               <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
                 鉴权改造与自动回滚审计归档（含前后模型连通实测回执）
@@ -1993,20 +2504,21 @@ export const AccessAndKeysView: React.FC<{
               </div>
             )}
           </div>
+          </div>
         </div>
       )}
 
-      {/* Layer 2: Fine-Grained Least-Privilege Principal Matrix (Filtered Active vs Frozen Archive + Paginated) */}
+      {/* Layer 2: Unified Person & Gateway Sub-Key Hub (Zero Plaintext On-Screen + Collapsible Matrix) */}
       {accessLayerTab === "layer2" && (
       <div className="apple-card p-6 space-y-4">
         {oneTimeKeyBanner && (
           <div className="rounded-xl border border-emerald-500/30 bg-emerald-50/70 p-4 flex flex-wrap items-center justify-between gap-3 text-[12px]">
             <div>
               <div className="font-semibold text-emerald-900">
-                ✓ 已为 {oneTimeKeyBanner.email} 签发新受控 Virtual Key（支持 24h 双 Key 平滑过渡 · 不会踢掉旧设备）
+                ✓ 已为 {oneTimeKeyBanner.email} 签发受控凭证（通道: {oneTimeKeyBanner.channel === "litellm" ? "LiteLLM 子 Key" : oneTimeKeyBanner.channel === "newapi" ? "NewAPI 令牌" : ":8787 原生网关"} · {oneTimeKeyBanner.graceNote || "零明文掩码保护"}）
               </div>
-              <code className="mt-1 inline-block select-all rounded bg-white px-2.5 py-1 font-mono-tabular text-[#1D1D1F] border border-black/10">
-                {oneTimeKeyBanner.key}
+              <code className="mt-1 inline-block rounded bg-white px-2.5 py-1 font-mono-tabular text-[#1D1D1F] border border-black/10">
+                {oneTimeKeyBanner.masked}
               </code>
             </div>
             <div className="flex items-center gap-2">
@@ -2019,7 +2531,7 @@ export const AccessAndKeysView: React.FC<{
                 className="inline-flex items-center gap-1 rounded-full bg-[#1D1D1F] px-3.5 py-1.5 text-[11px] font-medium text-white hover:bg-black"
               >
                 {copiedBannerKey ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-                {copiedBannerKey ? "已复制密钥" : "复制密钥"}
+                {copiedBannerKey ? "已盲复制密钥" : "盲复制完整密钥"}
               </button>
               <button
                 type="button"
@@ -2036,10 +2548,10 @@ export const AccessAndKeysView: React.FC<{
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2.5">
             <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
-              员工与业务子密钥矩阵
+              人员与业务子密钥统一发卡台
               <HelpTip
-                term="最小权限微隔离与冻结归档"
-                what="原生 Azure RBAC 只能授权到整个资源；此处签发的 fg-vk 子密钥（SHA-256 哈希落盘）可按订阅/资源精确勾选单模型与日预算。冻结后的账号自动归入「已冻结归档」。"
+                term="跨网关统一发卡与自动人员归因"
+                what="无论调用方走 :8787 直连、LiteLLM 还是 NewAPI，均可在此一次性签发绑定到具体人员的受控子密钥（自动写入网关并建立人员归因映射），支持 0h 紧急吊销与彻底删除。"
               />
             </h3>
             <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[11.5px]">
@@ -2071,6 +2583,20 @@ export const AccessAndKeysView: React.FC<{
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={newTargetChannel}
+              onChange={(e) => setNewTargetChannel(e.target.value as "builtin" | "litellm" | "newapi")}
+              aria-label="签发目标网关通道"
+              className="rounded-full border border-black/10 bg-[#F5F5F7] px-3 py-1.5 text-[12px] font-medium text-[#1D1D1F]"
+            >
+              <option value="builtin">:8787 原生子密钥</option>
+              <option value="litellm" disabled={!onlineLitellmExists}>
+                {onlineLitellmExists ? "同步签发 LiteLLM 子 Key" : "LiteLLM 子 Key (需先启动网关)"}
+              </option>
+              <option value="newapi" disabled={!onlineNewapiExists}>
+                {onlineNewapiExists ? "同步签发 NewAPI 令牌" : "NewAPI 令牌 (需先启动网关)"}
+              </option>
+            </select>
             <input
               placeholder="邮箱 (必填, 如 dev@contoso.com)"
               value={newEmail}
@@ -2086,13 +2612,13 @@ export const AccessAndKeysView: React.FC<{
               placeholder="姓名"
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
-              className="w-28 rounded-full border border-black/10 bg-[#F5F5F7] px-3 py-1.5 text-[12px]"
+              className="w-24 rounded-full border border-black/10 bg-[#F5F5F7] px-3 py-1.5 text-[12px]"
             />
             <input
               placeholder="团队"
               value={newTeam}
               onChange={(e) => setNewTeam(e.target.value)}
-              className="w-28 rounded-full border border-black/10 bg-[#F5F5F7] px-3 py-1.5 text-[12px]"
+              className="w-24 rounded-full border border-black/10 bg-[#F5F5F7] px-3 py-1.5 text-[12px]"
             />
             <ActionButton
               variant="blue"
@@ -2113,6 +2639,13 @@ export const AccessAndKeysView: React.FC<{
           ) : (
           pagedPrincipals.map((p) => {
             const hasWildcard = p.allowed_models.includes("*");
+            const isMatrixExpanded = expandedPrincipalMatrixId === p.id;
+            const channelBadge =
+              p.target_channel === "litellm"
+                ? "LiteLLM 子Key"
+                : p.target_channel === "newapi"
+                ? "NewAPI 令牌"
+                : ":8787 受控网关";
             return (
               <div
                 key={p.id}
@@ -2121,60 +2654,96 @@ export const AccessAndKeysView: React.FC<{
                 }`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <div className="flex items-center gap-2">
+                  <div className="min-w-[240px] flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className={`h-2 w-2 rounded-full ${p.status === "active" ? "bg-emerald-500" : "bg-slate-400"}`} />
                       <span className={`text-[14px] ${p.status === "active" ? "font-semibold text-[#1D1D1F]" : "font-normal text-slate-600"}`}>
                         {p.display_name}
                       </span>
                       <span className="font-mono-tabular text-[12px] text-[#86868B]">{p.email}</span>
                       <span className="rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[11px] text-[#515154]">{p.team}</span>
+                      <span className="rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[10.5px] font-medium text-[#0071E3]">
+                        {channelBadge}
+                      </span>
                       {p.status === "frozen" && (
                         <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-[10px] text-slate-600">已冻结归档</span>
                       )}
                     </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] font-mono-tabular text-[#515154]">
-                      <span>Regions: {p.allowed_regions.length > 0 ? p.allowed_regions.join(", ") : "全部区域"}</span>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono-tabular text-[#515154]">
+                      <span className="inline-flex items-center gap-1 text-[#1D1D1F] font-medium">
+                        <KeyRound className="h-3 w-3 text-[#0071E3]" /> {p.gateway_key_masked || p.virtual_key_masked}
+                      </span>
                       <span>
-                        资源边界:{" "}
-                        {!p.allowed_resources || p.allowed_resources.includes("*")
-                          ? "全账号资源 (*)"
-                          : p.allowed_resources.join(", ")}
+                        日预算 {formatUsd(p.spent_today_usd)} / {formatUsd(p.daily_budget_usd)}
                       </span>
-                      <span>RPM≤{p.rpm_limit} · TPM≤{p.tpm_limit.toLocaleString()}</span>
-                      <span>
-                        日预算: {formatUsd(p.spent_today_usd)} / {formatUsd(p.daily_budget_usd)}
-                      </span>
-                      <span className="inline-flex items-center gap-1 text-[#515154]">
-                        <KeyRound className="h-3 w-3" /> {p.virtual_key_masked} (SHA-256)
-                      </span>
+                      <span>RPM≤{p.rpm_limit}</span>
+                      <span>累计 {p.calls_total ?? 0} 笔</span>
                       <button
                         type="button"
                         onClick={() => openPrincipalQuotaEditor(p)}
-                        className="rounded-full border border-black/12 bg-[#F5F5F7] px-2.5 py-0.5 font-sans text-[10.5px] font-medium text-[#1D1D1F] hover:bg-black/5"
+                        className="rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 py-0.5 font-sans text-[10.5px] font-medium text-[#1D1D1F] hover:bg-black/5"
                       >
-                        {editingPrincipalId === p.id ? "收起限额" : "改限额/IP"}
+                        {editingPrincipalId === p.id ? "收起限额 ▴" : "限额/IP"}
                       </button>
-                      <ActionButton
-                        size="sm"
-                        variant="secondary"
-                        label="重签密钥"
-                        busyLabel="生成中..."
-                        doneLabel="已重签"
-                        actionHint="旧 Virtual Key 进入 24h 平滑过渡期，并生成一次性新密钥"
-                        onClick={() => rotatePrincipalVirtualKey(p)}
-                      />
+                      <button
+                        type="button"
+                        onClick={() => setExpandedPrincipalMatrixId(isMatrixExpanded ? null : p.id)}
+                        className="rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 py-0.5 font-sans text-[10.5px] font-medium text-[#0071E3] hover:bg-[#0071E3]/10"
+                      >
+                        {isMatrixExpanded
+                          ? "收起模型微隔离 ▴"
+                          : `模型权限 (${hasWildcard ? "全模型 *" : `${p.allowed_models.length} 个`}) ▾`}
+                      </button>
                     </div>
                   </div>
 
-                  <ActionButton
-                    variant={p.status === "active" ? "danger" : "blue"}
-                    label={p.status === "active" ? "冻结该账号" : "解除冻结"}
-                    busyLabel="更新中..."
-                    doneLabel={p.status === "active" ? "已冻结" : "已恢复"}
-                    icon={p.status === "active" ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
-                    onClick={() => toggleFreeze(p)}
-                  />
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <ActionButton
+                      size="sm"
+                      variant="secondary"
+                      label="盲复制密钥"
+                      busyLabel="复制中..."
+                      doneLabel="已盲复制"
+                      icon={<Copy className="h-3 w-3" />}
+                      onClick={() => blindCopyPrincipalKey(p)}
+                    />
+                    <ActionButton
+                      size="sm"
+                      variant="secondary"
+                      label="24h 平滑轮换"
+                      busyLabel="生成中..."
+                      doneLabel="已重签"
+                      onClick={() => rotatePrincipalVirtualKey(p, 24)}
+                    />
+                    <ActionButton
+                      size="sm"
+                      variant="amber"
+                      label="0h 紧急作废"
+                      busyLabel="吊销中..."
+                      doneLabel="已作废旧键"
+                      onClick={() => rotatePrincipalVirtualKey(p, 0)}
+                    />
+                    <ActionButton
+                      size="sm"
+                      variant={p.status === "active" ? "secondary" : "blue"}
+                      label={p.status === "active" ? "冻结" : "解冻"}
+                      busyLabel="..."
+                      doneLabel={p.status === "active" ? "已冻结" : "已恢复"}
+                      icon={p.status === "active" ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
+                      onClick={() => toggleFreeze(p)}
+                    />
+                    {p.id !== "usr-admin-live" && (
+                      <ActionButton
+                        size="sm"
+                        variant="danger"
+                        label="删除"
+                        busyLabel="销毁中..."
+                        doneLabel="已删除"
+                        icon={<Trash2 className="h-3 w-3" />}
+                        onClick={() => deletePrincipalPermanent(p)}
+                      />
+                    )}
+                  </div>
                 </div>
 
                 {editingPrincipalId === p.id && (
@@ -2229,6 +2798,7 @@ export const AccessAndKeysView: React.FC<{
                   </div>
                 )}
 
+                {isMatrixExpanded && (
                 <div className="mt-3 space-y-2.5 border-t border-black/[0.05] pt-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[11px] font-semibold text-[#1D1D1F]">
@@ -2325,6 +2895,7 @@ export const AccessAndKeysView: React.FC<{
                     })}
                   </div>
                 </div>
+                )}
               </div>
             );
           })

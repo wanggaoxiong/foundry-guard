@@ -1,4 +1,4 @@
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "";
+export const API_BASE = import.meta.env.VITE_API_BASE_URL || "";
 const SESSION_KEY = "fg_console_session_token";
 
 export function getConsoleSessionToken(): string {

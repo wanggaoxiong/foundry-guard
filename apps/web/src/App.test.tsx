@@ -127,8 +127,19 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
     expect(accessSource).toContain("/test-inference");
     expect(accessSource).toContain("复制调用 curl");
     expect(accessSource).toContain("立即拉起容器");
+    expect(accessSource).toContain("./packages/bootstrap/bootstrap-gateway.sh");
+    expect(accessSource).toContain("generated_admin_key_masked");
+    expect(accessSource).toContain("oneTimeKeyBanner.masked");
+    expect(accessSource).not.toContain("{oneTimeKeyBanner.key}");
+    expect(accessSource).not.toContain("{lastReport.generated_admin_key}");
+    expect(accessSource).toContain("max-sm:fixed");
+    expect(accessSource).toContain("/api/v1/security/key-hygiene");
+    expect(accessSource).toContain("/rotate-keys");
 
     expect(ledgerHub).toContain("/api/v1/ledger/export.csv");
+    expect(ledgerHub).toContain("getConsoleSessionToken");
+    expect(ledgerHub).not.toContain('sessionStorage.getItem("fg_console_session")');
+    expect(ledgerHub).toContain("hop_trace");
     expect(ledgerHub).toContain("utc_offset_minutes");
   });
 });

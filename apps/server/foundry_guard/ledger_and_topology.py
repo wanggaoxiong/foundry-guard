@@ -308,14 +308,26 @@ class UnifiedLedgerAndTopologyEngine:
             )
 
         # --- Dimension 1: Unified Chronological 4D Stream (Gateway 5W1H + LiteLLM + NewAPI + Cloud Direct 15m Buckets) ---
+        principal_by_email = {str(p["email"]).lower(): p for p in principals}
         unified_stream: list[dict[str, Any]] = []
         for r in filtered_ledger:
             if r["client_tool"] == "litellm-proxy":
                 ch = "litellm_gateway"
+                entry_hop = "LiteLLM 代理 (:4000)"
             elif r["client_tool"] == "newapi-gateway":
                 ch = "newapi_gateway"
+                entry_hop = "NewAPI 代理 (:3000)"
             else:
                 ch = "builtin_gateway"
+                entry_hop = "内置受控网关 (:8787/v1)"
+            p_meta = principal_by_email.get(str(r["principal_email"]).lower(), {})
+            key_badge = str(p_meta.get("gateway_key_masked") or p_meta.get("virtual_key_masked") or "受控子密钥")
+            res_auth = str(resources.get(r["resource_name"], {}).get("security_mode") or r["auth_mode"] or "entra_rbac")
+            fg_auth_label = (
+                "IMDS/Entra 免密授信"
+                if res_auth == "entra_rbac"
+                else ("Key Vault 托管密钥" if res_auth == "key_vault" else "双槽轮换密钥")
+            )
             single_p = int(r["uncached_input_tokens"]) + int(r["cache_read_tokens"]) + int(r["cache_write_tokens"])
             unified_stream.append(
                 {
@@ -353,10 +365,18 @@ class UnifiedLedgerAndTopologyEngine:
                     "cache_savings_usd": round(float(r["cache_savings_usd"]), 6),
                     "is_simulated": bool(r["is_simulated"]),
                     "note": redact_sensitive_text(str(r.get("prompt_preview") or "")),
+                    "hop_trace": {
+                        "caller": f"{r['principal_email']} ({r['client_ip']})",
+                        "key_masked": key_badge,
+                        "entry_gateway": entry_hop,
+                        "fg_plane": f"Foundry Guard · {fg_auth_label}",
+                        "foundry_target": f"{r['resource_name']} ({r['region']}) · {r['model_name']}",
+                    },
                 }
             )
 
         for nd in net_direct:
+            d_sec = resources.get(nd["resource_name"], {}).get("security_mode", "entra_rbac")
             unified_stream.append(
                 {
                     "id": f"dir-{nd['bucket_id']}",
@@ -366,7 +386,7 @@ class UnifiedLedgerAndTopologyEngine:
                     "team_or_source": "Azure Monitor PT15M 零侵入聚合",
                     "client_ip": "Azure Cloud Edge",
                     "geo_location": nd["region"],
-                    "auth_mode": resources.get(nd["resource_name"], {}).get("security_mode", "entra_rbac"),
+                    "auth_mode": d_sec,
                     "region": nd["region"],
                     "resource_name": nd["resource_name"],
                     "deployment_name": nd["deployment_name"],
@@ -393,6 +413,13 @@ class UnifiedLedgerAndTopologyEngine:
                     "cache_savings_usd": round(float(nd["cache_savings_usd"]), 6),
                     "is_simulated": False,
                     "note": "[Azure Monitor Direct 15m Bucket]",
+                    "hop_trace": {
+                        "caller": "云端 SDK / CLI 直连调用者",
+                        "key_masked": "Entra RBAC / 云端原生凭证",
+                        "entry_gateway": "绕过本地网关 (云端直连)",
+                        "fg_plane": "Azure Monitor PT15M 旁路采集",
+                        "foundry_target": f"{nd['resource_name']} ({nd['region']}) · {nd['model_name']}",
+                    },
                 }
             )
         unified_stream.sort(key=lambda x: x["timestamp"], reverse=True)
@@ -809,7 +836,7 @@ class UnifiedLedgerAndTopologyEngine:
             raw_topo_ledger = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT principal_email, timestamp, resource_name, deployment_name, model_name, client_tool, total_tokens, cost_usd, status_code, prompt_preview FROM request_ledger WHERE timestamp >= ?",
+                    "SELECT principal_email, timestamp, resource_name, deployment_name, model_name, client_tool, uncached_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, total_tokens, cost_usd, status_code, prompt_preview FROM request_ledger WHERE timestamp >= ?",
                     (cutoff_iso,),
                 ).fetchall()
                 if int(r["status_code"]) < 400
@@ -820,6 +847,7 @@ class UnifiedLedgerAndTopologyEngine:
                     bk = (str(lr["model_name"]), str(lr["timestamp"])[:13])
                     topo_ext_credits[bk] = topo_ext_credits.get(bk, 0) + 1
 
+            topo_direct_dedup: dict[tuple[str, str, str], dict[str, int]] = {}
             for lr in raw_topo_ledger:
                 if str(lr["principal_email"]).endswith("@gateway-bridge.local"):
                     bk = (str(lr["model_name"]), str(lr["timestamp"])[:13])
@@ -839,7 +867,8 @@ class UnifiedLedgerAndTopologyEngine:
                 else:
                     p_kind = "builtin"
                 st = res_stats.setdefault(
-                    r_name, {"calls": 0, "tokens": 0, "cost_usd": 0.0, "paths": set(), "forwarded_direct": 0, "models": {}}
+                    r_name,
+                    {"calls": 0, "tokens": 0, "cost_usd": 0.0, "paths": set(), "models": {}},
                 )
                 st["calls"] += 1
                 st["tokens"] += int(lr["total_tokens"])
@@ -851,44 +880,68 @@ class UnifiedLedgerAndTopologyEngine:
                 ms["tokens"] += int(lr["total_tokens"])
                 ms["cost_usd"] += float(lr["cost_usd"])
                 if str(lr["prompt_preview"] or "").startswith("[Live ") or p_kind in ("litellm", "newapi"):
-                    st["forwarded_direct"] += 1
+                    dk = (r_name, str(lr["deployment_name"]), str(lr["timestamp"])[:13])
+                    dslot = topo_direct_dedup.setdefault(dk, {"reqs": 0, "prompt": 0, "cr": 0, "out": 0})
+                    dslot["reqs"] += 1
+                    dslot["prompt"] += int(lr["uncached_input_tokens"]) + int(lr["cache_read_tokens"]) + int(lr["cache_write_tokens"])
+                    dslot["cr"] += int(lr["cache_read_tokens"])
+                    dslot["out"] += int(lr["output_tokens"])
 
             for dr in conn.execute(
-                "SELECT bucket_id, resource_name, deployment_name, model_name, requests_count, prompt_tokens, cache_read_tokens, output_tokens, total_tokens FROM cloud_direct_metrics WHERE bucket_timestamp >= ?",
+                "SELECT bucket_id, bucket_timestamp, resource_name, deployment_name, model_name, requests_count, prompt_tokens, cache_read_tokens, output_tokens, total_tokens FROM cloud_direct_metrics WHERE bucket_timestamp >= ?",
                 (cutoff_iso,),
             ).fetchall():
                 r_name = str(dr["resource_name"])
                 st = res_stats.setdefault(
-                    r_name, {"calls": 0, "tokens": 0, "cost_usd": 0.0, "paths": set(), "forwarded_direct": 0, "models": {}}
+                    r_name,
+                    {"calls": 0, "tokens": 0, "cost_usd": 0.0, "paths": set(), "models": {}},
                 )
-                net_reqs = max(0, int(dr["requests_count"]) - st["forwarded_direct"])
-                st["forwarded_direct"] = max(0, st["forwarded_direct"] - int(dr["requests_count"]))
-                if net_reqs <= 0 and int(dr["total_tokens"]) <= 0:
+                dk = (r_name, str(dr["deployment_name"]), str(dr["bucket_timestamp"])[:13])
+                dslot = topo_direct_dedup.get(dk)
+                reqs_raw = int(dr["requests_count"])
+                p_raw = int(dr["prompt_tokens"])
+                cr_raw = int(dr["cache_read_tokens"])
+                out_raw = int(dr["output_tokens"])
+                if dslot:
+                    sr = min(reqs_raw, dslot["reqs"])
+                    sp = min(p_raw, dslot["prompt"])
+                    scr = min(cr_raw, dslot["cr"])
+                    so = min(out_raw, dslot["out"])
+                    reqs_raw -= sr
+                    p_raw -= sp
+                    cr_raw -= scr
+                    out_raw -= so
+                    dslot["reqs"] -= sr
+                    dslot["prompt"] -= sp
+                    dslot["cr"] -= scr
+                    dslot["out"] -= so
+                if reqs_raw <= 0 and p_raw <= 0 and out_raw <= 0:
                     continue
-                eff_net = max(1, net_reqs)
-                u_in = max(0, int(dr["prompt_tokens"]) - int(dr["cache_read_tokens"]))
+                eff_net = max(1, reqs_raw)
+                u_in = max(0, p_raw - cr_raw)
+                net_tot_tok = u_in + cr_raw + out_raw
                 d_tier, d_max_p = topo_tier_map.get(dr["bucket_id"], ("default", 0))
                 c_direct = self.telemetry.calculate_cost(
                     dr["model_name"],
                     {
                         "uncached_input_tokens": u_in,
-                        "cache_read_tokens": int(dr["cache_read_tokens"]),
+                        "cache_read_tokens": cr_raw,
                         "cache_write_tokens": 0,
-                        "output_tokens": int(dr["output_tokens"]),
+                        "output_tokens": out_raw,
                     },
                     service_tier=d_tier,
-                    avg_prompt_per_call=int(dr["prompt_tokens"]) / eff_net,
+                    avg_prompt_per_call=p_raw / eff_net,
                     max_prompt_per_call=d_max_p if d_max_p > 0 else None,
                     calls_count=eff_net,
                 )
                 st["calls"] += eff_net
-                st["tokens"] += int(dr["total_tokens"])
+                st["tokens"] += net_tot_tok
                 st["cost_usd"] += float(c_direct["cost_usd"])
                 st["paths"].add("direct")
                 m_key = str(dr["model_name"] or dr["deployment_name"])
                 ms = st["models"].setdefault(m_key, {"model_name": m_key, "calls": 0, "tokens": 0, "cost_usd": 0.0})
                 ms["calls"] += eff_net
-                ms["tokens"] += int(dr["total_tokens"])
+                ms["tokens"] += net_tot_tok
                 ms["cost_usd"] += float(c_direct["cost_usd"])
 
         foundry_targets = []

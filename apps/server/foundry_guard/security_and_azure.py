@@ -25,7 +25,10 @@ from .multi_account_and_consent import MultiAccountAndConsentEngine, fetch_imds_
 from .schemas import (
     DeploymentCreateRequest,
     GatewayBootstrapRequest,
+    GatewayRotateKeysRequest,
     GatewayTestInferenceRequest,
+    KeyHygieneApproveRequest,
+    PrincipalCreateRequest,
     ResourceAuthMigrationRequest,
     ResourceConnectivityProbeRequest,
     SecurityModeUpdateRequest,
@@ -121,6 +124,7 @@ class AzureFoundryControlEngine:
         self._token_lock = threading.Lock()
         self._sync_lock = threading.Lock()
         self._token_cache: dict[str, tuple[str, float]] = {}
+        self._kv_secret_cache: dict[str, tuple[str, float]] = {}
         self._az_status_cache: tuple[dict[str, Any], float] | None = None
         self._subs_cache: tuple[list[dict[str, Any]], float] | None = None
         self._last_sync_ts: float = 0.0
@@ -155,6 +159,7 @@ class AzureFoundryControlEngine:
             self._az_status_cache = None
             self._subs_cache = None
             self._token_cache.clear()
+            self._kv_secret_cache.clear()
         self._last_sync_ts = 0.0
 
     def get_bearer_token(
@@ -1671,6 +1676,7 @@ class AzureFoundryControlEngine:
                     f"/providers/Microsoft.CognitiveServices/accounts/{res_dict['name']}/regenerateKey?api-version=2023-05-01"
                 )
                 try:
+                    # Phase 1: Regenerate ONLY standby slot first so active traffic on prev_slot stays 100% live
                     r1 = httpx.post(
                         regen_url,
                         headers={"Authorization": f"Bearer {arm_tok}", "Content-Type": "application/json"},
@@ -1679,20 +1685,31 @@ class AzureFoundryControlEngine:
                     )
                     if r1.status_code == 200:
                         k_body = r1.json()
-                        raw_new = k_body.get("key2" if next_slot == "key2" else "key1", "")
+                        raw_new = str(k_body.get("key2" if next_slot == "key2" else "key1") or "")
                         if raw_new:
                             new_standby_masked = _mask_secret(raw_new)
-                        r2 = httpx.post(
-                            regen_url,
-                            headers={"Authorization": f"Bearer {arm_tok}", "Content-Type": "application/json"},
-                            json={"keyName": "Key1" if prev_slot == "key1" else "Key2"},
-                            timeout=20.0,
+                        chosen_dep, _ = self._resolve_probe_deployment(res_dict["name"], "")
+                        standby_probe = (
+                            self._execute_data_plane_probe(res_dict, chosen_dep, "api_key", raw_new, live_network=True)
+                            if raw_new
+                            else {"ok": False}
                         )
-                        if r2.status_code == 200:
-                            raw_ret = r2.json().get("key1" if prev_slot == "key1" else "key2", "")
-                            if raw_ret:
-                                retired_regenerated_masked = _mask_secret(raw_ret)
-                        execution_mode = "live_azure_arm_executed"
+                        # Phase 2: Invalidate retired prev_slot ONLY AFTER new standby slot passes live data-plane probe!
+                        if standby_probe.get("ok"):
+                            r2 = httpx.post(
+                                regen_url,
+                                headers={"Authorization": f"Bearer {arm_tok}", "Content-Type": "application/json"},
+                                json={"keyName": "Key1" if prev_slot == "key1" else "Key2"},
+                                timeout=20.0,
+                            )
+                            if r2.status_code == 200:
+                                raw_ret = str(r2.json().get("key1" if prev_slot == "key1" else "key2") or "")
+                                if raw_ret:
+                                    retired_regenerated_masked = _mask_secret(raw_ret)
+                            execution_mode = "live_azure_arm_executed"
+                        else:
+                            retired_regenerated_masked = res_dict["key1_masked"] if prev_slot == "key1" else res_dict["key2_masked"]
+                            execution_mode = "standby_rotated_prev_kept_grace"
                 except Exception:
                     execution_mode = "simulated_dry_run"
 
@@ -2818,7 +2835,12 @@ class AzureFoundryControlEngine:
             or (resources.get(scoped_deps[0]["resource_name"]) if scoped_deps else None)
             or {"name": "foundry-managed", "region": "eastus", "endpoint": "https://foundry-managed.cognitiveservices.azure.com", "disable_local_auth": 1}
         )
-        bridge_url = self._resolve_effective_bridge_url(req.target_type, req.fg_bridge_url)
+        raw_bg = req.fg_bridge_url.strip()
+        if raw_bg and not any(h in raw_bg for h in ("//host.docker.internal", "//127.0.0.1", "//localhost")):
+            raw_bg = validate_safe_outbound_url(raw_bg, "桥接地址")
+        elif raw_bg and any(ch in raw_bg for ch in ("\r", "\n", '"', "'", " ")):
+            raise ValueError("Invalid characters in fg_bridge_url")
+        bridge_url = self._resolve_effective_bridge_url(req.target_type, raw_bg)
 
         litellm_models_yaml_lines = ["model_list:"]
         for d_name in model_names:
@@ -2919,6 +2941,29 @@ class AzureFoundryControlEngine:
         res_name = str(res_dict.get("name") or "")
         slot = "key2" if res_dict.get("active_key_slot") == "key2" else "key1"
 
+        # Prefer Azure Key Vault Data-Plane Secret Read (15m TTL cache) when resource is Key-Vault-managed!
+        kv_name = str(res_dict.get("key_vault_name") or "").strip()
+        if res_dict.get("security_mode") == "key_vault" and kv_name and res_name:
+            kv_cache_key = f"{kv_name}:foundry-{res_name}-key"
+            now_m = time.monotonic()
+            with self._token_lock:
+                cached_kv = self._kv_secret_cache.get(kv_cache_key)
+                if cached_kv and cached_kv[1] > now_m:
+                    return cached_kv[0], ""
+            kv_tok, vault_suffix = self._get_resource_vault_token(res_dict)
+            if kv_tok:
+                try:
+                    with build_resilient_http_client(headers={"Authorization": f"Bearer {kv_tok}"}) as http:
+                        kvr = http.get(f"https://{kv_name}.{vault_suffix}/secrets/foundry-{res_name}-key?api-version=7.4")
+                        if kvr.status_code == 200:
+                            kv_val = str(kvr.json().get("value") or "").strip()
+                            if kv_val:
+                                with self._token_lock:
+                                    self._kv_secret_cache[kv_cache_key] = (kv_val, now_m + 900.0)
+                                return kv_val, ""
+                except Exception:
+                    pass
+
         arm_tok, arm_base = self._get_resource_arm_token(res_dict)
         last_err = ""
         if arm_tok:
@@ -2988,7 +3033,7 @@ class AzureFoundryControlEngine:
         val, _ = self._fetch_resource_static_key_with_diag(res_dict)
         return val
 
-    def sync_channels_to_gateway(self, node_id: str) -> dict[str, Any]:
+    def sync_channels_to_gateway(self, node_id: str, bridge_vk_override: str = "") -> dict[str, Any]:
         """Idempotently upserts discovered Foundry deployments into a live LiteLLM or NewAPI node (multi-account aware)."""
         with self.db.connect() as conn:
             node_row = conn.execute(
@@ -3017,8 +3062,12 @@ class AzureFoundryControlEngine:
         delivery_status = "skipped_no_admin_key"
         if admin_key:
             allowed_res_scope = [up_res_name] if up_res_name else ["*"]
-            bridge_vk = (
-                self.db.ensure_service_bridge_principal(alias_tag=node_id[:18], allowed_resources=allowed_res_scope)
+            bridge_vk = bridge_vk_override or (
+                self.db.ensure_service_bridge_principal(
+                    alias_tag=node_id[:18],
+                    allowed_resources=allowed_res_scope,
+                    owner_node_id=node_id,
+                )
                 if up_mode == "fg_bridge"
                 else ""
             )
@@ -3217,21 +3266,118 @@ class AzureFoundryControlEngine:
                     archived_ids.append(nid)
         return {"archived_count": len(archived_ids), "archived_node_ids": archived_ids, "archived_at": now_iso}
 
-    def delete_gateway_node(self, node_id: str) -> dict[str, Any]:
+    @staticmethod
+    def _upsert_env_kv(env_file: Path, updates: dict[str, str]) -> None:
+        lines: list[str] = []
+        if env_file.is_file():
+            lines = env_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+        remaining = dict(updates)
+        out_lines: list[str] = []
+        for ln in lines:
+            matched_k = None
+            for k in list(remaining.keys()):
+                if ln.startswith(f"{k}="):
+                    matched_k = k
+                    break
+            if matched_k is not None:
+                out_lines.append(f"{matched_k}={remaining.pop(matched_k)}")
+            else:
+                out_lines.append(ln)
+        for k, v in remaining.items():
+            out_lines.append(f"{k}={v}")
+        env_file.parent.mkdir(parents=True, exist_ok=True)
+        env_file.write_text("\n".join(out_lines).rstrip("\n") + "\n", encoding="utf-8")
+        try:
+            os.chmod(env_file, 0o600)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _docker_cmd_prefix() -> list[str]:
+        if not shutil.which("docker"):
+            return []
+        try:
+            if subprocess.run(["docker", "info"], capture_output=True, timeout=4, check=False).returncode != 0:
+                return ["sudo", "-n", "docker"]
+        except Exception:
+            return ["sudo", "-n", "docker"]
+        return ["docker"]
+
+    def delete_gateway_node(self, node_id: str, teardown_mode: str = "stop_containers") -> dict[str, Any]:
         with self.db.connect() as conn:
-            row = conn.execute("SELECT id, name FROM gateway_nodes WHERE id = ?", (node_id,)).fetchone()
+            row = conn.execute("SELECT * FROM gateway_nodes WHERE id = ?", (node_id,)).fetchone()
             if not row:
                 raise KeyError(f"Gateway node {node_id} not found")
+            node = dict(row)
+
+        teardown_detail = "db_only"
+        eff_mode = teardown_mode if teardown_mode in ("db_only", "stop_containers", "purge_volumes_and_secrets") else "stop_containers"
+        if (
+            eff_mode in ("stop_containers", "purge_volumes_and_secrets")
+            and node.get("target_type") == "local"
+            and self.mode != "twin"
+            and self.bootstrap_script.is_file()
+        ):
+            state_base = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
+            local_dir = state_base / f"gateway-{node['engine']}-{node['port']}"
+            script_mode = "purge" if eff_mode == "purge_volumes_and_secrets" else "teardown"
+            try:
+                proc = subprocess.run(
+                    [
+                        "bash",
+                        str(self.bootstrap_script),
+                        "--engine",
+                        str(node["engine"]),
+                        "--mode",
+                        script_mode,
+                        "--port",
+                        str(node["port"]),
+                        "--install-dir",
+                        str(local_dir),
+                        "--json-only",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                    check=False,
+                )
+                teardown_detail = f"{script_mode}:ok" if proc.returncode == 0 else f"{script_mode}:rc_{proc.returncode}"
+            except Exception as exc:
+                teardown_detail = f"{script_mode}:{exc.__class__.__name__}"
+
+        with self.db.connect() as conn:
+            bridge_ids = [
+                str(r["id"])
+                for r in conn.execute(
+                    "SELECT id FROM principals WHERE owner_node_id = ? OR email = ?",
+                    (node_id, f"{node_id[:18]}@gateway-bridge.local"),
+                ).fetchall()
+            ]
+            conn.execute(
+                "DELETE FROM principals WHERE owner_node_id = ? OR email = ?",
+                (node_id, f"{node_id[:18]}@gateway-bridge.local"),
+            )
             conn.execute("DELETE FROM gateway_node_credentials WHERE node_id = ?", (node_id,))
             conn.execute("DELETE FROM gateway_nodes WHERE id = ?", (node_id,))
-            bridge_email = f"{node_id[:18]}@gateway-bridge.local"
-            conn.execute("DELETE FROM principals WHERE email = ?", (bridge_email,))
+            if eff_mode == "purge_volumes_and_secrets":
+                conn.execute("DELETE FROM ingested_external_logs WHERE node_id = ?", (node_id,))
+
+        if bridge_ids:
+            sync_keys = dict(self.db.get_setting("codex_sync_keys") or {})
+            changed_sk = False
+            for bid in bridge_ids:
+                if bid in sync_keys:
+                    sync_keys.pop(bid, None)
+                    changed_sk = True
+            if changed_sk:
+                self.db.set_setting("codex_sync_keys", sync_keys)
+
         poll_map = dict(self.db.get_setting("gateway_poll_status") or {})
         if node_id in poll_map:
             poll_map.pop(node_id, None)
             self.db.set_setting("gateway_poll_status", poll_map)
-        self.db.log_business_event("gateway_node_deleted", entity_id=node_id)
-        return {"deleted": node_id}
+        self.db.log_business_event("gateway_node_deleted", entity_id=node_id, detail=teardown_detail)
+        return {"deleted": node_id, "teardown_mode": eff_mode, "teardown_detail": teardown_detail}
 
     def resolve_gateway_bound_models(self, upstream_resource_name: str = "") -> list[dict[str, Any]]:
         allowed_subs = self.db.get_effective_allowed_subscription_ids()
@@ -3269,12 +3415,15 @@ class AzureFoundryControlEngine:
             )
         return out
 
-    def get_gateway_credentials(self, node_id: str) -> dict[str, Any]:
+    def get_gateway_credentials(self, node_id: str, reveal_raw: bool = False) -> dict[str, Any]:
         with self.db.connect() as conn:
             row = conn.execute(
                 """
-                SELECT g.id, g.name, g.engine, g.target_type, g.port, g.endpoint, g.upstream_resource_name,
-                       COALESCE(c.admin_key, '') AS admin_key
+                SELECT g.id, g.name, g.engine, g.target_type, g.port, g.endpoint, g.upstream_resource_name, g.upstream_mode,
+                       COALESCE(c.admin_key, '') AS admin_key,
+                       COALESCE(c.client_key_enc, '') AS client_key_enc,
+                       COALESCE(c.client_key_masked, '') AS client_key_masked,
+                       COALESCE(c.keys_rotated_at, '') AS keys_rotated_at
                 FROM gateway_nodes g
                 LEFT JOIN gateway_node_credentials c ON g.id = c.node_id
                 WHERE g.id = ?
@@ -3284,24 +3433,50 @@ class AzureFoundryControlEngine:
             if not row:
                 raise KeyError(f"Gateway node {node_id} not found")
             node = dict(row)
+            bridge_row = conn.execute(
+                "SELECT virtual_key_masked FROM principals WHERE owner_node_id = ? OR email = ? LIMIT 1",
+                (node_id, f"{node_id[:18]}@gateway-bridge.local"),
+            ).fetchone()
 
+        bridge_key_masked = str(bridge_row["virtual_key_masked"]) if bridge_row else ""
         admin_key = self.db.decrypt_secret(str(node.get("admin_key") or ""))
+        client_key = self.db.decrypt_secret(str(node.get("client_key_enc") or "")) if node.get("client_key_enc") else ""
         newapi_root_pw = ""
-        newapi_client_key = ""
-        if node["target_type"] == "local":
-            state_base = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
-            cred_env = state_base / f"gateway-{node['engine']}-{node['port']}" / "gateway-credentials.env"
-            if cred_env.is_file():
-                for line in cred_env.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    if line.startswith("GATEWAY_ADMIN_KEY=") and not admin_key:
-                        admin_key = line.split("=", 1)[1].strip()
-                    elif line.startswith("NEWAPI_ROOT_PASSWORD="):
-                        newapi_root_pw = line.split("=", 1)[1].strip()
-                    elif line.startswith("NEWAPI_CLIENT_KEY="):
-                        newapi_client_key = line.split("=", 1)[1].strip()
+        state_base = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
+        local_dir = state_base / f"gateway-{node['engine']}-{node['port']}"
+        cred_env = local_dir / "gateway-credentials.env"
+
+        if node["target_type"] == "local" and cred_env.is_file():
+            for line in cred_env.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("GATEWAY_ADMIN_KEY=") and not admin_key:
+                    admin_key = line.split("=", 1)[1].strip()
+                elif line.startswith("NEWAPI_ROOT_PASSWORD="):
+                    newapi_root_pw = line.split("=", 1)[1].strip()
+                elif line.startswith("NEWAPI_CLIENT_KEY=") and not client_key and node["engine"] == "newapi":
+                    client_key = line.split("=", 1)[1].strip()
+                elif line.startswith("LITELLM_CLIENT_KEY=") and not client_key and node["engine"] == "litellm":
+                    client_key = line.split("=", 1)[1].strip()
 
         endpoint = str(node["endpoint"]).rstrip("/")
-        if node["engine"] == "newapi" and not newapi_client_key and admin_key:
+
+        # Auto-mint dedicated non-admin LiteLLM client virtual key so callers never share LITELLM_MASTER_KEY!
+        if node["engine"] == "litellm" and not client_key and admin_key and self.mode != "twin":
+            try:
+                with build_resilient_http_client(
+                    headers={"Authorization": f"Bearer {admin_key}", "Content-Type": "application/json"}
+                ) as http:
+                    kr = http.post(
+                        f"{endpoint}/key/generate",
+                        json={"key_alias": "fg-default-client", "user_id": "fg-gateway-client", "metadata": {"managed_by": "foundry-guard"}},
+                    )
+                    if kr.status_code == 200:
+                        minted_lk = str(kr.json().get("key") or "").strip()
+                        if minted_lk:
+                            client_key = minted_lk
+            except Exception:
+                pass
+
+        if node["engine"] == "newapi" and not client_key and admin_key and self.mode != "twin":
             hdrs = {"Authorization": f"Bearer {admin_key}", "New-Api-User": "1", "Content-Type": "application/json"}
             try:
                 with build_resilient_http_client(headers=hdrs) as http:
@@ -3321,21 +3496,16 @@ class AzureFoundryControlEngine:
                         for ti in t_items:
                             if isinstance(ti, dict) and ti.get("key"):
                                 rk = str(ti["key"]).strip()
-                                newapi_client_key = rk if rk.startswith("sk-") else f"sk-{rk}"
+                                client_key = rk if rk.startswith("sk-") else f"sk-{rk}"
                                 break
             except Exception:
                 pass
 
-        # Fallback for local Dockerized NewAPI (e.g. upgraded from v5.2.3 where /api/token/ requires web session):
-        # Directly query/mint a 48-hex-char client token in local NewAPI Postgres + flush Redis cache!
-        if node["engine"] == "newapi" and node["target_type"] == "local" and not newapi_client_key and self.mode != "twin":
-            state_base = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
-            local_dir = state_base / f"gateway-{node['engine']}-{node['port']}"
-            if (local_dir / "docker-compose.yml").is_file() and shutil.which("docker"):
-                dk_prefix = ["docker"]
+        # Fallback for local Dockerized NewAPI where /api/token/ requires web cookie:
+        if node["engine"] == "newapi" and node["target_type"] == "local" and not client_key and self.mode != "twin":
+            dk_prefix = self._docker_cmd_prefix()
+            if (local_dir / "docker-compose.yml").is_file() and dk_prefix:
                 try:
-                    if subprocess.run(["docker", "info"], capture_output=True, timeout=4, check=False).returncode != 0:
-                        dk_prefix = ["sudo", "-n", "docker"]
                     q_proc = subprocess.run(
                         [*dk_prefix, "compose", "exec", "-T", "postgres", "psql", "-U", "newapi", "-d", "newapi", "-t", "-A", "-c", "SELECT key FROM tokens WHERE user_id = 1 AND status = 1 ORDER BY id ASC LIMIT 1;"],
                         cwd=str(local_dir),
@@ -3371,51 +3541,76 @@ class AzureFoundryControlEngine:
                                 check=False,
                             )
                     if existing_tok:
-                        newapi_client_key = existing_tok if existing_tok.startswith("sk-") else f"sk-{existing_tok}"
-                        cred_env_f = local_dir / "gateway-credentials.env"
-                        try:
-                            cur_txt = cred_env_f.read_text(encoding="utf-8", errors="ignore") if cred_env_f.is_file() else ""
-                            if "NEWAPI_CLIENT_KEY=" not in cur_txt:
-                                cred_env_f.write_text(cur_txt.rstrip("\n") + f"\nNEWAPI_CLIENT_KEY={newapi_client_key}\n", encoding="utf-8")
-                                os.chmod(cred_env_f, 0o600)
-                        except OSError:
-                            pass
+                        client_key = existing_tok if existing_tok.startswith("sk-") else f"sk-{existing_tok}"
                 except Exception:
                     pass
 
-        inference_key = admin_key if node["engine"] == "litellm" else (newapi_client_key or admin_key)
+        if client_key and not node.get("client_key_enc"):
+            c_masked = _mask_secret(client_key)
+            with self.db.connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO gateway_node_credentials (node_id, admin_key, callback_url, client_key_enc, client_key_masked)
+                    VALUES (?, ?, '', ?, ?)
+                    ON CONFLICT(node_id) DO UPDATE SET
+                        client_key_enc = excluded.client_key_enc,
+                        client_key_masked = excluded.client_key_masked
+                    """,
+                    (node_id, self.db.encrypt_secret(admin_key) if admin_key else "", self.db.encrypt_secret(client_key), c_masked),
+                )
+            if node["target_type"] == "local" and local_dir.is_dir():
+                env_k = "NEWAPI_CLIENT_KEY" if node["engine"] == "newapi" else "LITELLM_CLIENT_KEY"
+                self._upsert_env_kv(cred_env, {env_k: client_key})
+
+        inference_key = client_key or admin_key
+        inference_key_masked = _mask_secret(inference_key) if inference_key else ""
+        admin_key_masked = _mask_secret(admin_key) if admin_key else ""
         bound = self.resolve_gateway_bound_models(str(node.get("upstream_resource_name") or ""))
         rec_model = next((m["deployment_name"] for m in bound if m["is_chat"]), bound[0]["deployment_name"] if bound else "gpt-5.4")
-        sample_curl = (
-            f"curl -sS {endpoint}/v1/chat/completions \\\n"
-            f'  -H "Authorization: Bearer {inference_key or "<GATEWAY_KEY>"}" \\\n'
-            '  -H "Content-Type: application/json" \\\n'
-            f'  -d \'{{"model":"{rec_model}","messages":[{{"role":"user","content":"Ping via {node["engine"].upper()}"}}]}}\''
-        )
+
+        def _fmt_curl(token_val: str) -> str:
+            return (
+                f"curl -sS {endpoint}/v1/chat/completions \\\n"
+                f'  -H "Authorization: Bearer {token_val or "<GATEWAY_KEY>"}" \\\n'
+                '  -H "Content-Type: application/json" \\\n'
+                f'  -d \'{{"model":"{rec_model}","messages":[{{"role":"user","content":"Ping via {node["engine"].upper()}"}}]}}\''
+            )
+
+        sample_curl_masked = _fmt_curl(inference_key_masked or "<GATEWAY_KEY>")
+        sample_curl_raw = _fmt_curl(inference_key or "<GATEWAY_KEY>")
 
         return {
             "node_id": node_id,
             "name": node["name"],
             "engine": node["engine"],
             "endpoint": endpoint,
-            "admin_key": admin_key,
-            "admin_key_masked": _mask_secret(admin_key) if admin_key else "",
-            "inference_api_key": inference_key,
+            "has_admin_key": bool(admin_key),
+            "has_inference_key": bool(inference_key),
+            "using_dedicated_client_key": bool(client_key and client_key != admin_key),
+            "admin_key": admin_key if reveal_raw else "",
+            "admin_key_masked": admin_key_masked,
+            "inference_api_key": inference_key if reveal_raw else "",
+            "inference_api_key_masked": inference_key_masked,
+            "bridge_key_masked": bridge_key_masked,
+            "keys_rotated_at": str(node.get("keys_rotated_at") or ""),
             "recommended_test_model": rec_model,
-            "sample_curl": sample_curl,
+            "sample_curl": sample_curl_raw if reveal_raw else sample_curl_masked,
+            "sample_curl_masked": sample_curl_masked,
             "newapi_root_username": "root" if node["engine"] == "newapi" else "",
-            "newapi_root_password": newapi_root_pw,
+            "has_newapi_root_password": bool(newapi_root_pw),
+            "newapi_root_password": newapi_root_pw if reveal_raw else "",
         }
 
     def test_gateway_inference(self, node_id: str, req: GatewayTestInferenceRequest) -> dict[str, Any]:
-        cred = self.get_gateway_credentials(node_id)
+        cred = self.get_gateway_credentials(node_id, reveal_raw=True)
         endpoint = str(cred["endpoint"]).rstrip("/")
         inf_key = str(cred.get("inference_api_key") or "")
+        inf_masked = str(cred.get("inference_api_key_masked") or "<GATEWAY_KEY>")
         chosen_model = req.model.strip() or str(cred["recommended_test_model"])
         prompt_text = req.prompt.strip() or "Reply with OK in one short sentence."
-        curl_cmd = (
+        curl_cmd_masked = (
             f"curl -sS {endpoint}/v1/chat/completions \\\n"
-            f'  -H "Authorization: Bearer {inf_key or "<GATEWAY_KEY>"}" \\\n'
+            f'  -H "Authorization: Bearer {inf_masked}" \\\n'
             '  -H "Content-Type: application/json" \\\n'
             f'  -d \'{{"model":"{chosen_model}","messages":[{{"role":"user","content":"Ping via {cred["engine"].upper()}"}}]}}\''
         )
@@ -3427,7 +3622,7 @@ class AzureFoundryControlEngine:
                 "model_tested": chosen_model,
                 "reply_preview": "",
                 "error_detail": "该网关尚未配置可用的调用密钥 (inference_api_key 为空)",
-                "curl_command": curl_cmd,
+                "curl_command": curl_cmd_masked,
             }
 
         t0 = time.perf_counter()
@@ -3454,7 +3649,7 @@ class AzureFoundryControlEngine:
                     "model_tested": chosen_model,
                     "reply_preview": reply_txt or "(200 OK)",
                     "error_detail": "",
-                    "curl_command": curl_cmd,
+                    "curl_command": curl_cmd_masked,
                 }
             return {
                 "ok": False,
@@ -3463,7 +3658,7 @@ class AzureFoundryControlEngine:
                 "model_tested": chosen_model,
                 "reply_preview": "",
                 "error_detail": f"HTTP {resp.status_code}: {resp.text[:180]}",
-                "curl_command": curl_cmd,
+                "curl_command": curl_cmd_masked,
             }
         except Exception as exc:
             lat_e = max(5, int((time.perf_counter() - t0) * 1000))
@@ -3474,8 +3669,564 @@ class AzureFoundryControlEngine:
                 "model_tested": chosen_model,
                 "reply_preview": "",
                 "error_detail": f"网关端口未就绪或连接被拒绝 ({exc.__class__.__name__})：请确认容器已启动而非预演模式",
-                "curl_command": curl_cmd,
+                "curl_command": curl_cmd_masked,
             }
+
+    def rotate_gateway_keys(self, node_id: str, req: GatewayRotateKeysRequest) -> dict[str, Any]:
+        """Atomically rotates Gateway Upstream Bridge Key, Client Inference Key, and/or Admin/Master Key."""
+        with self.db.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT g.*, COALESCE(c.admin_key, '') AS admin_key, COALESCE(c.client_key_enc, '') AS client_key_enc
+                FROM gateway_nodes g
+                LEFT JOIN gateway_node_credentials c ON g.id = c.node_id
+                WHERE g.id = ?
+                """,
+                (node_id,),
+            ).fetchone()
+            if not row:
+                raise KeyError(f"Gateway node {node_id} not found")
+            node = dict(row)
+
+        now_iso = utc_now_iso()
+        endpoint = str(node["endpoint"]).rstrip("/")
+        cur_admin = self.db.decrypt_secret(str(node.get("admin_key") or ""))
+        cur_client = self.db.decrypt_secret(str(node.get("client_key_enc") or "")) if node.get("client_key_enc") else ""
+        state_base = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
+        local_dir = state_base / f"gateway-{node['engine']}-{node['port']}"
+        cred_env = local_dir / "gateway-credentials.env"
+        rotated_layers: list[str] = []
+        env_updates: dict[str, str] = {}
+
+        # 1. Rotate Admin / Master Key first if requested
+        next_admin = cur_admin
+        if req.rotate_admin_key:
+            if node["target_type"] != "local" and self.mode != "twin":
+                raise ValueError("远端纳管网关 (SSH/URL) 不支持在控制面直接覆写底层容器 Master/Root Key，请仅轮换客户端与桥接密钥。")
+            next_admin = f"sk-fg-{secrets.token_hex(16)}"
+            env_updates["GATEWAY_ADMIN_KEY"] = next_admin
+            if node["target_type"] == "local" and self.mode != "twin" and (local_dir / "docker-compose.yml").is_file():
+                dk_prefix = self._docker_cmd_prefix()
+                if node["engine"] == "newapi" and dk_prefix:
+                    safe_tok = re.sub(r"[^a-zA-Z0-9_\-]", "", next_admin)
+                    sql_u = f"UPDATE users SET access_token = '{safe_tok}' WHERE id = 1;"
+                    subprocess.run(
+                        [*dk_prefix, "compose", "exec", "-T", "postgres", "psql", "-U", "newapi", "-d", "newapi", "-c", sql_u],
+                        cwd=str(local_dir),
+                        capture_output=True,
+                        timeout=8,
+                        check=False,
+                    )
+                    subprocess.run(
+                        [*dk_prefix, "compose", "exec", "-T", "redis", "redis-cli", "FLUSHDB"],
+                        cwd=str(local_dir),
+                        capture_output=True,
+                        timeout=4,
+                        check=False,
+                    )
+                elif node["engine"] == "litellm" and dk_prefix:
+                    self._upsert_env_kv(cred_env, {"GATEWAY_ADMIN_KEY": next_admin, "LITELLM_MASTER_KEY": next_admin})
+                    cfg_f = local_dir / "litellm_config.yaml"
+                    if cfg_f.is_file():
+                        txt_y = cfg_f.read_text(encoding="utf-8", errors="ignore")
+                        txt_y = re.sub(r'master_key:\s*".*?"', 'master_key: os.environ/LITELLM_MASTER_KEY', txt_y)
+                        cfg_f.write_text(txt_y, encoding="utf-8")
+                    subprocess.run([*dk_prefix, "compose", "up", "-d", "litellm"], cwd=str(local_dir), capture_output=True, timeout=30, check=False)
+                    with build_resilient_http_client() as wait_http:
+                        for _ in range(25):
+                            try:
+                                if wait_http.get(f"{endpoint}/health/liveliness").status_code == 200:
+                                    break
+                            except Exception:
+                                pass
+                            time.sleep(1.0)
+            with self.db.connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO gateway_node_credentials (node_id, admin_key, callback_url, keys_rotated_at)
+                    VALUES (?, ?, '', ?)
+                    ON CONFLICT(node_id) DO UPDATE SET admin_key = excluded.admin_key, keys_rotated_at = excluded.keys_rotated_at
+                    """,
+                    (node_id, self.db.encrypt_secret(next_admin), now_iso),
+                )
+            rotated_layers.append("admin_master_key")
+
+        # 2. Rotate Upstream FG Bridge Key (`fg-vk-bridge-*`) + re-push channels (pass bridge_vk_override to preserve grace slot!)
+        bridge_masked = ""
+        if req.rotate_bridge_key and str(node.get("upstream_mode") or "fg_bridge") == "fg_bridge":
+            up_res = str(node.get("upstream_resource_name") or "")
+            allowed_scope = [up_res] if up_res else ["*"]
+            new_bridge_vk = self.db.ensure_service_bridge_principal(
+                alias_tag=node_id[:18],
+                allowed_resources=allowed_scope,
+                owner_node_id=node_id,
+                grace_hours=req.grace_hours,
+            )
+            bridge_masked = _mask_secret(new_bridge_vk)
+            env_updates["FG_BRIDGE_VIRTUAL_KEY"] = new_bridge_vk
+            env_updates["AZURE_API_KEY"] = new_bridge_vk
+            try:
+                self.sync_channels_to_gateway(node_id, bridge_vk_override=new_bridge_vk)
+            except Exception:
+                pass
+            rotated_layers.append("fg_bridge_key")
+
+        # 3. Rotate Client Inference Key (`sk-...`)
+        next_client = cur_client
+        if req.rotate_client_key:
+            if node["engine"] == "litellm":
+                minted_lk = ""
+                if next_admin and self.mode != "twin":
+                    try:
+                        with build_resilient_http_client(
+                            headers={"Authorization": f"Bearer {next_admin}", "Content-Type": "application/json"}
+                        ) as http:
+                            if cur_client and cur_client != cur_admin:
+                                http.post(f"{endpoint}/key/delete", json={"keys": [cur_client]})
+                            kr = http.post(
+                                f"{endpoint}/key/generate",
+                                json={"key_alias": "fg-default-client", "user_id": "fg-gateway-client", "metadata": {"rotated_at": now_iso}},
+                            )
+                            if kr.status_code == 200:
+                                minted_lk = str(kr.json().get("key") or "").strip()
+                    except Exception:
+                        minted_lk = ""
+                next_client = minted_lk or (f"sk-litellm-{secrets.token_hex(16)}" if self.mode == "twin" else (cur_client or next_admin))
+                if minted_lk or self.mode == "twin":
+                    env_updates["LITELLM_CLIENT_KEY"] = next_client
+                    rotated_layers.append("client_inference_key")
+            else:
+                minted_raw = secrets.token_hex(24)
+                if node["target_type"] == "local" and self.mode != "twin" and (local_dir / "docker-compose.yml").is_file():
+                    dk_prefix = self._docker_cmd_prefix()
+                    if dk_prefix:
+                        rot_sql = (
+                            "DELETE FROM tokens WHERE name = 'foundry-guard-client'; "
+                            f"INSERT INTO tokens (user_id, key, status, name, created_time, accessed_time, expired_time, "
+                            f"remain_quota, unlimited_quota, used_quota, model_limits_enabled, model_limits, allow_ips, \"group\") "
+                            f"VALUES (1, '{minted_raw}', 1, 'foundry-guard-client', EXTRACT(EPOCH FROM NOW())::bigint, "
+                            f"EXTRACT(EPOCH FROM NOW())::bigint, -1, 50000000, true, 0, false, '', '', 'default');"
+                        )
+                        rp = subprocess.run(
+                            [*dk_prefix, "compose", "exec", "-T", "postgres", "psql", "-U", "newapi", "-d", "newapi", "-c", rot_sql],
+                            cwd=str(local_dir),
+                            capture_output=True,
+                            timeout=8,
+                            check=False,
+                        )
+                        if rp.returncode == 0:
+                            next_client = f"sk-{minted_raw}"
+                            env_updates["NEWAPI_CLIENT_KEY"] = next_client
+                            rotated_layers.append("client_inference_key")
+                        subprocess.run(
+                            [*dk_prefix, "compose", "exec", "-T", "redis", "redis-cli", "FLUSHDB"],
+                            cwd=str(local_dir),
+                            capture_output=True,
+                            timeout=4,
+                            check=False,
+                        )
+                elif self.mode == "twin":
+                    next_client = f"sk-{minted_raw}"
+                    env_updates["NEWAPI_CLIENT_KEY"] = next_client
+                    rotated_layers.append("client_inference_key")
+                elif next_admin:
+                    try:
+                        with build_resilient_http_client(
+                            headers={"Authorization": f"Bearer {next_admin}", "New-Api-User": "1", "Content-Type": "application/json"}
+                        ) as http:
+                            http.post(
+                                f"{endpoint}/api/token/",
+                                json={"name": f"fg-client-{now_iso[:10]}", "remain_quota": 50000000, "expired_time": -1, "unlimited_quota": True},
+                            )
+                            tr = http.get(f"{endpoint}/api/token/?p=0&size=10")
+                            if tr.status_code == 200:
+                                items = (tr.json().get("data") or {}).get("items") or []
+                                if items and isinstance(items[0], dict) and items[0].get("key"):
+                                    rk = str(items[0]["key"]).strip()
+                                    next_client = rk if rk.startswith("sk-") else f"sk-{rk}"
+                                    rotated_layers.append("client_inference_key")
+                    except Exception:
+                        pass
+
+        if node["target_type"] == "local" and env_updates and local_dir.is_dir():
+            self._upsert_env_kv(cred_env, env_updates)
+
+        c_masked = _mask_secret(next_client) if next_client else ""
+        a_masked = _mask_secret(next_admin) if next_admin else ""
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO gateway_node_credentials (
+                    node_id, admin_key, callback_url, client_key_enc, client_key_masked, keys_rotated_at
+                ) VALUES (?, ?, '', ?, ?, ?)
+                ON CONFLICT(node_id) DO UPDATE SET
+                    admin_key = excluded.admin_key,
+                    client_key_enc = excluded.client_key_enc,
+                    client_key_masked = excluded.client_key_masked,
+                    keys_rotated_at = excluded.keys_rotated_at
+                """,
+                (
+                    node_id,
+                    self.db.encrypt_secret(next_admin) if next_admin else "",
+                    self.db.encrypt_secret(next_client) if next_client else "",
+                    c_masked,
+                    now_iso,
+                ),
+            )
+        self.db.log_business_event("gateway_keys_rotated", entity_id=node_id, detail=",".join(rotated_layers))
+        return {
+            "node_id": node_id,
+            "engine": node["engine"],
+            "rotated_layers": rotated_layers,
+            "grace_hours": req.grace_hours,
+            "admin_key_masked": a_masked,
+            "inference_api_key_masked": c_masked or a_masked,
+            "bridge_key_masked": bridge_masked,
+            "rotated_at": now_iso,
+        }
+
+    def issue_gateway_client_subkey(self, req: PrincipalCreateRequest) -> dict[str, str]:
+        """Issues a person-attributed sub-key directly on LiteLLM or NewAPI (`fg:<email>`) for end-to-end caller tracking."""
+        engine = req.target_channel
+        with self.db.connect() as conn:
+            if req.bound_gateway_node_id:
+                row = conn.execute("SELECT * FROM gateway_nodes WHERE id = ?", (req.bound_gateway_node_id,)).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM gateway_nodes WHERE engine = ? AND COALESCE(archived_at, '') = '' AND action NOT IN ('dry_run_prepared', 'provision_failed') ORDER BY last_checked_at DESC LIMIT 1",
+                    (engine,),
+                ).fetchone()
+            node = dict(row) if row else None
+
+        safe_email = re.sub(r"[^a-zA-Z0-9_.@+\-]", "", req.email.strip())
+        alias_name = f"fg:{safe_email}"
+        node_id = str(node["id"]) if node else f"pending-{engine}"
+        endpoint = str(node["endpoint"]).rstrip("/") if node else (f"http://127.0.0.1:{4000 if engine == 'litellm' else 3000}")
+        raw_gw_key = ""
+        gw_tok_id = alias_name
+
+        if self.mode != "twin":
+            if not node or node.get("action") in ("dry_run_prepared", "provision_failed", "provisioning_async"):
+                raise ValueError(f"当前没有在线就绪的 {engine.upper()} 网关节点，请先在「LiteLLM / NewAPI 代理」完成部署后再签发网关子密钥。")
+            cred = self.get_gateway_credentials(node_id, reveal_raw=True)
+            adm = str(cred.get("admin_key") or "")
+            if engine == "litellm":
+                if not adm:
+                    raise ValueError("该 LiteLLM 节点缺少 Master Key，无法签发客户端子密钥。")
+                try:
+                    with build_resilient_http_client(
+                        headers={"Authorization": f"Bearer {adm}", "Content-Type": "application/json"}
+                    ) as http:
+                        payload: dict[str, Any] = {
+                            "key_alias": alias_name,
+                            "user_id": safe_email,
+                            "max_budget": req.monthly_budget_usd,
+                            "rpm_limit": req.rpm_limit,
+                            "tpm_limit": req.tpm_limit,
+                            "metadata": {"principal_email": safe_email, "team": req.team, "managed_by": "foundry-guard"},
+                        }
+                        if "*" not in req.allowed_models and req.allowed_models:
+                            payload["models"] = req.allowed_models
+                        kr = http.post(f"{endpoint}/key/generate", json=payload)
+                        if kr.status_code == 200:
+                            raw_gw_key = str(kr.json().get("key") or "").strip()
+                            if raw_gw_key:
+                                gw_tok_id = self.db.encrypt_secret(raw_gw_key)
+                except Exception:
+                    raw_gw_key = ""
+                if not raw_gw_key:
+                    raise ValueError(f"连接 LiteLLM ({endpoint}) 签发子密钥失败，请确认网关容器在线且数据库已就绪。")
+            elif engine == "newapi":
+                minted_hex = secrets.token_hex(24)
+                state_base = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
+                local_dir = state_base / f"gateway-newapi-{node['port']}"
+                dk_prefix = self._docker_cmd_prefix()
+                models_csv = "" if "*" in req.allowed_models else ",".join(re.sub(r"[^a-zA-Z0-9_.\-]", "", m) for m in req.allowed_models)
+                quota_units = max(500000, int(req.monthly_budget_usd * 500000))
+                if node.get("target_type") == "local" and (local_dir / "docker-compose.yml").is_file() and dk_prefix:
+                    ins_sql = (
+                        f"DELETE FROM tokens WHERE name = '{alias_name}'; "
+                        f"INSERT INTO tokens (user_id, key, status, name, created_time, accessed_time, expired_time, "
+                        f"remain_quota, unlimited_quota, used_quota, model_limits_enabled, model_limits, allow_ips, \"group\") "
+                        f"VALUES (1, '{minted_hex}', 1, '{alias_name}', EXTRACT(EPOCH FROM NOW())::bigint, "
+                        f"EXTRACT(EPOCH FROM NOW())::bigint, -1, {quota_units}, false, 0, {'true' if models_csv else 'false'}, '{models_csv}', '', 'default');"
+                    )
+                    ins_p = subprocess.run(
+                        [*dk_prefix, "compose", "exec", "-T", "postgres", "psql", "-U", "newapi", "-d", "newapi", "-c", ins_sql],
+                        cwd=str(local_dir),
+                        capture_output=True,
+                        timeout=8,
+                        check=False,
+                    )
+                    if ins_p.returncode == 0:
+                        raw_gw_key = f"sk-{minted_hex}"
+                        gw_tok_id = alias_name
+                        subprocess.run(
+                            [*dk_prefix, "compose", "exec", "-T", "redis", "redis-cli", "FLUSHDB"],
+                            cwd=str(local_dir),
+                            capture_output=True,
+                            timeout=4,
+                            check=False,
+                        )
+                elif adm:
+                    try:
+                        with build_resilient_http_client(
+                            headers={"Authorization": f"Bearer {adm}", "New-Api-User": "1", "Content-Type": "application/json"}
+                        ) as http:
+                            pr = http.post(
+                                f"{endpoint}/api/token/",
+                                json={
+                                    "name": alias_name,
+                                    "remain_quota": quota_units,
+                                    "expired_time": -1,
+                                    "unlimited_quota": False,
+                                    "model_limits_enabled": bool(models_csv),
+                                    "model_limits": models_csv,
+                                },
+                            )
+                            if pr.status_code == 200:
+                                tr = http.get(f"{endpoint}/api/token/?p=0&size=20")
+                                if tr.status_code == 200:
+                                    t_data = tr.json().get("data")
+                                    items = t_data.get("items", []) if isinstance(t_data, dict) else (t_data if isinstance(t_data, list) else [])
+                                    for ti in items:
+                                        if isinstance(ti, dict) and ti.get("name") == alias_name and ti.get("key"):
+                                            rk = str(ti["key"]).strip()
+                                            raw_gw_key = rk if rk.startswith("sk-") else f"sk-{rk}"
+                                            gw_tok_id = str(ti.get("id") or alias_name)
+                                            break
+                    except Exception:
+                        raw_gw_key = ""
+                if not raw_gw_key:
+                    raise ValueError(f"在 NewAPI ({endpoint}) 写入子令牌失败，请确认 NewAPI 容器在线运行。")
+        else:
+            raw_gw_key = f"sk-{secrets.token_hex(24)}" if engine == "newapi" else f"sk-litellm-{secrets.token_hex(16)}"
+            if engine == "litellm":
+                gw_tok_id = self.db.encrypt_secret(raw_gw_key)
+
+        return {
+            "gateway_node_id": node_id,
+            "gateway_endpoint": endpoint,
+            "gateway_token_id": gw_tok_id,
+            "raw_gateway_key": raw_gw_key,
+            "gateway_key_masked": _mask_secret(raw_gw_key),
+        }
+
+    def sync_gateway_client_subkey_state(self, principal_row: dict[str, Any]) -> None:
+        """Propagates freeze/unfreeze & model/budget updates directly to LiteLLM or NewAPI so frozen keys immediately stop working!"""
+        t_chan = str(principal_row.get("target_channel") or "builtin")
+        node_id = str(principal_row.get("bound_gateway_node_id") or "")
+        if t_chan not in ("litellm", "newapi") or not node_id or self.mode == "twin":
+            return
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT * FROM gateway_nodes WHERE id = ?", (node_id,)).fetchone()
+            node = dict(row) if row else None
+        if not node:
+            return
+        safe_email = re.sub(r"[^a-zA-Z0-9_.@+\-]", "", str(principal_row.get("email") or "").strip())
+        alias_name = f"fg:{safe_email}"
+        is_frozen = str(principal_row.get("status") or "active") != "active"
+        allowed_models = json.loads(str(principal_row.get("allowed_models_json") or '["*"]'))
+        try:
+            cred = self.get_gateway_credentials(node_id, reveal_raw=True)
+            adm = str(cred.get("admin_key") or "")
+            endpoint = str(node["endpoint"]).rstrip("/")
+            raw_tid = str(principal_row.get("gateway_token_id") or "")
+            dec_tok = self.db.decrypt_secret(raw_tid) if raw_tid else ""
+            if t_chan == "litellm" and adm:
+                with build_resilient_http_client(
+                    headers={"Authorization": f"Bearer {adm}", "Content-Type": "application/json"}
+                ) as http:
+                    if dec_tok and not dec_tok.startswith("fg:"):
+                        http.post(f"{endpoint}/key/{'block' if is_frozen else 'unblock'}", json={"key": dec_tok})
+                        if not is_frozen:
+                            upd: dict[str, Any] = {
+                                "key": dec_tok,
+                                "rpm_limit": int(principal_row.get("rpm_limit") or 60),
+                                "tpm_limit": int(principal_row.get("tpm_limit") or 100000),
+                                "max_budget": float(principal_row.get("monthly_budget_usd") or 500.0),
+                                "models": [] if "*" in allowed_models else allowed_models,
+                            }
+                            http.post(f"{endpoint}/key/update", json=upd)
+            elif t_chan == "newapi" and node.get("target_type") == "local":
+                state_base = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
+                local_dir = state_base / f"gateway-newapi-{node['port']}"
+                dk_prefix = self._docker_cmd_prefix()
+                if (local_dir / "docker-compose.yml").is_file() and dk_prefix:
+                    models_csv = "" if "*" in allowed_models else ",".join(re.sub(r"[^a-zA-Z0-9_.\-]", "", m) for m in allowed_models)
+                    st_int = 2 if is_frozen else 1
+                    upd_sql = (
+                        f"UPDATE tokens SET status = {st_int}, model_limits_enabled = {'true' if models_csv else 'false'}, "
+                        f"model_limits = '{models_csv}' WHERE name = '{alias_name}';"
+                    )
+                    subprocess.run(
+                        [*dk_prefix, "compose", "exec", "-T", "postgres", "psql", "-U", "newapi", "-d", "newapi", "-c", upd_sql],
+                        cwd=str(local_dir),
+                        capture_output=True,
+                        timeout=6,
+                        check=False,
+                    )
+                    subprocess.run(
+                        [*dk_prefix, "compose", "exec", "-T", "redis", "redis-cli", "FLUSHDB"],
+                        cwd=str(local_dir),
+                        capture_output=True,
+                        timeout=4,
+                        check=False,
+                    )
+        except Exception:
+            pass
+
+    def revoke_gateway_client_subkey(self, target_channel: str, node_id: str, token_id: str, email: str) -> None:
+        if target_channel not in ("litellm", "newapi") or not node_id or self.mode == "twin":
+            return
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT * FROM gateway_nodes WHERE id = ?", (node_id,)).fetchone()
+            node = dict(row) if row else None
+        if not node:
+            return
+        safe_email = re.sub(r"[^a-zA-Z0-9_.@+\-]", "", email.strip())
+        alias_name = f"fg:{safe_email}"
+        dec_tok = self.db.decrypt_secret(token_id) if token_id else ""
+        try:
+            cred = self.get_gateway_credentials(node_id, reveal_raw=True)
+            adm = str(cred.get("admin_key") or "")
+            endpoint = str(node["endpoint"]).rstrip("/")
+            if target_channel == "litellm" and adm:
+                with build_resilient_http_client(
+                    headers={"Authorization": f"Bearer {adm}", "Content-Type": "application/json"}
+                ) as http:
+                    if dec_tok and not dec_tok.startswith("fg:"):
+                        http.post(f"{endpoint}/key/delete", json={"keys": [dec_tok]})
+                    else:
+                        http.post(f"{endpoint}/key/delete", json={"key_aliases": [alias_name]})
+            elif target_channel == "newapi" and node.get("target_type") == "local":
+                state_base = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
+                local_dir = state_base / f"gateway-newapi-{node['port']}"
+                dk_prefix = self._docker_cmd_prefix()
+                if (local_dir / "docker-compose.yml").is_file() and dk_prefix:
+                    subprocess.run(
+                        [*dk_prefix, "compose", "exec", "-T", "postgres", "psql", "-U", "newapi", "-d", "newapi", "-c", f"DELETE FROM tokens WHERE name = '{alias_name}';"],
+                        cwd=str(local_dir),
+                        capture_output=True,
+                        timeout=6,
+                        check=False,
+                    )
+                    subprocess.run(
+                        [*dk_prefix, "compose", "exec", "-T", "redis", "redis-cli", "FLUSHDB"],
+                        cwd=str(local_dir),
+                        capture_output=True,
+                        timeout=4,
+                        check=False,
+                    )
+        except Exception:
+            pass
+
+    def get_key_hygiene_audit(self) -> dict[str, Any]:
+        """Automatically scans 3-layer key posture & >=14d unused test artifacts so admins only review & click Approve."""
+        allowed_subs = self.db.get_effective_allowed_subscription_ids()
+        with self.db.connect() as conn:
+            all_res = [
+                dict(r)
+                for r in conn.execute("SELECT id, name, region, subscription_id, security_mode, disable_local_auth FROM foundry_resources").fetchall()
+                if allowed_subs is None or r["subscription_id"] in allowed_subs
+            ]
+            call_counts = {
+                r["principal_email"]: int(r["cnt"])
+                for r in conn.execute("SELECT principal_email, COUNT(*) AS cnt FROM request_ledger GROUP BY principal_email").fetchall()
+            }
+            active_gw_ids = {
+                str(r["id"])
+                for r in conn.execute("SELECT id FROM gateway_nodes WHERE COALESCE(archived_at, '') = ''").fetchall()
+            }
+            all_principals = [dict(r) for r in conn.execute("SELECT * FROM principals").fetchall()]
+            stale_gws = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, name, engine, action FROM gateway_nodes WHERE COALESCE(archived_at, '') = '' AND action IN ('dry_run_prepared', 'provision_failed')"
+                ).fetchall()
+            ]
+
+        static_key_resources = [r for r in all_res if int(r.get("disable_local_auth") or 0) == 0]
+        zero_call_test_keys = []
+        orphan_bridge_keys = []
+        seed_emails = {"admin@local.foundry", "alice@contoso.com", "bob@contoso.com", "rag-worker@contoso.com"}
+        stale_cutoff = (datetime.now(timezone.utc) - timedelta(days=14)).replace(microsecond=0).isoformat()
+        for p in all_principals:
+            if str(p["email"]).startswith("local-harden@"):
+                continue
+            is_bridge = int(p.get("is_system_bridge") or 0) == 1 or str(p["email"]).endswith("@gateway-bridge.local")
+            if is_bridge:
+                owner_nid = str(p.get("owner_node_id") or "")
+                legacy_match = any(gid[:18] == str(p["email"]).split("@")[0] for gid in active_gw_ids)
+                if (owner_nid and owner_nid not in active_gw_ids) or (not owner_nid and not legacy_match):
+                    orphan_bridge_keys.append({"id": p["id"], "email": p["email"], "masked": p["virtual_key_masked"]})
+            else:
+                calls = call_counts.get(p["email"], 0)
+                if p["id"] != "usr-admin-live" and calls == 0 and str(p["created_at"]) <= stale_cutoff and p["email"] not in seed_emails:
+                    zero_call_test_keys.append(
+                        {
+                            "id": p["id"],
+                            "email": p["email"],
+                            "status": p["status"],
+                            "target_channel": p.get("target_channel") or "builtin",
+                            "masked": p.get("gateway_key_masked") or p["virtual_key_masked"],
+                        }
+                    )
+
+        cleanable_total = len(zero_call_test_keys) + len(orphan_bridge_keys) + len(stale_gws)
+        return {
+            "cleanable_total": cleanable_total,
+            "foundry_static_key_open_count": len(static_key_resources),
+            "foundry_static_key_resources": [{"id": r["id"], "name": r["name"], "region": r["region"]} for r in static_key_resources],
+            "zero_call_or_frozen_keys": zero_call_test_keys,
+            "orphan_bridge_keys": orphan_bridge_keys,
+            "stale_test_gateways": stale_gws,
+        }
+
+    def approve_key_hygiene(self, req: KeyHygieneApproveRequest) -> dict[str, Any]:
+        swept_keys = 0
+        swept_bridges = 0
+        archived_gws = 0
+        # 1. Archive stale test/dry-run gateways FIRST so any newly orphaned bridges are caught in step 3!
+        audit_initial = self.get_key_hygiene_audit()
+        if req.archive_dry_run_gateways:
+            for g_item in audit_initial["stale_test_gateways"]:
+                try:
+                    self.archive_gateway_node(g_item["id"], archived=True)
+                    archived_gws += 1
+                except Exception:
+                    pass
+        audit_after_gw = self.get_key_hygiene_audit()
+        if req.sweep_zero_call_test_keys:
+            for item in audit_after_gw["zero_call_or_frozen_keys"]:
+                try:
+                    deleted_info = self.db.delete_principal(item["id"])
+                    self.revoke_gateway_client_subkey(
+                        str(deleted_info.get("target_channel") or "builtin"),
+                        str(deleted_info.get("bound_gateway_node_id") or ""),
+                        str(deleted_info.get("gateway_token_id") or ""),
+                        str(deleted_info.get("email") or ""),
+                    )
+                    swept_keys += 1
+                except Exception:
+                    pass
+        if req.sweep_orphan_bridge_keys:
+            for b_item in audit_after_gw["orphan_bridge_keys"]:
+                try:
+                    self.db.delete_principal(b_item["id"])
+                    swept_bridges += 1
+                except Exception:
+                    pass
+        self.db.log_business_event(
+            "key_hygiene_approved",
+            detail=f"keys={swept_keys},bridges={swept_bridges},gateways={archived_gws}",
+        )
+        return {
+            "swept_test_keys": swept_keys,
+            "swept_orphan_bridges": swept_bridges,
+            "archived_stale_gateways": archived_gws,
+            "post_audit": self.get_key_hygiene_audit(),
+        }
 
     @staticmethod
     def _parse_trailing_json_report(raw_stdout: str) -> dict[str, Any]:
@@ -3496,7 +4247,12 @@ class AzureFoundryControlEngine:
         now_iso = utc_now_iso()
         cb_clean = validate_safe_outbound_url(req.callback_base_url, "回调地址") if req.callback_base_url.strip() else ""
         cb_url = f"{cb_clean.rstrip('/')}/api/v1/telemetry/litellm-webhook" if cb_clean else ""
-        eff_bridge_url = self._resolve_effective_bridge_url(req.target_type, req.fg_bridge_url)
+        raw_bg_boot = req.fg_bridge_url.strip()
+        if raw_bg_boot and not any(h in raw_bg_boot for h in ("//host.docker.internal", "//127.0.0.1", "//localhost")):
+            raw_bg_boot = validate_safe_outbound_url(raw_bg_boot, "桥接地址")
+        elif raw_bg_boot and any(ch in raw_bg_boot for ch in ("\r", "\n", '"', "'", " ")):
+            raise ValueError("Invalid characters in fg_bridge_url")
+        eff_bridge_url = self._resolve_effective_bridge_url(req.target_type, raw_bg_boot)
 
         # 1. Resolve deterministic target identity FIRST so existing Admin Keys are 100% reused idempotently!
         endpoint_clean = ""
@@ -3597,7 +4353,11 @@ class AzureFoundryControlEngine:
         else:
             allowed_scope = [req.upstream_resource_name] if req.upstream_resource_name else ["*"]
             bridge_vk = (
-                self.db.ensure_service_bridge_principal(alias_tag=node_id[:18], allowed_resources=allowed_scope)
+                self.db.ensure_service_bridge_principal(
+                    alias_tag=node_id[:18],
+                    allowed_resources=allowed_scope,
+                    owner_node_id=node_id,
+                )
                 if (req.wire_foundry_channels and not req.dry_run and req.upstream_mode == "fg_bridge")
                 else ""
             )
@@ -3781,7 +4541,7 @@ class AzureFoundryControlEngine:
                         pushed_ok = False
                         if req.wire_foundry_channels and effective_admin_key:
                             for _ in range(8):
-                                sr = self.sync_channels_to_gateway(node_id)
+                                sr = self.sync_channels_to_gateway(node_id, bridge_vk_override=bridge_vk)
                                 if int(sr.get("pushed_models") or 0) > 0:
                                     pushed_ok = True
                                     break
@@ -3817,6 +4577,7 @@ class AzureFoundryControlEngine:
                 }
                 if generated_admin_key:
                     out_async["generated_admin_key"] = generated_admin_key
+                    out_async["generated_admin_key_masked"] = _mask_secret(generated_admin_key)
                 return out_async
 
             try:
@@ -3898,7 +4659,7 @@ class AzureFoundryControlEngine:
 
         channel_sync_res: dict[str, Any] | None = None
         if req.wire_foundry_channels and not req.dry_run and effective_admin_key:
-            channel_sync_res = self.sync_channels_to_gateway(node_id)
+            channel_sync_res = self.sync_channels_to_gateway(node_id, bridge_vk_override=bridge_vk)
 
         self.db.log_business_event("gateway_node_bootstrapped", entity_id=node_id, detail=f"{req.engine}:{req.upstream_mode}")
         out_res: dict[str, Any] = {
@@ -3913,4 +4674,5 @@ class AzureFoundryControlEngine:
         }
         if generated_admin_key:
             out_res["generated_admin_key"] = generated_admin_key
+            out_res["generated_admin_key_masked"] = _mask_secret(generated_admin_key)
         return out_res

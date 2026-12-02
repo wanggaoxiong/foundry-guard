@@ -4,8 +4,11 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import logging
 import os
+from pathlib import Path
 import platform
 import re
+import shutil
+import subprocess
 import threading
 import time
 from typing import Any
@@ -353,13 +356,18 @@ class OmniTelemetryCollector:
                 }
 
             meta = item.get("metadata") or (item.get("litellm_params") or {}).get("metadata") or {}
-            email = str(
-                item.get("user")
-                or meta.get("user_api_key_user_email")
-                or meta.get("user_api_key_alias")
-                or "litellm-caller@gateway"
-            )
-            team = str(item.get("team_id") or meta.get("user_api_key_team_alias") or "LiteLLM Gateway")
+            raw_litellm_user = str(item.get("user") or meta.get("user_api_key_user_email") or meta.get("principal_email") or "")
+            raw_litellm_alias = str(meta.get("user_api_key_alias") or "")
+            mapped_p = self.db.resolve_principal_from_gateway_log(raw_litellm_user, raw_litellm_alias)
+            if mapped_p:
+                email, team = mapped_p
+            else:
+                email = str(
+                    raw_litellm_user
+                    or raw_litellm_alias
+                    or "litellm-caller@gateway"
+                )
+                team = str(item.get("team_id") or meta.get("user_api_key_team_alias") or "LiteLLM Gateway")
             client_ip = str(meta.get("requester_ip_address") or item.get("requester_ip_address") or "10.0.0.1")
             dep_name = str(item.get("model") or item.get("model_group") or "gpt-5.4").replace("azure/", "").replace("openai/", "")
             model_name = dep_lookup[dep_name][2] if dep_name in dep_lookup else dep_name
@@ -544,8 +552,16 @@ class OmniTelemetryCollector:
                     hit_existing = True
                     continue
 
-            username = str(item.get("username") or item.get("token_name") or "newapi-user")
-            email = username if "@" in username else f"{username}@newapi.gateway"
+            raw_uname = str(item.get("username") or "")
+            raw_tname = str(item.get("token_name") or "")
+            mapped_np = self.db.resolve_principal_from_gateway_log(raw_uname, raw_tname)
+            if mapped_np:
+                email, mapped_team = mapped_np
+                team_label = f"{mapped_team} · NewAPI"
+            else:
+                username = raw_tname or raw_uname or "newapi-user"
+                email = username if "@" in username else f"{username}@newapi.gateway"
+                team_label = f"NewAPI ({item.get('channel_name') or item.get('channel') or 'Channel'})"
             ip_addr = str(item.get("ip") or "10.0.0.2")
             model_name = str(item.get("model_name") or "gpt-5.4")
             prompt_toks = int(item.get("prompt_tokens") or 0)
@@ -577,7 +593,7 @@ class OmniTelemetryCollector:
 
             rec = self.telemetry.record_invocation(
                 principal_email=email,
-                team=f"NewAPI ({item.get('channel_name') or item.get('channel') or 'Channel'})",
+                team=team_label,
                 client_ip=ip_addr,
                 geo_location=None,
                 user_agent="newapi-gateway",
@@ -680,6 +696,52 @@ class OmniTelemetryCollector:
         ):
             supervisor = os.environ.get("FG_SUPERVISOR_MODE", "linux_systemd_service")
 
+        # Host VM Memory, Swap, Disk, SQLite Size & Docker IMDS Isolation Telemetry (Zero-Config Auto-Sensing)
+        mem_total_mb = 0
+        mem_avail_mb = 0
+        swap_total_mb = 0
+        try:
+            if os.path.exists("/proc/meminfo"):
+                for ln in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if ln.startswith("MemTotal:"):
+                        mem_total_mb = int(ln.split()[1]) // 1024
+                    elif ln.startswith("MemAvailable:"):
+                        mem_avail_mb = int(ln.split()[1]) // 1024
+                    elif ln.startswith("SwapTotal:"):
+                        swap_total_mb = int(ln.split()[1]) // 1024
+        except Exception:
+            pass
+
+        disk_free_gb = 0.0
+        disk_used_pct = 0.0
+        db_size_mb = 0.0
+        try:
+            target_p = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else Path.cwd()
+            du = shutil.disk_usage(str(target_p))
+            disk_free_gb = round(du.free / (1024 ** 3), 1)
+            disk_used_pct = round((du.used / max(1, du.total)) * 100.0, 1)
+            if self.db.db_path != ":memory:" and Path(self.db.db_path).exists():
+                db_bytes = sum(
+                    Path(f"{self.db.db_path}{sfx}").stat().st_size
+                    for sfx in ("", "-wal", "-shm")
+                    if Path(f"{self.db.db_path}{sfx}").exists()
+                )
+                db_size_mb = round(db_bytes / (1024 ** 2), 2)
+        except Exception:
+            pass
+
+        imds_docker_isolated = sys_name != "Linux"
+        if sys_name == "Linux":
+            marker_f = Path("/run/foundry-guard-imds-shield")
+            if marker_f.exists():
+                imds_docker_isolated = True
+            elif shutil.which("iptables"):
+                try:
+                    ip_p = subprocess.run(["iptables", "-S", "DOCKER-USER"], capture_output=True, text=True, timeout=2, check=False)
+                    imds_docker_isolated = "169.254.169.254" in (ip_p.stdout or "")
+                except Exception:
+                    imds_docker_isolated = False
+
         return {
             "pid": os.getpid(),
             "os": sys_name.lower(),
@@ -693,6 +755,15 @@ class OmniTelemetryCollector:
             "last_azure_monitor_sync_at": self.last_monitor_sync_iso,
             "last_external_gateway_poll_at": self.last_gateway_poll_iso,
             "last_collector_note": self.last_collector_note,
+            "host_health": {
+                "mem_total_mb": mem_total_mb,
+                "mem_avail_mb": mem_avail_mb,
+                "swap_total_mb": swap_total_mb,
+                "disk_free_gb": disk_free_gb,
+                "disk_used_pct": disk_used_pct,
+                "sqlite_size_mb": db_size_mb,
+                "imds_docker_isolated": imds_docker_isolated,
+            },
             "service_commands": {
                 "install_autostart": "./service-ctl.sh install --host 0.0.0.0 --port 8787",
                 "status": "./service-ctl.sh status",

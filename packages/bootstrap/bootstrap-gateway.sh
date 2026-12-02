@@ -31,7 +31,7 @@ Usage:
 
 Options:
   --engine <litellm|newapi>       Gateway engine to inspect/deploy (default: litellm)
-  --mode <auto|check-only|adopt-only|provision>
+  --mode <auto|check-only|adopt-only|provision|stop|teardown|purge>
                                   Execution mode (default: auto)
   --port <number>                 Target gateway port (default: 4000 for litellm, 3000 for newapi)
   --install-dir <path>            Directory for compose & config artifacts
@@ -241,16 +241,48 @@ emit_json() {
 EOF
 }
 
-# 3. Mode Dispatch (Strict Idempotency Guarantee)
+# 3. Mode Dispatch (Strict Idempotency & Clean Lifecycle Teardown/Purge)
+if [[ "$MODE" == "stop" || "$MODE" == "teardown" || "$MODE" == "purge" ]]; then
+  CLEAN_DIR="${INSTALL_DIR%/}"
+  if [[ "$DRY_RUN" != "true" && "$DOCKER_RUNNING" == "true" && -n "$CLEAN_DIR" && -f "${CLEAN_DIR}/docker-compose.yml" ]]; then
+    if [[ "$MODE" == "stop" ]]; then
+      (cd "$CLEAN_DIR" && run_docker compose stop </dev/null >&2 || true)
+    elif [[ "$MODE" == "teardown" ]]; then
+      (cd "$CLEAN_DIR" && run_docker compose down --remove-orphans </dev/null >&2 || true)
+    else
+      (cd "$CLEAN_DIR" && run_docker compose down -v --remove-orphans </dev/null >&2 || true)
+    fi
+  fi
+  if [[ "$MODE" == "purge" && "$DRY_RUN" != "true" && -n "$CLEAN_DIR" && ! -L "$CLEAN_DIR" && -d "$CLEAN_DIR" ]]; then
+    REAL_DIR="$(cd -P -- "$CLEAN_DIR" 2>/dev/null && pwd -P || true)"
+    if [[ "$REAL_DIR" == /*/*/* && "$(basename "$REAL_DIR")" == gateway* && ( -f "${REAL_DIR}/gateway-credentials.env" || -f "${REAL_DIR}/docker-compose.yml" ) ]]; then
+      rm -rf -- "$REAL_DIR"
+    fi
+  fi
+  emit_json "${MODE}_completed" "true" "Completed ${MODE} lifecycle operation for ${ENGINE} on port ${PORT}."
+  exit 0
+fi
+
+ensure_linux_imds_shield() {
+  if [[ "$OS_FAMILY" == "linux" && "$DRY_RUN" != "true" ]] && command -v iptables >/dev/null 2>&1; then
+    if [[ "$(id -u)" -eq 0 ]]; then
+      (iptables -N DOCKER-USER 2>/dev/null || true; iptables -C DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP 2>/dev/null) && touch /run/foundry-guard-imds-shield 2>/dev/null || true
+    elif sudo -n true >/dev/null 2>&1; then
+      (sudo -n iptables -N DOCKER-USER 2>/dev/null || true; sudo -n iptables -C DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || sudo -n iptables -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP 2>/dev/null) && sudo -n touch /run/foundry-guard-imds-shield 2>/dev/null || true
+    fi
+  fi
+}
+
 if [[ "$MODE" == "check-only" ]]; then
   emit_json "checked" "true" "Environment inspection completed without changes."
   exit 0
 fi
 
 if [[ "$EXISTING_DETECTED" == "true" ]]; then
+  ensure_linux_imds_shield
   log_step "Step 3/5 Existing ${ENGINE} instance detected (${DETECTION_SOURCE}) -> Entering Adopt Mode (skipping installation)."
   # Optional non-destructive channel registration when Azure endpoint + admin key are supplied
-  if [[ -n "$AZURE_ENDPOINT" && -n "$AZURE_API_KEY" && -n "$ADMIN_KEY" && "$DRY_RUN" != "true" ]]; then
+  if [[ "$SKIP_INLINE_CHANNEL" != "true" && -n "$AZURE_ENDPOINT" && -n "$AZURE_API_KEY" && -n "$ADMIN_KEY" && "$DRY_RUN" != "true" ]]; then
     if [[ "$ENGINE" == "litellm" ]]; then
       log_step "Step 4/5 Syncing Azure Foundry deployment (${AZURE_MODEL}) to adopted LiteLLM via Admin API..."
       curl -s -X POST "http://127.0.0.1:${PORT}/model/new" \
@@ -298,7 +330,36 @@ NEWAPI_ROOT_PASSWORD="${EXISTING_NEWAPI_PASS:-FgAdm_$(gen_secret | cut -c1-12)!9
 # NewAPI /v1/* client tokens split on '-' after 'sk-', so generate 48 pure hex chars with ZERO internal hyphens!
 NEWAPI_CLIENT_KEY="${EXISTING_NEWAPI_CLIENT_KEY:-sk-$(gen_secret)$(gen_secret | cut -c1-16)}"
 
+# Write 0600 gateway-credentials.env FIRST so docker-compose.yml & litellm_config.yaml hold ZERO inline plaintext secrets!
+cat > "${INSTALL_DIR}/gateway-credentials.env" <<EOF
+GATEWAY_ENGINE=${ENGINE}
+GATEWAY_PORT=${PORT}
+GATEWAY_ADMIN_KEY=${ADMIN_KEY}
+GATEWAY_DB_PASS=${DB_PASS}
+GATEWAY_SESSION_SECRET=${SESSION_SECRET}
+NEWAPI_ROOT_PASSWORD=${NEWAPI_ROOT_PASSWORD}
+NEWAPI_CLIENT_KEY=${NEWAPI_CLIENT_KEY}
+POSTGRES_PASSWORD=${DB_PASS}
+LITELLM_MASTER_KEY=${ADMIN_KEY}
+FG_BRIDGE_VIRTUAL_KEY=${AZURE_API_KEY}
+AZURE_API_KEY=${AZURE_API_KEY}
+AZURE_AD_TOKEN=${AZURE_AD_TOKEN}
+WEBHOOK_URL=${CALLBACK_URL}
+DATABASE_URL=postgresql://litellm:${DB_PASS}@postgres:5432/litellm
+SQL_DSN=postgres://newapi:${DB_PASS}@postgres:5432/newapi?sslmode=disable
+REDIS_CONN_STRING=redis://redis:6379
+SESSION_SECRET=${SESSION_SECRET}
+INITIAL_ROOT_TOKEN=${ADMIN_KEY}
+EOF
+chmod 600 "${INSTALL_DIR}/gateway-credentials.env"
+
 if [[ "$ENGINE" == "litellm" ]]; then
+  COMPOSE_PROJ="foundry-guard-litellm"
+  PG_VOL="litellm_pgdata"
+  if [[ "$PORT" != "4000" ]]; then
+    COMPOSE_PROJ="foundry-guard-litellm-${PORT}"
+    PG_VOL="litellm_pgdata_${PORT}"
+  fi
   UPSTREAM_BASE="${AZURE_ENDPOINT:-http://host.docker.internal:8787/v1}"
   if [[ "$KEEP_EXISTING_CONFIG" != "true" || ! -f "${INSTALL_DIR}/litellm_config.yaml" ]]; then
     cat > "${INSTALL_DIR}/litellm_config.yaml" <<EOF
@@ -307,7 +368,7 @@ model_list:
     litellm_params:
       model: openai/${AZURE_MODEL}
       api_base: ${UPSTREAM_BASE}
-      api_key: ${AZURE_API_KEY:-os.environ/AZURE_API_KEY}
+      api_key: os.environ/AZURE_API_KEY
 
 litellm_settings:
   drop_params: true
@@ -316,24 +377,30 @@ litellm_settings:
 $(if [[ -n "$CALLBACK_URL" ]]; then printf '  success_callback: ["webhook"]\n  failure_callback: ["webhook"]\n'; fi)
 
 general_settings:
-  master_key: "${ADMIN_KEY}"
+  master_key: os.environ/LITELLM_MASTER_KEY
   store_model_in_db: true
 EOF
   fi
   chmod 600 "${INSTALL_DIR}/litellm_config.yaml"
 
   cat > "${INSTALL_DIR}/docker-compose.yml" <<EOF
-name: foundry-guard-litellm
+name: ${COMPOSE_PROJ}
 services:
   postgres:
     image: ${IMAGE_REGISTRY}postgres:16-alpine
     restart: unless-stopped
+    env_file:
+      - ./gateway-credentials.env
     environment:
       POSTGRES_DB: litellm
       POSTGRES_USER: litellm
-      POSTGRES_PASSWORD: ${DB_PASS}
     volumes:
-      - litellm_pgdata:/var/lib/postgresql/data
+      - ${PG_VOL}:/var/lib/postgresql/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U litellm"]
       interval: 5s
@@ -343,6 +410,11 @@ services:
   redis:
     image: ${IMAGE_REGISTRY}redis:7-alpine
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
 
   litellm:
     image: ${IMAGE_REGISTRY}ghcr.io/berriai/litellm:main-v1.63.11-stable
@@ -351,17 +423,20 @@ services:
       - "$(if [[ "$BIND_HOST" == "0.0.0.0" ]]; then printf '%s:4000' "$PORT"; else printf '%s:%s:4000' "$BIND_HOST" "$PORT"; fi)"
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    env_file:
+      - ./gateway-credentials.env
+    # FG_BRIDGE_VIRTUAL_KEY: injected via ./gateway-credentials.env (0600, zero inline compose secrets)
+    # AZURE_AD_TOKEN: injected via ./gateway-credentials.env (0600, zero inline compose secrets)
     environment:
-      DATABASE_URL: postgresql://litellm:${DB_PASS}@postgres:5432/litellm
       REDIS_HOST: redis
       REDIS_PORT: "6379"
-      LITELLM_MASTER_KEY: "${ADMIN_KEY}"
-      FG_BRIDGE_VIRTUAL_KEY: "${AZURE_API_KEY}"
-      AZURE_API_KEY: "${AZURE_API_KEY}"
-      AZURE_AD_TOKEN: "${AZURE_AD_TOKEN}"
-      WEBHOOK_URL: "${CALLBACK_URL}"
     volumes:
       - ./litellm_config.yaml:/app/config.yaml:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     command: ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "${LITELLM_WORKERS:-2}"]
     depends_on:
       postgres:
@@ -370,22 +445,36 @@ services:
         condition: service_started
 
 volumes:
-  litellm_pgdata:
+  ${PG_VOL}:
 EOF
   chmod 600 "${INSTALL_DIR}/docker-compose.yml"
 else
+  COMPOSE_PROJ="foundry-guard-newapi"
+  PG_VOL="newapi_pgdata"
+  DATA_VOL="newapi_data"
+  if [[ "$PORT" != "3000" ]]; then
+    COMPOSE_PROJ="foundry-guard-newapi-${PORT}"
+    PG_VOL="newapi_pgdata_${PORT}"
+    DATA_VOL="newapi_data_${PORT}"
+  fi
   cat > "${INSTALL_DIR}/docker-compose.yml" <<EOF
-name: foundry-guard-newapi
+name: ${COMPOSE_PROJ}
 services:
   postgres:
     image: ${IMAGE_REGISTRY}postgres:16-alpine
     restart: unless-stopped
+    env_file:
+      - ./gateway-credentials.env
     environment:
       POSTGRES_DB: newapi
       POSTGRES_USER: newapi
-      POSTGRES_PASSWORD: ${DB_PASS}
     volumes:
-      - newapi_pgdata:/var/lib/postgresql/data
+      - ${PG_VOL}:/var/lib/postgresql/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U newapi"]
       interval: 5s
@@ -395,6 +484,11 @@ services:
   redis:
     image: ${IMAGE_REGISTRY}redis:7-alpine
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
 
   newapi:
     image: ${IMAGE_REGISTRY}calciumion/new-api:v0.11.4
@@ -403,14 +497,17 @@ services:
       - "$(if [[ "$BIND_HOST" == "0.0.0.0" ]]; then printf '%s:3000' "$PORT"; else printf '%s:%s:3000' "$BIND_HOST" "$PORT"; fi)"
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    env_file:
+      - ./gateway-credentials.env
     environment:
-      SQL_DSN: postgres://newapi:${DB_PASS}@postgres:5432/newapi?sslmode=disable
-      REDIS_CONN_STRING: redis://redis:6379
-      SESSION_SECRET: "${SESSION_SECRET}"
-      INITIAL_ROOT_TOKEN: "${ADMIN_KEY}"
       TZ: UTC
     volumes:
-      - newapi_data:/data
+      - ${DATA_VOL}:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     depends_on:
       postgres:
         condition: service_healthy
@@ -418,22 +515,11 @@ services:
         condition: service_started
 
 volumes:
-  newapi_pgdata:
-  newapi_data:
+  ${PG_VOL}:
+  ${DATA_VOL}:
 EOF
   chmod 600 "${INSTALL_DIR}/docker-compose.yml"
 fi
-
-cat > "${INSTALL_DIR}/gateway-credentials.env" <<EOF
-GATEWAY_ENGINE=${ENGINE}
-GATEWAY_PORT=${PORT}
-GATEWAY_ADMIN_KEY=${ADMIN_KEY}
-GATEWAY_DB_PASS=${DB_PASS}
-GATEWAY_SESSION_SECRET=${SESSION_SECRET}
-NEWAPI_ROOT_PASSWORD=${NEWAPI_ROOT_PASSWORD}
-NEWAPI_CLIENT_KEY=${NEWAPI_CLIENT_KEY}
-EOF
-chmod 600 "${INSTALL_DIR}/gateway-credentials.env"
 
 if [[ "$DRY_RUN" == "true" ]]; then
   log_step "Step 4/5 Dry-run enabled: manifests written to ${INSTALL_DIR} without starting containers."
@@ -479,6 +565,7 @@ if [[ "$DOCKER_RUNNING" != "true" && "$OS_FAMILY" == "linux" ]]; then
 fi
 
 if [[ "$DOCKER_RUNNING" == "true" ]]; then
+  ensure_linux_imds_shield
   log_step "Step 4/5 Starting ${ENGINE} stack via Docker Compose..."
   (cd "$INSTALL_DIR" && run_docker compose up -d </dev/null >&2)
   log_step "Step 5/5 Verifying ${ENGINE} readiness on port ${PORT}..."

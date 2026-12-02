@@ -93,6 +93,15 @@ export interface DaemonStatus {
   last_azure_monitor_sync_at?: string | null;
   last_external_gateway_poll_at?: string | null;
   last_collector_note?: string;
+  host_health?: {
+    mem_total_mb: number;
+    mem_avail_mb: number;
+    swap_total_mb: number;
+    disk_free_gb: number;
+    disk_used_pct: number;
+    sqlite_size_mb: number;
+    imds_docker_isolated: boolean;
+  };
   service_commands: Record<string, string>;
 }
 
@@ -248,6 +257,8 @@ export interface PulseSummary {
   workspace_mode?: WorkspaceMode;
   path_filter?: PathFilter;
   window_hours?: number;
+  monitor_synced_lookback_hours?: number;
+  monitor_sync_in_progress?: boolean;
   cache_meta?: CacheMeta;
   daemon?: DaemonStatus;
   three_path_sources?: ThreePathSources;
@@ -441,8 +452,14 @@ export interface Principal {
   team: string;
   role: string;
   auth_mode: SecurityMode;
-  virtual_key: string;
+  virtual_key?: string;
   virtual_key_masked: string;
+  target_channel?: "builtin" | "litellm" | "newapi";
+  bound_gateway_node_id?: string;
+  gateway_key_masked?: string;
+  calls_total?: number;
+  has_grace_key?: boolean;
+  is_system_bridge?: boolean;
   allowed_regions: string[];
   allowed_models: string[];
   allowed_resources?: string[];
@@ -736,6 +753,13 @@ export interface UnifiedStreamRow {
   cache_savings_usd: number;
   is_simulated: boolean;
   note: string;
+  hop_trace?: {
+    caller: string;
+    key_masked: string;
+    entry_gateway: string;
+    fg_plane: string;
+    foundry_target: string;
+  };
 }
 
 export interface UnifiedLedgerAnalytics {

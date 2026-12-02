@@ -133,17 +133,28 @@ export const HelpTip: React.FC<{
   tip?: string;
 }> = ({ term, what, basis, tip }) => {
   const [open, setOpen] = useState(false);
+  const [alignRight, setAlignRight] = useState(false);
+
+  const updateAlignment = (el: HTMLElement | null) => {
+    if (!el || typeof window === "undefined") return;
+    const rect = el.getBoundingClientRect();
+    setAlignRight(rect.left > window.innerWidth * 0.52);
+  };
 
   return (
     <span
       className="relative inline-flex items-center align-middle ml-1.5"
-      onMouseEnter={() => setOpen(true)}
+      onMouseEnter={(e) => {
+        updateAlignment(e.currentTarget);
+        setOpen(true);
+      }}
       onMouseLeave={() => setOpen(false)}
     >
       <button
         type="button"
         onClick={(e) => {
           e.stopPropagation();
+          updateAlignment(e.currentTarget);
           setOpen((v) => !v);
         }}
         aria-label={`了解 ${term}`}
@@ -155,7 +166,9 @@ export const HelpTip: React.FC<{
       {open && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="absolute top-full left-1/2 z-50 mt-2 w-72 -translate-x-1/2 rounded-2xl border border-black/10 bg-white p-3.5 text-left shadow-xl space-y-1.5 font-sans font-normal normal-case tracking-normal"
+          className={`max-sm:fixed max-sm:left-4 max-sm:right-4 max-sm:top-24 max-sm:w-auto max-sm:translate-x-0 sm:absolute sm:top-full z-50 mt-2 sm:w-72 ${
+            alignRight ? "sm:right-0 sm:left-auto sm:translate-x-0" : "sm:left-1/2 sm:-translate-x-1/2"
+          } rounded-2xl border border-black/10 bg-white p-3.5 text-left shadow-xl space-y-1.5 font-sans font-normal normal-case tracking-normal whitespace-normal break-words`}
         >
           <div className="flex items-center justify-between gap-2">
             <span className="text-[12px] font-semibold text-[#1D1D1F]">{term}</span>
@@ -220,7 +233,7 @@ export const ModuleGuideBanner: React.FC<{
       {open && (
         <>
           <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <div className="absolute top-full left-0 z-50 mt-2 w-full max-w-2xl rounded-2xl border border-black/10 bg-white p-4 shadow-2xl space-y-3">
+          <div className="absolute top-full left-0 z-50 mt-2 w-[min(100cqw,calc(100vw-2rem),42rem)] rounded-2xl border border-black/10 bg-white p-4 shadow-2xl space-y-3 whitespace-normal break-words">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2">
                 <HelpCircle className="h-4 w-4 text-[#0071E3] shrink-0" />

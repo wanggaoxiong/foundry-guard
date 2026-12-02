@@ -143,11 +143,14 @@ class UnifiedLedgerAndTopologyEngine:
                 for r in conn.execute("SELECT bucket_id, service_tier, max_prompt_tokens FROM cloud_direct_bucket_tiers").fetchall()
             }
 
-        scoped = bool(account_id or subscription_id)
+        allowed_subs = self.db.get_effective_allowed_subscription_ids()
+        scoped = bool(account_id or subscription_id or allowed_subs is not None)
         resources: dict[str, dict[str, Any]] = {}
         for rn, r_obj in all_resources.items():
             s_meta = sub_map.get(r_obj["subscription_id"], {})
             r_acct_id = s_meta.get("account_id", "acct-host-default")
+            if allowed_subs is not None and r_obj["subscription_id"] not in allowed_subs:
+                continue
             if account_id and r_acct_id != account_id:
                 continue
             if subscription_id and r_obj["subscription_id"] != subscription_id:
@@ -787,7 +790,11 @@ class UnifiedLedgerAndTopologyEngine:
             gw_rows = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT id, name, engine, endpoint, synced_models_count, upstream_resource_name FROM gateway_nodes"
+                    """
+                    SELECT id, name, engine, endpoint, synced_models_count, upstream_resource_name
+                    FROM gateway_nodes
+                    WHERE COALESCE(archived_at, '') = '' AND action != 'dry_run_prepared'
+                    """
                 ).fetchall()
             ]
             gw_map = {r["id"]: r for r in gw_rows}

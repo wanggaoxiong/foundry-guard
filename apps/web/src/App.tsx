@@ -146,6 +146,7 @@ export const App: React.FC = () => {
     pricing: Record<string, { input_per_1m: number; cache_read_per_1m: number; cache_write_per_1m: number; output_per_1m: number }>;
   }>({ items: [], direct_buckets: [], pricing: {} });
   const [gateways, setGateways] = useState<never[]>([]);
+  const [archivedGateways, setArchivedGateways] = useState<never[]>([]);
   const [codexFleet, setCodexFleet] = useState<Record<string, unknown>>({});
   const [alertsData, setAlertsData] = useState<{
     rules: never[];
@@ -272,8 +273,9 @@ export const App: React.FC = () => {
   }, [buildScopeQuery, pathFilter, pulseKey, windowHours]);
 
   const refreshGatewaysOnly = useCallback(async () => {
-    const gw = await apiFetch<{ items: never[] }>("/api/v1/gateways");
+    const gw = await apiFetch<{ items: never[]; archived_items?: never[] }>("/api/v1/gateways");
     setGateways(gw.items);
+    setArchivedGateways(gw.archived_items || []);
   }, []);
 
   const refreshCodexAndAlertsOnly = useCallback(async () => {
@@ -304,7 +306,7 @@ export const App: React.FC = () => {
         apiFetch<typeof inventory>(`/api/v1/foundry/inventory${buildScopeQuery()}`),
         apiFetch<{ items: Principal[] }>("/api/v1/principals"),
         apiFetch<typeof ledger>("/api/v1/ledger?limit=90"),
-        apiFetch<{ items: never[] }>("/api/v1/gateways"),
+        apiFetch<{ items: never[]; archived_items?: never[] }>("/api/v1/gateways"),
         apiFetch<Record<string, unknown>>("/api/v1/codex/fleet"),
         apiFetch<typeof alertsData>("/api/v1/alerts"),
       ]);
@@ -314,8 +316,20 @@ export const App: React.FC = () => {
       setPrincipals(pr.items);
       setLedger(lg);
       setGateways(gw.items);
+      setArchivedGateways(gw.archived_items || []);
       setCodexFleet(cf);
       setAlertsData(al);
+      if (scopeKey.startsWith("sub:") && inv?.accounts) {
+        const subId = scopeKey.slice(4);
+        const managedSet = new Set(
+          inv.accounts
+            .filter((a) => a.enabled !== 0)
+            .flatMap((a) => (a.managed_subscriptions ?? a.discovered_subscriptions).map((s) => s.subscription_id))
+        );
+        if (!managedSet.has(subId)) {
+          setScopeKey("all");
+        }
+      }
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -400,7 +414,7 @@ export const App: React.FC = () => {
             </div>
             <div>
               <div className="text-[14px] font-semibold tracking-tight text-[#1D1D1F]">Foundry Guard</div>
-              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance · v5.1</div>
+              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance · v5.2</div>
             </div>
           </div>
 
@@ -420,19 +434,24 @@ export const App: React.FC = () => {
                 value={scopeKey}
                 onChange={(e) => setScopeKey(e.target.value)}
                 aria-label="按账号或订阅全局筛选"
-                className="max-w-36 sm:max-w-44 rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 py-1 text-[11px] font-medium text-[#1D1D1F]"
+                className="max-w-36 sm:max-w-48 rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 py-1 text-[11px] font-medium text-[#1D1D1F]"
               >
-                <option value="all">全部账号/订阅</option>
-                {inventory.accounts.map((ac) => (
-                  <optgroup key={ac.id} label={`账号: ${ac.alias}`}>
-                    <option value={`acct:${ac.id}`}>账号: {ac.alias}</option>
-                    {ac.discovered_subscriptions.slice(0, 12).map((s) => (
-                      <option key={s.subscription_id} value={`sub:${s.subscription_id}`}>
-                        └ {s.subscription_name}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
+                <option value="all">全部已勾选订阅</option>
+                {inventory.accounts
+                  .filter((ac) => ac.enabled !== 0)
+                  .map((ac) => {
+                    const visibleSubs = ac.managed_subscriptions ?? ac.discovered_subscriptions;
+                    return (
+                      <optgroup key={ac.id} label={`账号: ${ac.alias}`}>
+                        <option value={`acct:${ac.id}`}>账号: {ac.alias}</option>
+                        {visibleSubs.slice(0, 24).map((s) => (
+                          <option key={s.subscription_id} value={`sub:${s.subscription_id}`}>
+                            └ {s.subscription_name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    );
+                  })}
               </select>
             )}
 
@@ -621,7 +640,7 @@ export const App: React.FC = () => {
           </nav>
         </aside>
 
-        <main className="min-w-0 flex-1">
+        <main className="@container min-w-0 flex-1">
           {error && (
             <div className="mb-4 rounded-2xl border border-red-500/20 bg-red-50 p-4 text-[13px] text-red-700">
               连接控制面异常：{error}
@@ -675,6 +694,7 @@ export const App: React.FC = () => {
               {activeTab === "gateways" && (
                 <GatewaysBootstrapView
                   gateways={gateways}
+                  archivedGateways={archivedGateways}
                   resources={inventory.resources}
                   onRefreshGateways={refreshGatewaysOnly}
                 />

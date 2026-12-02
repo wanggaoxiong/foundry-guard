@@ -25,6 +25,7 @@ class ConnectionSettingsUpdate(BaseModel):
     client_secret: str = ""
     bearer_token: str = ""
     selected_subscriptions: list[str] = Field(default_factory=list)
+    subscriptions_explicitly_configured: bool = False
     prefer_az_cli_mutations: bool = True
     brain_resource_name: str = ""
     brain_deployment: str = ""

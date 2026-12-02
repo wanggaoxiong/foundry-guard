@@ -375,6 +375,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
             demo_prev = demo_bundle.db.get_setting("connection_settings")
             demo_bundle.db.set_setting("connection_settings", {**demo_prev, "workspace_mode": req.workspace_mode})
         live_bundle.azure_ctl.invalidate_caches()
+        allowed_subs_now = live_bundle.db.get_effective_allowed_subscription_ids()
+        if allowed_subs_now is not None:
+            live_bundle.db.prune_unselected_subscription_assets(allowed_subs_now)
 
         if req.workspace_mode == "azure_live" and not is_twin:
             live_bundle.azure_ctl.sync_azure_inventory(force_refresh=True)
@@ -401,6 +404,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return {
             "items": subs,
             "selected_subscriptions": cfg.get("selected_subscriptions", []),
+            "subscriptions_explicitly_configured": bool(cfg.get("subscriptions_explicitly_configured", False)),
         }
 
     @app.get("/api/v1/settings/az-cli/status")
@@ -721,7 +725,6 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if model_name:
             clauses.append("model_name = ?")
             params.append(model_name)
-        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
 
         d_clauses: list[str] = []
         d_params: list[Any] = []
@@ -731,9 +734,35 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if model_name:
             d_clauses.append("model_name = ?")
             d_params.append(model_name)
-        d_where = ("WHERE " + " AND ".join(d_clauses)) if d_clauses else ""
 
         with b.db.connect() as conn:
+            allowed_subs = b.db.get_effective_allowed_subscription_ids()
+            if allowed_subs is not None:
+                if allowed_subs:
+                    s_ph = ",".join("?" for _ in allowed_subs)
+                    allowed_res_list = [
+                        str(r["name"])
+                        for r in conn.execute(
+                            f"SELECT name FROM foundry_resources WHERE subscription_id IN ({s_ph})",
+                            sorted(allowed_subs),
+                        ).fetchall()
+                    ]
+                else:
+                    allowed_res_list = []
+
+                if allowed_res_list:
+                    r_ph = ",".join("?" for _ in allowed_res_list)
+                    clauses.append(f"resource_name IN ({r_ph})")
+                    params.extend(allowed_res_list)
+                    d_clauses.append(f"resource_name IN ({r_ph})")
+                    d_params.extend(allowed_res_list)
+                else:
+                    clauses.append("1 = 0")
+                    d_clauses.append("1 = 0")
+
+            where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            d_where = ("WHERE " + " AND ".join(d_clauses)) if d_clauses else ""
+
             raw_items = [
                 dict(r)
                 for r in conn.execute(
@@ -1240,9 +1269,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    # --- 5. Idempotent Gateway Bootstrapper, WYSIWYG Previewer, Channel Sync & Probe ---
+    # --- 5. Idempotent Gateway Bootstrapper, WYSIWYG Previewer, Channel Sync, Archive & Delete ---
     @app.get("/api/v1/gateways")
-    def list_gateways() -> dict[str, Any]:
+    def list_gateways(include_archived: bool = True) -> dict[str, Any]:
         b = ctx()
         poll_statuses = b.db.get_setting("gateway_poll_status") or {}
         with b.db.connect() as conn:
@@ -1258,13 +1287,23 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 ORDER BY g.last_checked_at DESC
                 """
             ).fetchall()
-            items = []
+            active_items = []
+            archived_items = []
             for r in rows:
                 d = dict(r)
                 ps = poll_statuses.get(d["id"], {})
-                d["last_poll_status"] = ps.get("status", "ready" if d.get("has_admin_key") else "missing_admin_key")
-                items.append(d)
-        return {"items": items}
+                default_st = "dry_run_preview" if d.get("action") == "dry_run_prepared" else ("ready" if d.get("has_admin_key") else "missing_admin_key")
+                d["last_poll_status"] = ps.get("status", default_st)
+                if d.get("archived_at"):
+                    if include_archived:
+                        archived_items.append(d)
+                else:
+                    active_items.append(d)
+        return {
+            "items": active_items,
+            "archived_items": archived_items,
+            "counts": {"active": len(active_items), "archived": len(archived_items)},
+        }
 
     @app.post("/api/v1/gateways/preview")
     def preview_gateway_bootstrap(req: GatewayBootstrapRequest) -> dict[str, Any]:
@@ -1288,6 +1327,31 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def probe_gateway_node(node_id: str) -> dict[str, Any]:
         try:
             return ctx().azure_ctl.probe_gateway_health(node_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/v1/gateways/{node_id}/archive")
+    def archive_gateway_node_api(node_id: str) -> dict[str, Any]:
+        try:
+            return ctx().azure_ctl.archive_gateway_node(node_id, archived=True)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/v1/gateways/{node_id}/unarchive")
+    def unarchive_gateway_node_api(node_id: str) -> dict[str, Any]:
+        try:
+            return ctx().azure_ctl.archive_gateway_node(node_id, archived=False)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/v1/gateways/archive-unreachable")
+    def archive_unreachable_gateway_nodes_api() -> dict[str, Any]:
+        return ctx().azure_ctl.archive_unreachable_gateways()
+
+    @app.delete("/api/v1/gateways/{node_id}")
+    def delete_gateway_node_api(node_id: str) -> dict[str, Any]:
+        try:
+            return ctx().azure_ctl.delete_gateway_node(node_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

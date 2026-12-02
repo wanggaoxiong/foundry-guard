@@ -216,10 +216,19 @@ export interface CloudAccount {
   auth_ready?: boolean;
   pkce_login_cli?: string;
   selected_subscriptions: string[];
+  subscriptions_configured?: boolean;
   user_principal: string;
   enabled: number;
   created_at: string;
   discovered_subscriptions: Array<{
+    subscription_id: string;
+    subscription_name: string;
+    account_id: string;
+    account_alias: string;
+    tenant_id: string;
+    cloud_env: string;
+  }>;
+  managed_subscriptions?: Array<{
     subscription_id: string;
     subscription_name: string;
     account_id: string;

@@ -173,6 +173,88 @@ class Database:
             "pruned_system_logs": c5,
         }
 
+    def get_effective_allowed_subscription_ids(self) -> set[str] | None:
+        """
+        Returns None when subscription checkboxes have never been explicitly restricted (Day-0 / Demo default);
+        otherwise returns the exact set of checked subscription IDs across enabled cloud accounts (can be empty set()).
+        """
+        conn_cfg = self.get_setting("connection_settings") or {}
+        with self.connect() as conn:
+            accts = [dict(r) for r in conn.execute("SELECT * FROM cloud_accounts").fetchall()]
+            regs = [dict(r) for r in conn.execute("SELECT subscription_id, account_id FROM subscription_registry").fetchall()]
+
+        host_explicit = bool(conn_cfg.get("subscriptions_explicitly_configured")) or bool(conn_cfg.get("selected_subscriptions"))
+        acct_explicit = any(
+            int(a.get("enabled", 1)) == 0
+            or (
+                a["id"] != "acct-host-default"
+                and (int(a.get("subscriptions_configured") or 0) == 1 or bool(json.loads(a.get("selected_subscriptions_json") or "[]")))
+            )
+            for a in accts
+        )
+        if not host_explicit and not acct_explicit:
+            return None
+
+        subs_by_acct: dict[str, list[str]] = {}
+        for r in regs:
+            subs_by_acct.setdefault(str(r["account_id"]), []).append(str(r["subscription_id"]))
+
+        allowed: set[str] = set()
+        for a in accts:
+            if int(a.get("enabled", 1)) == 0:
+                continue
+            aid = str(a["id"])
+            if aid == "acct-host-default":
+                host_sel = [str(x) for x in (conn_cfg.get("selected_subscriptions") or []) if str(x).strip()]
+                if host_explicit:
+                    allowed.update(host_sel)
+                else:
+                    allowed.update(subs_by_acct.get(aid, []))
+            else:
+                acct_sel = [str(x) for x in json.loads(a.get("selected_subscriptions_json") or "[]") if str(x).strip()]
+                if int(a.get("subscriptions_configured") or 0) == 1 or acct_sel:
+                    allowed.update(acct_sel)
+                else:
+                    allowed.update(subs_by_acct.get(aid, []))
+        return allowed
+
+    def prune_unselected_subscription_assets(self, keep_sub_ids: set[str]) -> int:
+        """Removes cached Foundry resources/deployments/projects/quotas belonging to unchecked subscriptions (non-destructive to request_ledger)."""
+        with self.connect() as conn:
+            all_res_subs = {
+                str(r["subscription_id"])
+                for r in conn.execute("SELECT DISTINCT subscription_id FROM foundry_resources").fetchall()
+            } | {
+                str(r["subscription_id"])
+                for r in conn.execute("SELECT DISTINCT subscription_id FROM subscription_regional_quotas").fetchall()
+            }
+            drop_subs = sorted(s for s in all_res_subs if s and s not in keep_sub_ids)
+            if not drop_subs:
+                return 0
+            ph = ",".join("?" for _ in drop_subs)
+            res_names = [
+                str(r["name"])
+                for r in conn.execute(f"SELECT name FROM foundry_resources WHERE subscription_id IN ({ph})", drop_subs).fetchall()
+            ]
+            if res_names:
+                r_ph = ",".join("?" for _ in res_names)
+                conn.execute(f"DELETE FROM foundry_deployments WHERE resource_name IN ({r_ph})", res_names)
+            conn.execute(f"DELETE FROM foundry_projects WHERE subscription_id IN ({ph})", drop_subs)
+            conn.execute(f"DELETE FROM foundry_resources WHERE subscription_id IN ({ph})", drop_subs)
+            conn.execute(f"DELETE FROM subscription_regional_quotas WHERE subscription_id IN ({ph})", drop_subs)
+            has_sub_q = conn.execute("SELECT COUNT(*) AS cnt FROM subscription_regional_quotas").fetchone()["cnt"]
+            conn.execute("DELETE FROM regional_quotas")
+            if has_sub_q > 0:
+                conn.execute(
+                    """
+                    INSERT INTO regional_quotas (region, model_family, sku, total_tpm_k, used_tpm_k)
+                    SELECT region, model_family, sku, SUM(total_tpm_k), SUM(used_tpm_k)
+                    FROM subscription_regional_quotas
+                    GROUP BY region, model_family, sku
+                    """
+                )
+            return len(res_names)
+
     def _init_schema(self) -> None:
         with self.connect() as conn:
             conn.executescript(
@@ -383,7 +465,8 @@ class Database:
                     upstream_resource_name TEXT NOT NULL DEFAULT '',
                     upstream_region TEXT NOT NULL DEFAULT '',
                     fg_bridge_url TEXT NOT NULL DEFAULT '',
-                    bind_host TEXT NOT NULL DEFAULT '127.0.0.1'
+                    bind_host TEXT NOT NULL DEFAULT '127.0.0.1',
+                    archived_at TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS alert_rules (
@@ -478,6 +561,7 @@ class Database:
                     client_secret TEXT NOT NULL DEFAULT '',
                     bearer_token TEXT NOT NULL DEFAULT '',
                     selected_subscriptions_json TEXT NOT NULL DEFAULT '[]',
+                    subscriptions_configured INTEGER NOT NULL DEFAULT 0,
                     user_principal TEXT NOT NULL DEFAULT '',
                     enabled INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL
@@ -580,9 +664,14 @@ class Database:
                 ("upstream_region", "TEXT NOT NULL DEFAULT ''"),
                 ("fg_bridge_url", "TEXT NOT NULL DEFAULT ''"),
                 ("bind_host", "TEXT NOT NULL DEFAULT '127.0.0.1'"),
+                ("archived_at", "TEXT NOT NULL DEFAULT ''"),
             ]:
                 if col_name not in g_cols:
                     conn.execute(f"ALTER TABLE gateway_nodes ADD COLUMN {col_name} {col_def}")
+
+            ca_cols = {r["name"] for r in conn.execute("PRAGMA table_info(cloud_accounts)").fetchall()}
+            if "subscriptions_configured" not in ca_cols:
+                conn.execute("ALTER TABLE cloud_accounts ADD COLUMN subscriptions_configured INTEGER NOT NULL DEFAULT 0")
 
             a_cols = {r["name"] for r in conn.execute("PRAGMA table_info(alert_events)").fetchall()}
             for col_name, col_def in [
@@ -621,6 +710,20 @@ class Database:
             # Self-heal contradictory resource rows where cloud/Azure Policy already disabled local API keys (disable_local_auth=1)
             conn.execute(
                 "UPDATE foundry_resources SET security_mode = 'entra_rbac' WHERE disable_local_auth = 1 AND security_mode != 'entra_rbac'"
+            )
+            # Self-heal legacy v5.1.1 fabricated 'kv-<name[:16]>' placeholders immediately on DB open
+            conn.execute(
+                """
+                UPDATE foundry_resources
+                SET key_vault_name = ''
+                WHERE key_vault_name = ('kv-' || substr(name, 1, 16))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM auth_migration_runs m
+                      WHERE m.resource_id = foundry_resources.id
+                        AND m.to_mode = 'key_vault'
+                        AND m.status = 'succeeded'
+                  )
+                """
             )
 
             # Backfill hashes & migrate any legacy plaintext secrets to encrypted envelopes
@@ -765,6 +868,7 @@ class Database:
                             "tenant_id": "",
                             "client_id": "",
                             "selected_subscriptions": [],
+                            "subscriptions_explicitly_configured": False,
                             "prefer_az_cli_mutations": True,
                             "brain_resource_name": "",
                             "brain_deployment": "gpt-5.4-mini",

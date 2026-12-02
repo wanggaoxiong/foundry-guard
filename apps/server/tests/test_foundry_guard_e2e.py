@@ -2374,6 +2374,335 @@ def test_v51_ubuntu_imds_multiacct_isolation_gateway_idempotency_and_appsec(
         assert c_vm.get("/api/v1/pulse", headers={"X-FG-Session": mem_tok}).status_code == 401
 
 
+def test_v52_strict_subscription_selection_gateway_archive_delete_and_probe_dual_stack_fallback(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = client.app.state.demo_bundle
+
+    # 1. Gateway Archive / Unarchive / Batch-Archive Unreachable & Dry-Run / Delete Lifecycle
+    dry_gw = client.post(
+        "/api/v1/gateways/bootstrap",
+        json={"target_type": "local", "engine": "litellm", "port": 59511, "dry_run": True},
+    ).json()
+    dry_id = dry_gw["node_id"]
+
+    # Dry-run node MUST NOT cause Foundry resources to falsely claim "LiteLLM / NewAPI 渠道已关联"
+    inv_initial = client.get("/api/v1/foundry/inventory").json()
+    for r in inv_initial["resources"]:
+        assert "LiteLLM / NewAPI 渠道已关联" not in (r.get("active_client_tools") or [])
+
+    # Dry-run node is skipped by automatic poll_external_gateways()
+    poll_res = client.post("/api/v1/gateways/poll").json()
+    assert all(d["node_id"] != dry_id for d in poll_res["details"])
+
+    # Batch-archive moves dry-run/unreachable nodes into archived_items
+    batch_arch = client.post("/api/v1/gateways/archive-unreachable").json()
+    assert dry_id in batch_arch["archived_node_ids"]
+    gw_listed = client.get("/api/v1/gateways").json()
+    assert all(g["id"] != dry_id for g in gw_listed["items"])
+    assert any(g["id"] == dry_id for g in gw_listed["archived_items"])
+
+    # Unarchive restores node; Delete removes node & credentials cleanly
+    assert client.post(f"/api/v1/gateways/{dry_id}/unarchive").status_code == 200
+    assert any(g["id"] == dry_id for g in client.get("/api/v1/gateways").json()["items"])
+    assert client.post(f"/api/v1/gateways/{dry_id}/archive").status_code == 200
+    assert client.delete(f"/api/v1/gateways/{dry_id}").status_code == 200
+    gw_after_del = client.get("/api/v1/gateways").json()
+    assert all(g["id"] != dry_id for g in gw_after_del["items"] + gw_after_del["archived_items"])
+
+    # 2. Connectivity Probe Dual-Stack Fallback (`listKeys 403` -> automatic `entra_bearer 200 OK`, NEVER `401 (0ms)`)
+    #    + Image Modality (`/openai/models`) Probe!
+    class _MockFoundryAndArmHandler(BaseHTTPRequestHandler):
+        def _send_json(self, code: int, body: bytes) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            clen = int(self.headers.get("Content-Length", "0") or 0)
+            if clen > 0:
+                self.rfile.read(clen)
+            if "/listKeys" in self.path:
+                self._send_json(403, b'{"error":{"code":"AuthorizationFailed","message":"No listKeys permission"}}')
+                return
+            if self.path.startswith("/openai/v1/responses"):
+                auth_h = self.headers.get("Authorization", "")
+                if auth_h == "Bearer valid-entra-cog-token":
+                    self._send_json(200, b'{"id":"resp_ok","output_text":"pong"}')
+                else:
+                    self._send_json(401, b'{"error":"unauthorized"}')
+                return
+            self._send_json(404, b'{"error":"not_found"}')
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/openai/models"):
+                if self.headers.get("Authorization") == "Bearer valid-entra-cog-token":
+                    self._send_json(200, b'{"data":[{"id":"gpt-image-2"}]}')
+                    return
+                self._send_json(401, b'{"error":"unauthorized"}')
+                return
+            self._send_json(404, b'{"error":"not_found"}')
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    mock_srv = HTTPServer(("127.0.0.1", 0), _MockFoundryAndArmHandler)
+    mock_port = mock_srv.server_address[1]
+    srv_thread = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        with bundle.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO subscription_registry (
+                    subscription_id, subscription_name, account_id, account_alias, tenant_id, cloud_env, synced_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(subscription_id) DO UPDATE SET subscription_name = excluded.subscription_name
+                """,
+                ("sub-vs-ent-001", "Visual Studio Enterprise 订阅", "acct-host-default", "Host CLI", "tid-vs-1", "AzureCloud", "2026-12-02T00:00:00+00:00"),
+            )
+            conn.execute(
+                """
+                INSERT INTO subscription_registry (
+                    subscription_id, subscription_name, account_id, account_alias, tenant_id, cloud_env, synced_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(subscription_id) DO UPDATE SET subscription_name = excluded.subscription_name
+                """,
+                ("sub-prod-002", "Production AI Sub", "acct-host-default", "Host CLI", "tid-prod-2", "AzureCloud", "2026-12-02T00:00:00+00:00"),
+            )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO foundry_resources (
+                    id, name, subscription_id, resource_group, region, endpoint, kind, security_mode,
+                    disable_local_auth, diagnostic_logging, key_vault_name, active_key_slot,
+                    key1_masked, key2_masked, token_renewal_minutes, token_expires_at,
+                    rotation_interval_days, last_rotated_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "res-vs-open-key",
+                    "biuch-vs-eastus2",
+                    "sub-vs-ent-001",
+                    "rg-vs",
+                    "eastus2",
+                    f"http://127.0.0.1:{mock_port}",
+                    "AIServices",
+                    "key_vault",
+                    0,
+                    1,
+                    "",
+                    "key1",
+                    "live••••key1",
+                    "live••••key2",
+                    45,
+                    "2026-12-02T12:00:00+00:00",
+                    14,
+                    "2026-12-02T00:00:00+00:00",
+                    "2026-12-02T00:00:00+00:00",
+                ),
+            )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO foundry_resources (
+                    id, name, subscription_id, resource_group, region, endpoint, kind, security_mode,
+                    disable_local_auth, diagnostic_logging, key_vault_name, active_key_slot,
+                    key1_masked, key2_masked, token_renewal_minutes, token_expires_at,
+                    rotation_interval_days, last_rotated_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "res-prod-only",
+                    "foundry-prod-sub2",
+                    "sub-prod-002",
+                    "rg-prod",
+                    "swedencentral",
+                    f"http://127.0.0.1:{mock_port}",
+                    "AIServices",
+                    "entra_rbac",
+                    1,
+                    1,
+                    "",
+                    "key1",
+                    "live••••key1",
+                    "live••••key2",
+                    45,
+                    "2026-12-02T12:00:00+00:00",
+                    14,
+                    "2026-12-02T00:00:00+00:00",
+                    "2026-12-02T00:00:00+00:00",
+                ),
+            )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO foundry_deployments (
+                    id, resource_id, resource_name, region, deployment_name, model_name,
+                    model_version, sku, capacity_tpm_k, rpm_limit, is_voice_brain, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "dep-vs-sol",
+                    "res-vs-open-key",
+                    "biuch-vs-eastus2",
+                    "eastus2",
+                    "gpt-6.2-sol",
+                    "gpt-6.2-sol",
+                    "2026-11-17",
+                    "GlobalStandard",
+                    100,
+                    600,
+                    0,
+                    "Succeeded",
+                    "2026-12-02T00:00:00+00:00",
+                ),
+            )
+
+        orig_mode = bundle.azure_ctl.mode
+        bundle.azure_ctl.mode = "live"
+        bundle.db.set_setting(
+            "connection_settings",
+            {**bundle.db.get_setting("connection_settings"), "workspace_mode": "azure_live"},
+        )
+        monkeypatch.setattr(bundle.azure_ctl, "_get_resource_arm_token", lambda _r: ("arm-reader-tok", f"http://127.0.0.1:{mock_port}"))
+        monkeypatch.setattr(bundle.azure_ctl, "get_resource_cognitive_token", lambda _r: "valid-entra-cog-token")
+        monkeypatch.setattr(bundle.azure_ctl.az_manager, "resolve_az_binary", lambda: None)
+
+        # Probe text deployment when ARM listKeys returns 403 -> auto-falls back to Entra Bearer and succeeds 200 OK!
+        pr_chat = client.post(
+            "/api/v1/foundry/resources/res-vs-open-key/probe-connectivity",
+            json={"deployment_name": "gpt-6.2-sol", "auth_override": "auto", "execute_live_azure": True},
+        ).json()["probe"]
+        assert pr_chat["ok"] is True, pr_chat
+        assert pr_chat["status_code"] == 200
+        assert pr_chat["auth_kind"] == "entra_bearer"
+        assert pr_chat["latency_ms"] > 0
+
+        # Probe image-only deployment (`gpt-image-2`) -> automatically uses `/openai/models` auth probe and succeeds 200 OK!
+        pr_img = client.post(
+            "/api/v1/foundry/resources/res-vs-open-key/probe-connectivity",
+            json={"deployment_name": "gpt-image-2", "auth_override": "auto", "execute_live_azure": True},
+        ).json()["probe"]
+        assert pr_img["ok"] is True
+        assert pr_img["status_code"] == 200
+        assert pr_img["wire_protocol"] == "openai_models_list"
+    finally:
+        bundle.azure_ctl.mode = orig_mode
+        mock_srv.shutdown()
+
+    # 3. Strict Subscription Checkbox Scoping ("只有勾选了的订阅才可以纳管和统计" + Uncheckable Default Subscription Fix!)
+    client.post(
+        "/api/v1/telemetry/ingest",
+        json={
+            "principal_email": "dev-vs@contoso.com",
+            "region": "eastus2",
+            "resource_name": "biuch-vs-eastus2",
+            "deployment_name": "gpt-6.2-sol",
+            "model_name": "gpt-6.2-sol",
+            "usage": {"uncached_input_tokens": 3000, "output_tokens": 300},
+        },
+    )
+    client.post(
+        "/api/v1/telemetry/ingest",
+        json={
+            "principal_email": "dev-prod@contoso.com",
+            "region": "swedencentral",
+            "resource_name": "foundry-prod-sub2",
+            "deployment_name": "gpt-5.4",
+            "model_name": "gpt-5.4",
+            "usage": {"uncached_input_tokens": 2000, "output_tokens": 200},
+        },
+    )
+
+    # 3a. Check ONLY `sub-prod-002` (unchecking `sub-vs-ent-001` Visual Studio Enterprise 订阅!)
+    put_sub2 = client.put(
+        "/api/v1/settings/connection",
+        json={
+            "workspace_mode": "demo_sandbox",
+            "auth_method": "az_cli",
+            "selected_subscriptions": ["sub-prod-002"],
+            "subscriptions_explicitly_configured": True,
+        },
+    )
+    assert put_sub2.status_code == 200
+    assert put_sub2.json()["settings"]["selected_subscriptions"] == ["sub-prod-002"]
+
+    inv_sub2 = client.get("/api/v1/foundry/inventory").json()
+    res_names_sub2 = [r["name"] for r in inv_sub2["resources"]]
+    assert "foundry-prod-sub2" in res_names_sub2
+    assert "biuch-vs-eastus2" not in res_names_sub2
+    host_acct = next(a for a in inv_sub2["accounts"] if a["id"] == "acct-host-default")
+    assert [s["subscription_id"] for s in host_acct["managed_subscriptions"]] == ["sub-prod-002"]
+
+    # Pulse, Ledger & 5D Analytics MUST exclude unchecked `sub-vs-ent-001` (`dev-vs@contoso.com`)!
+    ledger_sub2 = client.get("/api/v1/ledger?limit=50").json()["items"]
+    assert any(it["principal_email"] == "dev-prod@contoso.com" for it in ledger_sub2)
+    assert all(it["principal_email"] != "dev-vs@contoso.com" for it in ledger_sub2)
+    ana_sub2 = client.get("/api/v1/ledger/analytics?window_hours=24").json()
+    assert all(st["resource_name"] == "foundry-prod-sub2" for st in ana_sub2["unified_stream"])
+
+    # 3b. Uncheck ALL subscriptions (`selected_subscriptions=[]`, `subscriptions_explicitly_configured=True`)
+    put_empty = client.put(
+        "/api/v1/settings/connection",
+        json={
+            "workspace_mode": "demo_sandbox",
+            "auth_method": "az_cli",
+            "selected_subscriptions": [],
+            "subscriptions_explicitly_configured": True,
+        },
+    )
+    assert put_empty.status_code == 200
+    assert put_empty.json()["settings"]["selected_subscriptions"] == []
+    assert put_empty.json()["settings"]["subscriptions_explicitly_configured"] is True
+
+    inv_zero = client.get("/api/v1/foundry/inventory").json()
+    assert inv_zero["resources"] == []
+    assert inv_zero["quotas"] == []
+    pulse_zero = client.get("/api/v1/pulse?path_filter=all").json()
+    assert pulse_zero["window_24h"]["total_requests"] == 0
+    ana_zero = client.get("/api/v1/ledger/analytics?window_hours=24").json()
+    assert ana_zero["totals"]["calls"] == 0
+
+    # 4. Verify v5.1.1 -> v5.2.0 DB Upgrade Self-Heal of legacy fabricated `kv-<name[:16]>` & Live ARM Sync Upsert (`auth_migration_runs`)
+    with bundle.db.connect() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO foundry_resources (
+                id, name, subscription_id, resource_group, region, endpoint, kind, security_mode,
+                disable_local_auth, diagnostic_logging, key_vault_name, active_key_slot,
+                key1_masked, key2_masked, token_renewal_minutes, token_expires_at,
+                rotation_interval_days, last_rotated_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "res-legacy-aoai",
+                "AOAI-Ericwang",
+                "sub-vs-ent-001",
+                "rg-vs",
+                "eastus",
+                "https://aoai-ericwang.cognitiveservices.azure.com",
+                "OpenAI",
+                "key_vault",
+                0,
+                1,
+                "kv-AOAI-Ericwang",
+                "key1",
+                "live••••key1",
+                "live••••key2",
+                45,
+                "2026-12-02T12:00:00+00:00",
+                14,
+                "2026-12-02T00:00:00+00:00",
+                "2026-12-02T00:00:00+00:00",
+            ),
+        )
+    # Re-running schema init self-heals legacy `kv-AOAI-Ericwang` -> `''` immediately on boot!
+    bundle.db._init_schema()
+    with bundle.db.connect() as conn:
+        healed_kv = conn.execute("SELECT key_vault_name FROM foundry_resources WHERE id = 'res-legacy-aoai'").fetchone()["key_vault_name"]
+        assert healed_kv == ""
+
+
 
 
 

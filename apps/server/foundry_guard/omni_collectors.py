@@ -81,15 +81,17 @@ class OmniTelemetryCollector:
             return {"status": "already_running", "buckets_upserted": 0}
 
         try:
+            allowed_subs = self.db.get_effective_allowed_subscription_ids()
             with self.db.connect() as conn:
-                resources = [dict(r) for r in conn.execute("SELECT * FROM foundry_resources").fetchall()]
+                all_res = [dict(r) for r in conn.execute("SELECT * FROM foundry_resources").fetchall()]
+                resources = [r for r in all_res if (allowed_subs is None or r["subscription_id"] in allowed_subs)]
                 dep_models = {
                     (r["resource_name"], r["deployment_name"]): r["model_name"]
                     for r in conn.execute("SELECT resource_name, deployment_name, model_name FROM foundry_deployments").fetchall()
                 }
                 sub_acct_map = {
-                    r["subscription_id"]: r["account_id"]
-                    for r in conn.execute("SELECT subscription_id, account_id FROM subscription_registry").fetchall()
+                    r["subscription_id"]: (r["account_id"], str(r["tenant_id"] or ""))
+                    for r in conn.execute("SELECT subscription_id, account_id, tenant_id FROM subscription_registry").fetchall()
                 }
                 accts_by_id = {
                     r["id"]: dict(r)
@@ -117,14 +119,23 @@ class OmniTelemetryCollector:
                     rg = res["resource_group"]
                     r_name = res["name"]
                     reg = res["region"]
-                    acct_id = sub_acct_map.get(sub_id, "acct-host-default")
+                    acct_id, sub_tid = sub_acct_map.get(sub_id, ("acct-host-default", ""))
                     acct_obj = accts_by_id.get(acct_id)
 
                     if acct_id == "acct-host-default" or not acct_obj:
-                        arm_token = self.azure_ctl.get_bearer_token("https://management.azure.com")
+                        arm_token = self.azure_ctl.get_bearer_token(
+                            "https://management.azure.com",
+                            subscription_id=sub_id,
+                            tenant_override=sub_tid,
+                        )
                         arm_base = "https://management.azure.com"
                     else:
-                        arm_token = self.azure_ctl.multi_acct.get_account_token(acct_obj, scope_kind="arm")
+                        arm_token = self.azure_ctl.multi_acct.get_account_token(
+                            acct_obj,
+                            scope_kind="arm",
+                            subscription_id=sub_id,
+                            tenant_override=sub_tid,
+                        )
                         arm_base = self.azure_ctl.multi_acct.get_cloud_endpoints(acct_obj["cloud_env"])["arm_base"]
 
                     if not arm_token:
@@ -425,6 +436,8 @@ class OmniTelemetryCollector:
             if target_node_id:
                 sql += " WHERE g.id = ?"
                 params = (target_node_id,)
+            else:
+                sql += " WHERE COALESCE(g.archived_at, '') = '' AND g.action != 'dry_run_prepared'"
             nodes = [dict(r) for r in conn.execute(sql, params).fetchall()]
 
         if not nodes:

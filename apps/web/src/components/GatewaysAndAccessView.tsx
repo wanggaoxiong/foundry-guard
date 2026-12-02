@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
   Check,
@@ -50,13 +50,15 @@ interface GatewayNode {
   upstream_resource_name?: string;
   fg_bridge_url?: string;
   bind_host?: string;
+  archived_at?: string;
 }
 
 export const GatewaysBootstrapView: React.FC<{
   gateways: GatewayNode[];
+  archivedGateways?: GatewayNode[];
   resources?: FoundryResource[];
   onRefreshGateways: () => Promise<void>;
-}> = ({ gateways, resources = [], onRefreshGateways }) => {
+}> = ({ gateways, archivedGateways = [], resources = [], onRefreshGateways }) => {
   const [targetType, setTargetType] = useState<"local" | "ssh" | "external_url">("local");
   const [sshHost, setSshHost] = useState("ubuntu@10.0.1.24");
   const [sshPort, setSshPort] = useState(22);
@@ -73,6 +75,34 @@ export const GatewaysBootstrapView: React.FC<{
   const [port, setPort] = useState(4000);
   const [dryRun, setDryRun] = useState(true);
   const [copiedGenKey, setCopiedGenKey] = useState(false);
+  const [gwViewTab, setGwViewTab] = useState<"active" | "archived">("active");
+  const [deletingGwIds, setDeletingGwIds] = useState<string[]>([]);
+  const [pendingDeleteGw, setPendingDeleteGw] = useState<{ gw: GatewayNode; timerId: number } | null>(null);
+  const pendingDeleteRef = useRef<{ gw: GatewayNode; timerId: number } | null>(null);
+
+  const commitGatewayDeleteNow = async (nodeId: string) => {
+    try {
+      await apiFetch(`/api/v1/gateways/${nodeId}`, { method: "DELETE" });
+      await onRefreshGateways();
+    } catch {
+      // Ignore already-deleted or transient failure; refresh settles UI state
+    } finally {
+      setDeletingGwIds((prev) => prev.filter((id) => id !== nodeId));
+    }
+  };
+
+  useEffect(() => {
+    pendingDeleteRef.current = pendingDeleteGw;
+  }, [pendingDeleteGw]);
+
+  useEffect(() => {
+    return () => {
+      if (pendingDeleteRef.current) {
+        window.clearTimeout(pendingDeleteRef.current.timerId);
+        void apiFetch(`/api/v1/gateways/${pendingDeleteRef.current.gw.id}`, { method: "DELETE" }).catch(() => null);
+      }
+    };
+  }, []);
   const [previewData, setPreviewData] = useState<{
     discovered_models: string[];
     effective_bridge_url?: string;
@@ -397,22 +427,77 @@ export const GatewaysBootstrapView: React.FC<{
         <div className="apple-card p-6 lg:col-span-3 flex flex-col justify-between space-y-4">
           <div>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-[15px] font-semibold text-[#1D1D1F]">流水线执行回执与已纳管网关节点</h3>
-              <ActionButton
-                size="sm"
-                variant="secondary"
-                label="立即拉取远端网关日志"
-                busyLabel="正在轮询远端日志..."
-                doneLabel="日志已同步至账本"
-                actionHint="主动请求已注册 LiteLLM (/spend/logs) 与 NewAPI (/api/log) 接口，穿透内网 NAT 拉回调用明细并去重入库"
-                icon={<RefreshCw className="h-3 w-3" />}
-                onClick={pollRemoteLogs}
-              />
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-[15px] font-semibold text-[#1D1D1F]">流水线执行回执与已纳管网关节点</h3>
+                <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[11.5px]">
+                  <button
+                    type="button"
+                    onClick={() => setGwViewTab("active")}
+                    className={`rounded-lg px-2.5 py-1 font-medium transition ${
+                      gwViewTab === "active" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"
+                    }`}
+                  >
+                    在线纳管 ({gateways.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setGwViewTab("archived")}
+                    className={`rounded-lg px-2.5 py-1 font-medium transition ${
+                      gwViewTab === "archived" ? "bg-white text-[#1D1D1F] shadow-2xs" : "text-[#515154]"
+                    }`}
+                  >
+                    已归档 ({archivedGateways.length})
+                  </button>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {gwViewTab === "active" &&
+                  gateways.some(
+                    (g) =>
+                      g.action === "dry_run_prepared" ||
+                      Boolean(
+                        g.last_poll_status &&
+                          !["ok", "ready", "dry_run_preview", "missing_admin_key"].includes(g.last_poll_status)
+                      )
+                  ) && (
+                    <ActionButton
+                      size="sm"
+                      variant="secondary"
+                      label="一键归档预演/离线节点"
+                      busyLabel="归档中..."
+                      doneLabel="已归档"
+                      onClick={async () => {
+                        const res = await apiFetch<{ archived_count: number }>("/api/v1/gateways/archive-unreachable", {
+                          method: "POST",
+                        });
+                        setProbeMsg(`已将 ${res.archived_count} 个预演或未就绪网关移入归档视图，停止后台无效轮询。`);
+                        await onRefreshGateways();
+                      }}
+                    />
+                  )}
+                <ActionButton
+                  size="sm"
+                  variant="secondary"
+                  label="立即拉取远端网关日志"
+                  busyLabel="正在轮询远端日志..."
+                  doneLabel="日志已同步至账本"
+                  actionHint="主动请求已注册 LiteLLM (/spend/logs) 与 NewAPI (/api/log) 接口，穿透内网 NAT 拉回调用明细并去重入库"
+                  icon={<RefreshCw className="h-3 w-3" />}
+                  onClick={pollRemoteLogs}
+                />
+              </div>
             </div>
 
             {probeMsg && (
-              <div className="mt-3 rounded-xl bg-emerald-50 border border-emerald-500/20 px-3.5 py-2 text-[12px] font-mono-tabular text-emerald-900">
-                {probeMsg}
+              <div className="mt-3 rounded-xl bg-emerald-50 border border-emerald-500/20 px-3.5 py-2 text-[12px] font-mono-tabular text-emerald-900 flex items-center justify-between gap-2">
+                <span>{probeMsg}</span>
+                <button
+                  type="button"
+                  onClick={() => setProbeMsg(null)}
+                  className="shrink-0 rounded-full px-2 py-0.5 text-[11px] text-emerald-900 hover:bg-emerald-500/15"
+                >
+                  关闭 ×
+                </button>
               </div>
             )}
 
@@ -423,20 +508,29 @@ export const GatewaysBootstrapView: React.FC<{
                   <span className="font-semibold text-emerald-400">
                     所见即所得配置预演（零落库副作用 · 已自动注入 {previewData.discovered_models.length} 个 Foundry 模型）
                   </span>
-                  <div className="inline-flex rounded-lg bg-white/10 p-0.5">
+                  <div className="flex items-center gap-1.5">
+                    <div className="inline-flex rounded-lg bg-white/10 p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewTab("config")}
+                        className={`rounded-md px-2.5 py-0.5 ${previewTab === "config" ? "bg-white text-[#1D1D1F] font-semibold" : "text-white/80"}`}
+                      >
+                        {engine === "litellm" ? "litellm_config.yaml" : "NewAPI Channel JSON"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewTab("compose")}
+                        className={`rounded-md px-2.5 py-0.5 ${previewTab === "compose" ? "bg-white text-[#1D1D1F] font-semibold" : "text-white/80"}`}
+                      >
+                        docker-compose.yml
+                      </button>
+                    </div>
                     <button
                       type="button"
-                      onClick={() => setPreviewTab("config")}
-                      className={`rounded-md px-2.5 py-0.5 ${previewTab === "config" ? "bg-white text-[#1D1D1F] font-semibold" : "text-white/80"}`}
+                      onClick={() => setPreviewData(null)}
+                      className="rounded-md bg-white/10 px-2 py-0.5 text-white/80 hover:bg-white/20"
                     >
-                      {engine === "litellm" ? "litellm_config.yaml" : "NewAPI Channel JSON"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPreviewTab("compose")}
-                      className={`rounded-md px-2.5 py-0.5 ${previewTab === "compose" ? "bg-white text-[#1D1D1F] font-semibold" : "text-white/80"}`}
-                    >
-                      docker-compose.yml
+                      收起 ×
                     </button>
                   </div>
                 </div>
@@ -475,88 +569,169 @@ export const GatewaysBootstrapView: React.FC<{
 
             {lastReport && (
               <div className="mt-4 rounded-xl bg-[#1D1D1F] p-4 text-[12px] text-white font-mono-tabular overflow-x-auto">
-                <div className="text-emerald-400 mb-1">
-                  # Execution Result: {String(lastReport.action || "completed")} | skipped_install={String(lastReport.skipped_install)}
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <span className="text-emerald-400">
+                    # Execution Result: {String(lastReport.action || "completed")} | skipped_install={String(lastReport.skipped_install)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setLastReport(null)}
+                    className="rounded-md bg-white/10 px-2 py-0.5 font-sans text-[11px] text-white/80 hover:bg-white/20"
+                  >
+                    收起回执 ×
+                  </button>
                 </div>
                 <pre className="text-[11px] text-white/85">{JSON.stringify(lastReport, null, 2)}</pre>
               </div>
             )}
 
             <div className="mt-4 space-y-3">
-              {gateways.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-black/10 p-6 text-center text-[13px] text-[#86868B]">
-                  尚未纳管外部网关。点击左侧按钮扫描本机或远程 Ubuntu / CentOS / macOS 节点。
-                </div>
-              ) : (
-                gateways.map((gw) => {
-                  const pollOk = !gw.last_poll_status || gw.last_poll_status === "ok" || gw.last_poll_status === "ready";
+              {(() => {
+                const visibleList = (gwViewTab === "active" ? gateways : archivedGateways).filter(
+                  (g) => !deletingGwIds.includes(g.id)
+                );
+                if (visibleList.length === 0) {
                   return (
-                  <div key={gw.id} className="rounded-xl border border-black/[0.06] bg-[#F5F5F7]/60 p-4 flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className={`h-2 w-2 rounded-full ${pollOk ? "bg-emerald-500" : "bg-amber-500"}`} />
-                        <span className="text-[14px] font-semibold text-[#1D1D1F]">{gw.name}</span>
-                        <span className="rounded-full bg-white px-2.5 py-0.5 text-[11px] font-mono-tabular border border-black/[0.06]">
-                          {gw.skipped_install ? "✓ 已存在 · 跳过重复安装 (Adopted)" : "✓ 编排清单就绪"}
-                        </span>
-                        {gw.upstream_resource_name && (
-                          <span className="rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[10.5px] font-mono-tabular text-[#0071E3]">
-                            上游: {gw.upstream_resource_name}
-                          </span>
-                        )}
-                        {!pollOk && (
-                          <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-mono-tabular text-amber-900">
-                            日志轮询: {gw.last_poll_status}
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-1 text-[12px] text-[#515154] font-mono-tabular">
-                        OS: {gw.os_family} · Endpoint: {gw.endpoint} · 网卡: {gw.bind_host || "127.0.0.1"} · 模式: {gw.upstream_mode || "fg_bridge"}
-                      </div>
+                    <div className="rounded-xl border border-dashed border-black/10 p-6 text-center text-[13px] text-[#86868B]">
+                      {gwViewTab === "active"
+                        ? "尚未纳管活跃外部网关。取消勾选左侧「安全预演模式」并点击装配，即可一键部署或纳管节点。"
+                        : "暂无已归档网关节点。"}
                     </div>
-                    <div className="text-right text-[12px] space-y-1.5">
-                      <div className="font-semibold text-[#1D1D1F]">
-                        已绑定 {gw.synced_models_count} 个模型 · 归集 {gw.ingested_count ?? 0} 条日志
-                      </div>
-                      <div className="flex items-center justify-end gap-1.5">
-                        <ActionButton
-                          size="sm"
-                          variant="secondary"
-                          label="连通拨测"
-                          busyLabel="探测中..."
-                          doneLabel="已探测"
-                          icon={<Activity className="h-3 w-3" />}
-                          onClick={async () => {
-                            const pr = await apiFetch<{ healthy: boolean; latency_ms: number; detail: string }>(
-                              `/api/v1/gateways/${gw.id}/probe`,
-                              { method: "POST" }
-                            );
-                            setProbeMsg(`${gw.name}: ${pr.healthy ? "✓ 在线健康" : "⚠ 未就绪"} (${pr.detail} · ${pr.latency_ms}ms)`);
-                          }}
-                        />
-                        <ActionButton
-                          size="sm"
-                          variant="secondary"
-                          label="同步模型渠道"
-                          busyLabel="推送中..."
-                          doneLabel="已推送"
-                          onClick={async () => {
-                            const sr = await apiFetch<{ status: string; pushed_models: number }>(
-                              `/api/v1/gateways/${gw.id}/sync-channels`,
-                              { method: "POST" }
-                            );
-                            setProbeMsg(`${gw.name} 渠道同步结果: ${sr.status} (${sr.pushed_models} models)`);
-                            await onRefreshGateways();
-                          }}
-                        />
-                      </div>
-                    </div>
-                  </div>
                   );
-                })
-              )}
+                }
+                return visibleList.map((gw) => {
+                  const isDryRunNode = gw.action === "dry_run_prepared";
+                  const pollOk =
+                    !isDryRunNode &&
+                    (!gw.last_poll_status || gw.last_poll_status === "ok" || gw.last_poll_status === "ready");
+                  return (
+                    <div key={gw.id} className="rounded-xl border border-black/[0.06] bg-[#F5F5F7]/60 p-4 flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className={`h-2 w-2 rounded-full ${pollOk ? "bg-emerald-500" : "bg-amber-500"}`} />
+                          <span className="text-[14px] font-semibold text-[#1D1D1F]">{gw.name}</span>
+                          <span className="rounded-full bg-white px-2.5 py-0.5 text-[11px] font-mono-tabular border border-black/[0.06]">
+                            {isDryRunNode
+                              ? "预演清单 (未拉起容器)"
+                              : gw.skipped_install
+                              ? "✓ 已存在 · 跳过重复安装 (Adopted)"
+                              : "✓ 容器已部署"}
+                          </span>
+                          {gw.upstream_resource_name && (
+                            <span className="rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[10.5px] font-mono-tabular text-[#0071E3]">
+                              上游: {gw.upstream_resource_name}
+                            </span>
+                          )}
+                          {!pollOk && !isDryRunNode && (
+                            <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-mono-tabular text-amber-900">
+                              日志轮询: {gw.last_poll_status}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-1 text-[12px] text-[#515154] font-mono-tabular">
+                          OS: {gw.os_family} · Endpoint: {gw.endpoint} · 网卡: {gw.bind_host || "127.0.0.1"} · 模式: {gw.upstream_mode || "fg_bridge"}
+                        </div>
+                      </div>
+                      <div className="text-right text-[12px] space-y-1.5">
+                        <div className="font-semibold text-[#1D1D1F]">
+                          已绑定 {gw.synced_models_count} 个模型 · 归集 {gw.ingested_count ?? 0} 条日志
+                        </div>
+                        <div className="flex flex-wrap items-center justify-end gap-1.5">
+                          {gwViewTab === "active" && (
+                            <>
+                              <ActionButton
+                                size="sm"
+                                variant="secondary"
+                                label="连通拨测"
+                                busyLabel="探测中..."
+                                doneLabel="已探测"
+                                icon={<Activity className="h-3 w-3" />}
+                                onClick={async () => {
+                                  const pr = await apiFetch<{ healthy: boolean; latency_ms: number; detail: string }>(
+                                    `/api/v1/gateways/${gw.id}/probe`,
+                                    { method: "POST" }
+                                  );
+                                  setProbeMsg(`${gw.name}: ${pr.healthy ? "✓ 在线健康" : "⚠ 未就绪"} (${pr.detail} · ${pr.latency_ms}ms)`);
+                                  await onRefreshGateways();
+                                }}
+                              />
+                              <ActionButton
+                                size="sm"
+                                variant="secondary"
+                                label="同步模型渠道"
+                                busyLabel="推送中..."
+                                doneLabel="已推送"
+                                onClick={async () => {
+                                  const sr = await apiFetch<{ status: string; pushed_models: number }>(
+                                    `/api/v1/gateways/${gw.id}/sync-channels`,
+                                    { method: "POST" }
+                                  );
+                                  setProbeMsg(`${gw.name} 渠道同步结果: ${sr.status} (${sr.pushed_models} models)`);
+                                  await onRefreshGateways();
+                                }}
+                              />
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await apiFetch(`/api/v1/gateways/${gw.id}/archive`, { method: "POST" });
+                                  await onRefreshGateways();
+                                }}
+                                className="rounded-full border border-black/10 bg-white px-2.5 py-1 text-[11px] font-medium text-[#515154] hover:bg-black/5"
+                              >
+                                归档
+                              </button>
+                            </>
+                          )}
+                          {gwViewTab === "archived" && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await apiFetch(`/api/v1/gateways/${gw.id}/unarchive`, { method: "POST" });
+                                await onRefreshGateways();
+                              }}
+                              className="rounded-full border border-[#0071E3]/30 bg-white px-2.5 py-1 text-[11px] font-medium text-[#0071E3] hover:bg-[#0071E3]/10"
+                            >
+                              恢复纳管
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (pendingDeleteGw) {
+                                window.clearTimeout(pendingDeleteGw.timerId);
+                                void commitGatewayDeleteNow(pendingDeleteGw.gw.id);
+                              }
+                              setDeletingGwIds((prev) => (prev.includes(gw.id) ? prev : [...prev, gw.id]));
+                              const timerId = window.setTimeout(() => {
+                                setPendingDeleteGw((cur) => (cur?.gw.id === gw.id ? null : cur));
+                                void commitGatewayDeleteNow(gw.id);
+                              }, 3200);
+                              setPendingDeleteGw({ gw, timerId });
+                            }}
+                            className="rounded-full border border-red-500/20 bg-white px-2.5 py-1 text-[11px] font-medium text-red-700 hover:bg-red-50"
+                          >
+                            删除
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                });
+              })()}
             </div>
           </div>
+
+          <UndoToastBar
+            message={pendingDeleteGw ? `即将移除网关节点「${pendingDeleteGw.gw.name}」（保留历史账本记录）` : null}
+            onUndo={() => {
+              if (pendingDeleteGw) {
+                window.clearTimeout(pendingDeleteGw.timerId);
+                setDeletingGwIds((prev) => prev.filter((id) => id !== pendingDeleteGw.gw.id));
+                setPendingDeleteGw(null);
+              }
+            }}
+            onDismiss={() => setPendingDeleteGw(null)}
+          />
 
           <div className="rounded-xl bg-[#F5F5F7] p-3.5 text-[12px] text-[#515154]">
             命令行独立一键执行：<code className="font-mono-tabular text-[#1D1D1F]">./packages/bootstrap/bootstrap-gateway.sh --engine litellm --mode auto</code>
@@ -887,6 +1062,13 @@ export const AccessAndKeysView: React.FC<{
       };
     }
     if (mode === "key_vault") {
+      if (!res.key_vault_name) {
+        return {
+          border: "border-l-4 border-l-amber-500 border-black/[0.06]",
+          badgeBg: "bg-amber-500/15 text-amber-900",
+          badgeText: "● 静态 API Key",
+        };
+      }
       return {
         border: "border-l-4 border-l-[#0071E3] border-black/[0.06]",
         badgeBg: "bg-[#0071E3]/12 text-[#0071E3]",
@@ -1103,16 +1285,28 @@ export const AccessAndKeysView: React.FC<{
                   )}
 
                   {r.security_mode === "key_vault" && (
-                    <div className="rounded-xl bg-[#0071E3]/[0.05] border border-[#0071E3]/15 p-3 text-[11px] space-y-1">
+                    <div
+                      className={`rounded-xl p-3 text-[11px] space-y-1 border ${
+                        r.key_vault_name
+                          ? "bg-[#0071E3]/[0.05] border-[#0071E3]/15"
+                          : "bg-amber-50/70 border-amber-500/20"
+                      }`}
+                    >
                       <div className="font-semibold text-[#1D1D1F] flex items-center justify-between gap-1">
-                        <span>密钥托管于 Azure Key Vault</span>
+                        <span>{r.key_vault_name ? "密钥托管于 Azure Key Vault" : "云端静态 API Key 开启（尚未托管 Key Vault）"}</span>
                         {r.disable_local_auth === 0 && (
                           <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] text-amber-900">云端静态Key开启</span>
                         )}
                       </div>
-                      <div className="font-mono-tabular text-[#515154] truncate">
-                        Vault: {r.key_vault_name} · Secret: foundry-{r.name}-key
-                      </div>
+                      {r.key_vault_name ? (
+                        <div className="font-mono-tabular text-[#515154] truncate">
+                          Vault: {r.key_vault_name} · Secret: foundry-{r.name}-key
+                        </div>
+                      ) : (
+                        <div className="text-[#515154]">
+                          当前资源允许明文 API Key 访问，建议点击下方「鉴权改造向导」一键升级为 Entra 免密或托管至真实 Key Vault。
+                        </div>
+                      )}
                       <div className="text-[#86868B]">支持将现有 API Key 自动改造成 Entra 免密或双 Key 轮换。</div>
                     </div>
                   )}
@@ -1134,14 +1328,19 @@ export const AccessAndKeysView: React.FC<{
 
                   {quickProbe && (
                     <div
-                      className={`rounded-xl border px-3 py-2 text-[11px] font-mono-tabular ${
+                      className={`rounded-xl border px-3 py-2 text-[11px] font-mono-tabular space-y-0.5 ${
                         quickProbe.ok
                           ? "border-emerald-500/25 bg-emerald-50/70 text-emerald-900"
                           : "border-red-500/25 bg-red-50/70 text-red-800"
                       }`}
                     >
-                      {quickProbe.ok ? "✓ 连通实测通过" : "⚠ 连通探测异常"} · {quickProbe.model_tested} · HTTP{" "}
-                      {quickProbe.status_code} ({quickProbe.latency_ms}ms)
+                      <div>
+                        {quickProbe.ok ? "✓ 连通实测通过" : "⚠ 连通探测异常"} · {quickProbe.model_tested} · HTTP{" "}
+                        {quickProbe.status_code} ({quickProbe.latency_ms}ms)
+                      </div>
+                      {quickProbe.detail && (
+                        <div className="font-sans text-[10.5px] opacity-90 break-words">{quickProbe.detail}</div>
+                      )}
                     </div>
                   )}
                 </div>

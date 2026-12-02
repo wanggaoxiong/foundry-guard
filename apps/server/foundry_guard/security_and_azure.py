@@ -156,16 +156,24 @@ class AzureFoundryControlEngine:
             self._token_cache.clear()
         self._last_sync_ts = 0.0
 
-    def get_bearer_token(self, scope_resource: str = "https://management.azure.com") -> str | None:
+    def get_bearer_token(
+        self,
+        scope_resource: str = "https://management.azure.com",
+        *,
+        subscription_id: str = "",
+        tenant_override: str = "",
+    ) -> str | None:
         if self.mode == "twin":
             return None
         cfg = self.db.get_setting("connection_settings")
         if cfg.get("workspace_mode") == "demo_sandbox":
             return None
 
+        eff_tenant = (tenant_override or cfg.get("tenant_id") or "").strip()
+        cache_key = f"{scope_resource}|{eff_tenant}|{subscription_id}"
         now = time.monotonic()
         with self._token_lock:
-            cached = self._token_cache.get(scope_resource)
+            cached = self._token_cache.get(cache_key)
             if cached and cached[1] > now:
                 return cached[0]
 
@@ -177,10 +185,10 @@ class AzureFoundryControlEngine:
             token = fetch_imds_managed_identity_token(scope_resource, client_id=str(cfg.get("client_id") or ""))
 
         # Method 1: Service Principal Pure HTTPS (Zero az CLI dependency)
-        elif auth_method == "service_principal" and cfg.get("tenant_id") and cfg.get("client_id") and cfg.get("client_secret"):
+        elif auth_method == "service_principal" and eff_tenant and cfg.get("client_id") and cfg.get("client_secret"):
             try:
                 resp = httpx.post(
-                    f"https://login.microsoftonline.com/{cfg['tenant_id']}/oauth2/v2.0/token",
+                    f"https://login.microsoftonline.com/{eff_tenant}/oauth2/v2.0/token",
                     data={
                         "grant_type": "client_credentials",
                         "client_id": cfg["client_id"],
@@ -199,46 +207,64 @@ class AzureFoundryControlEngine:
         elif auth_method == "bearer_token" and cfg.get("bearer_token"):
             token = str(cfg["bearer_token"]).strip()
 
-        # Method 3 (Default Golden Path): Borrow token once from local `az` CLI & cache for 45m
+        # Method 3 (Default Golden Path): Borrow token from local `az` CLI (scoped to exact subscription/tenant!) & cache for 45m
         if not token:
             az_bin = self.az_manager.resolve_az_binary()
             if az_bin:
-                try:
-                    proc = subprocess.run(
-                        [az_bin, "account", "get-access-token", "--resource", scope_resource, "--output", "json"],
-                        capture_output=True,
-                        text=True,
-                        timeout=7,
-                        check=False,
-                    )
-                    if proc.returncode == 0:
-                        payload = json.loads(proc.stdout)
-                        token = payload.get("accessToken")
-                except Exception:
-                    token = None
+                attempts: list[list[str]] = []
+                if subscription_id:
+                    attempts.append([az_bin, "account", "get-access-token", "--resource", scope_resource, "--subscription", subscription_id, "--output", "json"])
+                if eff_tenant:
+                    attempts.append([az_bin, "account", "get-access-token", "--resource", scope_resource, "--tenant", eff_tenant, "--output", "json"])
+                attempts.append([az_bin, "account", "get-access-token", "--resource", scope_resource, "--output", "json"])
+                for cmd in attempts:
+                    try:
+                        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=7, check=False)
+                        if proc.returncode == 0:
+                            payload = json.loads(proc.stdout)
+                            token = payload.get("accessToken")
+                            if token:
+                                break
+                    except Exception:
+                        continue
 
         if token:
             with self._token_lock:
-                self._token_cache[scope_resource] = (token, now + 2700.0)
+                self._token_cache[cache_key] = (token, now + 2700.0)
         return token
 
     def get_cognitive_bearer_token(self) -> str | None:
         return self.get_bearer_token("https://cognitiveservices.azure.com")
 
     def get_resource_cognitive_token(self, resource_row: dict[str, Any]) -> str | None:
-        """Resolves cognitive-services Bearer token for the exact cloud_account & sovereign cloud owning this resource."""
+        """Resolves cognitive-services Bearer token for the exact cloud_account, tenant & subscription owning this resource."""
         sub_id = str(resource_row.get("subscription_id") or "")
+        reg_tid = str(resource_row.get("tenant_id") or "")
         if sub_id and self.multi_acct is not None:
             with self.db.connect() as conn:
-                reg = conn.execute("SELECT account_id FROM subscription_registry WHERE subscription_id = ?", (sub_id,)).fetchone()
+                reg = conn.execute(
+                    "SELECT account_id, tenant_id FROM subscription_registry WHERE subscription_id = ?",
+                    (sub_id,),
+                ).fetchone()
+                if reg and reg["tenant_id"]:
+                    reg_tid = str(reg["tenant_id"])
                 acct_id = reg["account_id"] if reg else "acct-host-default"
                 if acct_id and acct_id != "acct-host-default":
                     acct = conn.execute("SELECT * FROM cloud_accounts WHERE id = ? AND enabled = 1", (acct_id,)).fetchone()
                     if acct:
-                        tok = self.multi_acct.get_account_token(dict(acct), scope_kind="cognitive")
+                        tok = self.multi_acct.get_account_token(
+                            dict(acct),
+                            scope_kind="cognitive",
+                            subscription_id=sub_id,
+                            tenant_override=reg_tid,
+                        )
                         if tok:
                             return tok
-        return self.get_cognitive_bearer_token()
+        return self.get_bearer_token(
+            "https://cognitiveservices.azure.com",
+            subscription_id=sub_id,
+            tenant_override=reg_tid,
+        )
 
     def _require_l3_mutation_consent(self, execute_live: bool, action_desc: str) -> None:
         if not execute_live or self.mode == "twin":
@@ -395,23 +421,28 @@ class AzureFoundryControlEngine:
             except Exception:
                 continue
 
-        if reg_rows:
-            with self.db.connect() as conn:
-                conn.executemany(
-                    """
-                    INSERT OR REPLACE INTO subscription_registry (
-                        subscription_id, subscription_name, account_id, account_alias, tenant_id, cloud_env, synced_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    reg_rows,
-                )
-
-        # Resilient Fallback 1: Read 0ms offline local `az account list` cache if ARM HTTPS timed out!
-        if not all_parsed:
-            az_bin = self.az_manager.resolve_az_binary()
-            if az_bin:
+        # Always merge multi-tenant local `az account list --all` subscriptions (ARM /subscriptions only queries the active default tenant!)
+        az_bin = self.az_manager.resolve_az_binary()
+        if az_bin:
+            cli_profiles: list[tuple[str, str, str, dict[str, str]]] = []
+            for acct in accounts:
+                if acct["id"] == "acct-host-default":
+                    cli_profiles.append((acct["id"], acct["alias"], acct["cloud_env"], os.environ.copy()))
+                elif acct.get("auth_type") == "isolated_az_profile" and acct.get("az_config_dir"):
+                    if (Path(acct["az_config_dir"]) / "azureProfile.json").exists():
+                        p_env = os.environ.copy()
+                        p_env["AZURE_CONFIG_DIR"] = str(acct["az_config_dir"])
+                        cli_profiles.append((acct["id"], acct["alias"], acct["cloud_env"], p_env))
+            for prof_acct_id, prof_alias, prof_cloud, prof_env in cli_profiles:
                 try:
-                    proc = subprocess.run([az_bin, "account", "list", "--output", "json"], capture_output=True, text=True, timeout=4, check=False)
+                    proc = subprocess.run(
+                        [az_bin, "account", "list", "--all", "--output", "json"],
+                        env=prof_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        check=False,
+                    )
                     if proc.returncode == 0:
                         for s in json.loads(proc.stdout):
                             if s.get("state") and s.get("state") != "Enabled":
@@ -428,27 +459,28 @@ class AzureFoundryControlEngine:
                                     "name": sname,
                                     "state": "Enabled",
                                     "is_default": bool(s.get("isDefault")) or sid == default_sub_id,
-                                    "account_id": "acct-host-default",
-                                    "account_alias": "本机默认 Azure CLI 账号 (~/.azure)",
-                                    "cloud_env": "AzureCloud",
+                                    "account_id": prof_acct_id,
+                                    "account_alias": prof_alias,
+                                    "cloud_env": prof_cloud,
                                     "tenant_id": tid,
                                 }
                             )
-                            reg_rows.append((sid, sname, "acct-host-default", "本机默认 Azure CLI 账号 (~/.azure)", tid, "AzureCloud", now_iso))
-                        if reg_rows:
-                            with self.db.connect() as conn:
-                                conn.executemany(
-                                    """
-                                    INSERT OR REPLACE INTO subscription_registry (
-                                        subscription_id, subscription_name, account_id, account_alias, tenant_id, cloud_env, synced_at
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                                    """,
-                                    reg_rows,
-                                )
+                            reg_rows.append((sid, sname, prof_acct_id, prof_alias, tid, prof_cloud, now_iso))
                 except Exception:
-                    pass
+                    continue
 
-        # Resilient Fallback 2: Read previously persisted subscription_registry rows from SQLite!
+        if reg_rows:
+            with self.db.connect() as conn:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO subscription_registry (
+                        subscription_id, subscription_name, account_id, account_alias, tenant_id, cloud_env, synced_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    reg_rows,
+                )
+
+        # Resilient Fallback: Read previously persisted subscription_registry rows from SQLite if offline!
         if not all_parsed:
             with self.db.connect() as conn:
                 cached_regs = conn.execute("SELECT * FROM subscription_registry ORDER BY subscription_name ASC").fetchall()
@@ -481,6 +513,10 @@ class AzureFoundryControlEngine:
                 self.list_subscriptions(force=False)
                 with self.db.connect() as conn:
                     accounts = [dict(r) for r in conn.execute("SELECT * FROM cloud_accounts WHERE enabled = 1 ORDER BY created_at ASC").fetchall()]
+                    sub_tenant_map = {
+                        str(r["subscription_id"]): str(r["tenant_id"] or "")
+                        for r in conn.execute("SELECT subscription_id, tenant_id FROM subscription_registry").fetchall()
+                    }
 
                 now_iso = utc_now_iso()
                 exp_iso = (datetime.now(timezone.utc) + timedelta(minutes=50)).replace(microsecond=0).isoformat()
@@ -494,29 +530,28 @@ class AzureFoundryControlEngine:
                 account_slots: dict[str, dict[str, int]] = {}
                 self._last_network_warning = None
 
+                host_explicit_subs = bool(cfg.get("subscriptions_explicitly_configured")) or bool(cfg.get("selected_subscriptions"))
+
                 for acct in accounts:
-                    arm_token = (
-                        self.get_bearer_token("https://management.azure.com")
-                        if acct["id"] == "acct-host-default"
-                        else self.multi_acct.get_account_token(acct, scope_kind="arm")
-                    )
-                    if not arm_token:
-                        continue
                     arm_base = self.multi_acct.get_cloud_endpoints(acct["cloud_env"])["arm_base"]
                     acct_subs = json.loads(acct.get("selected_subscriptions_json") or "[]")
-                    if acct["id"] == "acct-host-default" and not acct_subs:
-                        acct_subs = list(cfg.get("selected_subscriptions") or [])
-                        if not acct_subs and status.get("subscription_id"):
-                            acct_subs = [str(status["subscription_id"])]
-                        if not acct_subs:
-                            with self.db.connect() as conn:
-                                acct_subs = [
-                                    r["subscription_id"]
-                                    for r in conn.execute(
-                                        "SELECT subscription_id FROM subscription_registry WHERE account_id = 'acct-host-default' LIMIT 32"
-                                    ).fetchall()
-                                ]
-                    elif not acct_subs:
+                    acct_subs_configured = bool(acct.get("subscriptions_configured") or 0) or bool(acct_subs)
+
+                    if acct["id"] == "acct-host-default":
+                        if host_explicit_subs:
+                            acct_subs = list(cfg.get("selected_subscriptions") or [])
+                        elif not acct_subs:
+                            if status.get("subscription_id"):
+                                acct_subs = [str(status["subscription_id"])]
+                            else:
+                                with self.db.connect() as conn:
+                                    acct_subs = [
+                                        r["subscription_id"]
+                                        for r in conn.execute(
+                                            "SELECT subscription_id FROM subscription_registry WHERE account_id = 'acct-host-default' LIMIT 32"
+                                        ).fetchall()
+                                    ]
+                    elif not acct_subs_configured:
                         with self.db.connect() as conn:
                             acct_subs = [
                                 r["subscription_id"]
@@ -530,9 +565,22 @@ class AzureFoundryControlEngine:
                         continue
 
                     active_regions: set[str] = set()
-                    headers = {"Authorization": f"Bearer {arm_token}"}
-                    with build_resilient_http_client(headers=headers) as http:
+                    with build_resilient_http_client() as http:
                         for sub_id in acct_subs[:32]:
+                            sub_tid = sub_tenant_map.get(sub_id, "")
+                            sub_arm_token = (
+                                self.get_bearer_token("https://management.azure.com", subscription_id=sub_id, tenant_override=sub_tid)
+                                if acct["id"] == "acct-host-default"
+                                else self.multi_acct.get_account_token(
+                                    acct,
+                                    scope_kind="arm",
+                                    subscription_id=sub_id,
+                                    tenant_override=sub_tid,
+                                )
+                            )
+                            if not sub_arm_token:
+                                continue
+                            http.headers["Authorization"] = f"Bearer {sub_arm_token}"
                             acct_body = self._safe_get_json(
                                 http,
                                 f"{arm_base}/subscriptions/{sub_id}/resources",
@@ -590,7 +638,12 @@ class AzureFoundryControlEngine:
                                 region = r_acct.get("location", "eastus").lower().replace(" ", "")
                                 active_regions.add(region)
                                 props = r_acct.get("properties") or {}
-                                endpoint = props.get("endpoint") or f"https://{name}.cognitiveservices.azure.com"
+                                ep_map = props.get("endpoints") or {}
+                                endpoint = (
+                                    ep_map.get("OpenAI Language Model Instance API")
+                                    or props.get("endpoint")
+                                    or f"https://{name}.cognitiveservices.azure.com"
+                                )
                                 disable_local = 1 if props.get("disableLocalAuth") else 0
                                 rg = _extract_rg_from_arm_id(r_acct.get("id", ""))
                                 synced_res_rows.append(
@@ -605,7 +658,7 @@ class AzureFoundryControlEngine:
                                         "entra_rbac" if disable_local else "key_vault",
                                         disable_local,
                                         1 if has_diag else 0,
-                                        f"kv-{name[:16]}",
+                                        "",
                                         "key1",
                                         "live••••••••••••••••••••key1",
                                         "live••••••••••••••••••••key2",
@@ -717,6 +770,17 @@ class AzureFoundryControlEngine:
                                 kind = excluded.kind,
                                 disable_local_auth = excluded.disable_local_auth,
                                 security_mode = CASE WHEN excluded.disable_local_auth = 1 THEN 'entra_rbac' ELSE foundry_resources.security_mode END,
+                                key_vault_name = CASE
+                                    WHEN foundry_resources.key_vault_name = ('kv-' || substr(foundry_resources.name, 1, 16))
+                                         AND NOT EXISTS (
+                                             SELECT 1 FROM auth_migration_runs m
+                                             WHERE m.resource_id = foundry_resources.id
+                                               AND m.to_mode = 'key_vault'
+                                               AND m.status = 'succeeded'
+                                         )
+                                    THEN ''
+                                    ELSE foundry_resources.key_vault_name
+                                END,
                                 diagnostic_logging = excluded.diagnostic_logging
                             """,
                             r_row,
@@ -800,6 +864,9 @@ class AzureFoundryControlEngine:
                     self.db.set_setting("connection_settings", updated_brain_cfg)
                 if account_slots:
                     self.db.set_setting("account_slots", account_slots)
+                allowed_after_sync = self.db.get_effective_allowed_subscription_ids()
+                if allowed_after_sync is not None:
+                    self.db.prune_unselected_subscription_assets(allowed_after_sync)
 
                 self._last_sync_ts = time.monotonic()
                 self._last_synced_iso = now_iso
@@ -818,19 +885,23 @@ class AzureFoundryControlEngine:
         """
         status = self.detect_az_cli_status(force=force_refresh)
         cfg = self.db.get_setting("connection_settings")
+        allowed_subs = self.db.get_effective_allowed_subscription_ids() if (self.mode != "twin" and cfg.get("workspace_mode") != "demo_sandbox") else self.db.get_effective_allowed_subscription_ids()
         discovered_live = 0
         discovered_projects = 0
         discovered_deployments = 0
 
         can_pull = status.get("logged_in") and self.mode != "twin" and cfg.get("workspace_mode") != "demo_sandbox"
         if can_pull:
+            if allowed_subs is not None:
+                self.db.prune_unselected_subscription_assets(allowed_subs)
             with self.db.connect() as conn:
                 has_cached_rows = conn.execute("SELECT COUNT(*) AS cnt FROM foundry_resources").fetchone()["cnt"] > 0
 
             age_s = (time.monotonic() - self._last_sync_ts) if self._last_sync_ts > 0 else 999999.0
-            if force_refresh or not has_cached_rows:
+            has_target_subs = allowed_subs is None or len(allowed_subs) > 0
+            if force_refresh or (not has_cached_rows and has_target_subs):
                 discovered_live, discovered_projects, discovered_deployments = self._pull_cloud_inventory_sync(status, cfg)
-            elif age_s > 300.0 and not self._bg_syncing:
+            elif age_s > 300.0 and not self._bg_syncing and has_target_subs:
                 threading.Thread(target=self._pull_cloud_inventory_sync, args=(status, cfg), daemon=True).start()
             elif self._last_sync_ts == 0.0 and has_cached_rows:
                 self._last_sync_ts = time.monotonic()
@@ -867,7 +938,16 @@ class AzureFoundryControlEngine:
                     "SELECT resource_name, COALESCE(SUM(requests_count), 0) AS s FROM cloud_direct_metrics GROUP BY resource_name"
                 ).fetchall()
             }
-            gw_bridged = conn.execute("SELECT COUNT(*) AS cnt FROM gateway_nodes").fetchone()["cnt"] > 0
+            active_gw_rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT id, upstream_resource_name, synced_models_count
+                    FROM gateway_nodes
+                    WHERE COALESCE(archived_at, '') = '' AND action != 'dry_run_prepared' AND synced_models_count > 0
+                    """
+                ).fetchall()
+            ]
 
             tools_by_res: dict[str, list[str]] = {}
             for ltr in ledger_tools_rows:
@@ -912,6 +992,8 @@ class AzureFoundryControlEngine:
                 r["account_alias"] = s_meta.get("account_alias", "本机默认 Azure CLI 账号 (~/.azure)")
                 resolved_tid = s_meta.get("tenant_id") or status.get("tenant_id") or ""
                 r["tenant_id"] = resolved_tid
+                if allowed_subs is not None and r["subscription_id"] not in allowed_subs:
+                    continue
                 if account_id and r["account_id"] != account_id:
                     continue
                 if subscription_id and r["subscription_id"] != subscription_id:
@@ -925,7 +1007,11 @@ class AzureFoundryControlEngine:
                     detected_clients.append("Claude Code (本机直连)")
                 if direct_res_active.get(r["name"], 0) > 0 and not any("直连" in x for x in detected_clients):
                     detected_clients.append(f"云端 SDK / CLI 直连 ({direct_res_active[r['name']]} calls)")
-                if gw_bridged and "LiteLLM / NewAPI 渠道已关联" not in detected_clients:
+                res_gw_linked = any(
+                    gw["upstream_resource_name"] in ("", r["name"])
+                    for gw in active_gw_rows
+                )
+                if res_gw_linked and "LiteLLM / NewAPI 渠道已关联" not in detected_clients:
                     detected_clients.append("LiteLLM / NewAPI 渠道已关联")
                 r["active_client_tools"] = detected_clients
 
@@ -972,13 +1058,14 @@ class AzureFoundryControlEngine:
                 resources.append(r)
                 allowed_res_names.add(r["name"])
 
+            is_scoped_inv = bool(account_id or subscription_id or allowed_subs is not None)
             res_sub_lookup = {r["name"]: (r["subscription_id"], r["subscription_name"], r["endpoint"]) for r in resources}
             all_projs = [dict(p) for p in conn.execute("SELECT * FROM foundry_projects ORDER BY region, project_name").fetchall()]
-            projects = [p for p in all_projs if (not account_id and not subscription_id) or p["resource_name"] in allowed_res_names]
+            projects = [p for p in all_projs if not is_scoped_inv or p["resource_name"] in allowed_res_names]
 
             deployments = []
             for d in all_deps:
-                if (account_id or subscription_id) and d["resource_name"] not in allowed_res_names:
+                if is_scoped_inv and d["resource_name"] not in allowed_res_names:
                     continue
                 sub_info = res_sub_lookup.get(d["resource_name"], ("", "", ""))
                 d["subscription_id"] = sub_info[0]
@@ -1011,17 +1098,23 @@ class AzureFoundryControlEngine:
         }
 
     def get_quota_matrix(self, account_id: str | None = None, subscription_id: str | None = None) -> list[dict[str, Any]]:
+        allowed_subs = self.db.get_effective_allowed_subscription_ids()
         with self.db.connect() as conn:
-            scoped_sub_ids: list[str] = []
+            scoped_sub_ids: list[str] | None = None
             if subscription_id:
-                scoped_sub_ids = [subscription_id]
+                scoped_sub_ids = [subscription_id] if (allowed_subs is None or subscription_id in allowed_subs) else []
             elif account_id:
-                scoped_sub_ids = [
+                acct_subs = [
                     r["subscription_id"]
                     for r in conn.execute("SELECT subscription_id FROM subscription_registry WHERE account_id = ?", (account_id,)).fetchall()
                 ]
+                scoped_sub_ids = [s for s in acct_subs if (allowed_subs is None or s in allowed_subs)]
+            elif allowed_subs is not None:
+                scoped_sub_ids = sorted(allowed_subs)
 
-            if scoped_sub_ids:
+            if scoped_sub_ids is not None:
+                if not scoped_sub_ids:
+                    return []
                 ph = ",".join("?" for _ in scoped_sub_ids)
                 res_names = [
                     r["name"]
@@ -1667,37 +1760,53 @@ class AzureFoundryControlEngine:
 
     def _get_resource_vault_token(self, res_dict: dict[str, Any]) -> tuple[str | None, str]:
         sub_id = str(res_dict.get("subscription_id") or "")
+        reg_tid = str(res_dict.get("tenant_id") or "")
         vault_suffix = "vault.azure.net"
         if sub_id and self.multi_acct is not None:
             with self.db.connect() as conn:
-                reg = conn.execute("SELECT account_id FROM subscription_registry WHERE subscription_id = ?", (sub_id,)).fetchone()
+                reg = conn.execute("SELECT account_id, tenant_id FROM subscription_registry WHERE subscription_id = ?", (sub_id,)).fetchone()
+                if reg and reg["tenant_id"]:
+                    reg_tid = str(reg["tenant_id"])
                 acct_id = reg["account_id"] if reg else "acct-host-default"
                 if acct_id and acct_id != "acct-host-default":
                     acct = conn.execute("SELECT * FROM cloud_accounts WHERE id = ? AND enabled = 1", (acct_id,)).fetchone()
                     if acct:
                         acct_d = dict(acct)
                         vault_suffix = self.multi_acct.get_cloud_endpoints(acct_d["cloud_env"])["vault_suffix"]
-                        tok = self.multi_acct.get_account_token(acct_d, scope_kind="vault")
+                        tok = self.multi_acct.get_account_token(
+                            acct_d,
+                            scope_kind="vault",
+                            subscription_id=sub_id,
+                            tenant_override=reg_tid,
+                        )
                         if tok:
                             return tok, vault_suffix
-        return self.get_bearer_token("https://vault.azure.net"), vault_suffix
+        return self.get_bearer_token("https://vault.azure.net", subscription_id=sub_id, tenant_override=reg_tid), vault_suffix
 
     def _get_resource_arm_token(self, res_dict: dict[str, Any]) -> tuple[str | None, str]:
         sub_id = str(res_dict.get("subscription_id") or "")
+        reg_tid = str(res_dict.get("tenant_id") or "")
         arm_base = "https://management.azure.com"
         if sub_id and self.multi_acct is not None:
             with self.db.connect() as conn:
-                reg = conn.execute("SELECT account_id FROM subscription_registry WHERE subscription_id = ?", (sub_id,)).fetchone()
+                reg = conn.execute("SELECT account_id, tenant_id FROM subscription_registry WHERE subscription_id = ?", (sub_id,)).fetchone()
+                if reg and reg["tenant_id"]:
+                    reg_tid = str(reg["tenant_id"])
                 acct_id = reg["account_id"] if reg else "acct-host-default"
                 if acct_id and acct_id != "acct-host-default":
                     acct = conn.execute("SELECT * FROM cloud_accounts WHERE id = ? AND enabled = 1", (acct_id,)).fetchone()
                     if acct:
                         acct_d = dict(acct)
                         arm_base = self.multi_acct.get_cloud_endpoints(acct_d["cloud_env"])["arm_base"]
-                        tok = self.multi_acct.get_account_token(acct_d, scope_kind="arm")
+                        tok = self.multi_acct.get_account_token(
+                            acct_d,
+                            scope_kind="arm",
+                            subscription_id=sub_id,
+                            tenant_override=reg_tid,
+                        )
                         if tok:
                             return tok, arm_base
-        return self.get_bearer_token("https://management.azure.com"), arm_base
+        return self.get_bearer_token("https://management.azure.com", subscription_id=sub_id, tenant_override=reg_tid), arm_base
 
     def _resolve_probe_deployment(self, resource_name: str, explicit_dep: str = "") -> tuple[str, list[str]]:
         with self.db.connect() as conn:
@@ -1747,10 +1856,12 @@ class AzureFoundryControlEngine:
         auth_kind: str,
         raw_credential: str,
         live_network: bool,
+        missing_cred_reason: str = "",
     ) -> dict[str, Any]:
         """
         Executes a real minimal data-plane connectivity probe against the customer's active model
-        (or `/openai/models` when the resource has 0 deployments yet). Never stores or returns raw secrets.
+        (or `/openai/models` when the resource has 0 deployments or only image/audio/embedding deployments).
+        Never stores or returns raw secrets.
         """
         cred_masked = _mask_secret(raw_credential) if raw_credential else "missing-credential"
         target_label = deployment_name if deployment_name else "/openai/models (数据面鉴权探针)"
@@ -1767,6 +1878,7 @@ class AzureFoundryControlEngine:
             }
 
         if not raw_credential:
+            reason_suffix = f"：{missing_cred_reason}" if missing_cred_reason else ""
             return {
                 "ok": False,
                 "status_code": 401,
@@ -1775,79 +1887,147 @@ class AzureFoundryControlEngine:
                 "credential_masked": "none",
                 "model_tested": target_label,
                 "wire_protocol": "precheck",
-                "detail": f"未获取到有效的 {auth_kind} 鉴权凭据",
+                "detail": f"本地未获取到可用的 {auth_kind} 凭据{reason_suffix}",
             }
 
         endpoint = str(res_dict.get("endpoint") or "").rstrip("/")
+        candidate_bases: list[str] = [endpoint]
+        if endpoint.endswith(".services.ai.azure.com"):
+            alt_oai = endpoint.replace(".services.ai.azure.com", ".openai.azure.com")
+            if alt_oai not in candidate_bases:
+                candidate_bases.append(alt_oai)
+        elif endpoint.endswith(".cognitiveservices.azure.com"):
+            alt_oai = endpoint.replace(".cognitiveservices.azure.com", ".openai.azure.com")
+            if alt_oai not in candidate_bases:
+                candidate_bases.append(alt_oai)
+
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if auth_kind == "entra_bearer":
             headers["Authorization"] = f"Bearer {raw_credential}"
         else:
             headers["api-key"] = raw_credential
 
+        dep_low = deployment_name.lower()
+        is_non_chat_modality = bool(
+            deployment_name
+            and any(k in dep_low for k in ("image", "dall-e", "embed", "whisper", "tts", "audio", "realtime", "sora"))
+        )
+
+        def _probe_models_list(http_client: httpx.Client, t_start: float) -> dict[str, Any]:
+            last_resp: httpx.Response | None = None
+            auth_err_resp: httpx.Response | None = None
+            for base_u in candidate_bases:
+                for m_path in ("/openai/v1/models", "/openai/models?api-version=2024-10-21"):
+                    last_resp = http_client.get(f"{base_u}{m_path}", headers=headers)
+                    if 200 <= last_resp.status_code < 300:
+                        lat_m = max(12, int((time.perf_counter() - t_start) * 1000))
+                        ok_note = (
+                            f"数据面鉴权与非文本部署 {deployment_name} 在线校验通过 ({auth_kind})"
+                            if deployment_name
+                            else f"数据面模型目录鉴权通过 ({auth_kind} · 该资源暂无模型部署)"
+                        )
+                        return {
+                            "ok": True,
+                            "status_code": last_resp.status_code,
+                            "latency_ms": lat_m,
+                            "auth_kind": auth_kind,
+                            "credential_masked": cred_masked,
+                            "model_tested": target_label,
+                            "wire_protocol": "openai_models_list",
+                            "detail": ok_note,
+                        }
+                    if last_resp.status_code in (401, 403) and auth_err_resp is None:
+                        auth_err_resp = last_resp
+            final_r = auth_err_resp or last_resp
+            lat_f = max(12, int((time.perf_counter() - t_start) * 1000))
+            st_f = final_r.status_code if final_r is not None else 404
+            txt_f = final_r.text[:140] if final_r is not None else ""
+            return {
+                "ok": False,
+                "status_code": st_f,
+                "latency_ms": lat_f,
+                "auth_kind": auth_kind,
+                "credential_masked": cred_masked,
+                "model_tested": target_label,
+                "wire_protocol": "openai_models_list",
+                "detail": f"HTTP {st_f} ({auth_kind}): {txt_f}",
+            }
+
         t0 = time.perf_counter()
         try:
             with build_resilient_http_client() as http:
-                if not deployment_name:
-                    resp = http.get(f"{endpoint}/openai/models?api-version=2024-10-21", headers=headers)
-                    lat = max(12, int((time.perf_counter() - t0) * 1000))
-                    ok = 200 <= resp.status_code < 300
-                    return {
-                        "ok": ok,
-                        "status_code": resp.status_code,
-                        "latency_ms": lat,
-                        "auth_kind": auth_kind,
-                        "credential_masked": cred_masked,
-                        "model_tested": target_label,
-                        "wire_protocol": "openai_models_list",
-                        "detail": "数据面 /openai/models 鉴权通过 (该资源暂无模型部署)" if ok else f"HTTP {resp.status_code}: {resp.text[:140]}",
-                    }
+                if not deployment_name or is_non_chat_modality:
+                    return _probe_models_list(http, t0)
 
-                # 1. Try modern v1 Responses API first (supports gpt-6-astra, gpt-5.3-codex, gpt-6.2-sol, gpt-5.4, etc.)
-                r_resp = http.post(
-                    f"{endpoint}/openai/v1/responses",
-                    headers=headers,
-                    json={"model": deployment_name, "input": "ping", "max_output_tokens": 16},
-                )
-                lat = max(15, int((time.perf_counter() - t0) * 1000))
-                if 200 <= r_resp.status_code < 300:
-                    self.db.log_meta_cost(
-                        feature_key="auth_migration_probe",
-                        provider="azure_foundry_llm",
-                        model_or_sku=deployment_name,
-                        usage_qty=20,
-                        unit_type="tokens",
-                        estimated_cost_usd=0.00008,
+                # 1. Try modern v1 Responses API first across candidate endpoints
+                r_resp: httpx.Response | None = None
+                for base_u in candidate_bases:
+                    r_resp = http.post(
+                        f"{base_u}/openai/v1/responses",
+                        headers=headers,
+                        json={"model": deployment_name, "input": "ping", "max_output_tokens": 16},
                     )
-                    return {
-                        "ok": True,
-                        "status_code": r_resp.status_code,
-                        "latency_ms": lat,
-                        "auth_kind": auth_kind,
-                        "credential_masked": cred_masked,
-                        "model_tested": deployment_name,
-                        "wire_protocol": "v1/responses",
-                        "detail": f"模型 {deployment_name} 实测响应 200 OK ({lat}ms)",
-                    }
-                if r_resp.status_code in (401, 403):
-                    return {
-                        "ok": False,
-                        "status_code": r_resp.status_code,
-                        "latency_ms": lat,
-                        "auth_kind": auth_kind,
-                        "credential_masked": cred_masked,
-                        "model_tested": deployment_name,
-                        "wire_protocol": "v1/responses",
-                        "detail": f"鉴权被拒绝 (HTTP {r_resp.status_code}): {r_resp.text[:140]}",
-                    }
+                    lat = max(15, int((time.perf_counter() - t0) * 1000))
+                    if 200 <= r_resp.status_code < 300:
+                        self.db.log_meta_cost(
+                            feature_key="auth_migration_probe",
+                            provider="azure_foundry_llm",
+                            model_or_sku=deployment_name,
+                            usage_qty=20,
+                            unit_type="tokens",
+                            estimated_cost_usd=0.00008,
+                        )
+                        return {
+                            "ok": True,
+                            "status_code": r_resp.status_code,
+                            "latency_ms": lat,
+                            "auth_kind": auth_kind,
+                            "credential_masked": cred_masked,
+                            "model_tested": deployment_name,
+                            "wire_protocol": "v1/responses",
+                            "detail": f"模型 {deployment_name} 实测响应 200 OK ({auth_kind} · {lat}ms)",
+                        }
+                    if r_resp.status_code in (401, 403):
+                        return {
+                            "ok": False,
+                            "status_code": r_resp.status_code,
+                            "latency_ms": lat,
+                            "auth_kind": auth_kind,
+                            "credential_masked": cred_masked,
+                            "model_tested": deployment_name,
+                            "wire_protocol": "v1/responses",
+                            "detail": f"鉴权被拒绝 ({auth_kind} · HTTP {r_resp.status_code}): {r_resp.text[:140]}",
+                        }
 
-                # 2. Fallback to Chat Completions API for chat-only / DeepSeek / older deployments
+                # 2. Fallback to Chat Completions API (both deployment-scoped and v1 `/openai/v1/chat/completions` for `*.services.ai.azure.com`)
                 t1 = time.perf_counter()
-                c_resp = http.post(
-                    f"{endpoint}/openai/deployments/{deployment_name}/chat/completions?api-version=2025-01-01-preview",
-                    headers=headers,
-                    json={"messages": [{"role": "user", "content": "ping"}], "max_completion_tokens": 16},
-                )
+                c_resp: httpx.Response | None = None
+                for base_u in candidate_bases:
+                    c_resp = http.post(
+                        f"{base_u}/openai/deployments/{deployment_name}/chat/completions?api-version=2025-01-01-preview",
+                        headers=headers,
+                        json={"messages": [{"role": "user", "content": "ping"}], "max_completion_tokens": 16},
+                    )
+                    if c_resp.status_code == 400 and "max_completion_tokens" in c_resp.text:
+                        c_resp = http.post(
+                            f"{base_u}/openai/deployments/{deployment_name}/chat/completions?api-version=2024-10-21",
+                            headers=headers,
+                            json={"messages": [{"role": "user", "content": "ping"}], "max_tokens": 16},
+                        )
+                    if c_resp.status_code == 404:
+                        c_v1 = http.post(
+                            f"{base_u}/openai/v1/chat/completions",
+                            headers=headers,
+                            json={"model": deployment_name, "messages": [{"role": "user", "content": "ping"}], "max_completion_tokens": 16},
+                        )
+                        if c_v1.status_code != 404:
+                            c_resp = c_v1
+                    if 200 <= c_resp.status_code < 300 or c_resp.status_code in (401, 403):
+                        break
+                    if c_resp.status_code in (400, 404) and "OperationNotSupported" in c_resp.text:
+                        return _probe_models_list(http, t1)
+
+                assert c_resp is not None
                 lat2 = max(15, int((time.perf_counter() - t1) * 1000))
                 ok2 = 200 <= c_resp.status_code < 300
                 if ok2:
@@ -1867,7 +2047,7 @@ class AzureFoundryControlEngine:
                     "credential_masked": cred_masked,
                     "model_tested": deployment_name,
                     "wire_protocol": "chat/completions",
-                    "detail": f"模型 {deployment_name} 实测响应 200 OK ({lat2}ms)" if ok2 else f"HTTP {c_resp.status_code}: {c_resp.text[:140]}",
+                    "detail": f"模型 {deployment_name} 实测响应 200 OK ({auth_kind} · {lat2}ms)" if ok2 else f"HTTP {c_resp.status_code} ({auth_kind}): {c_resp.text[:140]}",
                 }
         except Exception as exc:
             lat_err = max(10, int((time.perf_counter() - t0) * 1000))
@@ -1941,34 +2121,81 @@ class AzureFoundryControlEngine:
         cfg = self.db.get_setting("connection_settings")
         live_net = bool(req.execute_live_azure and self.mode != "twin" and cfg.get("workspace_mode") != "demo_sandbox")
 
-        auth_kind = req.auth_override
-        if auth_kind == "auto":
+        if not live_net:
             auth_kind = "entra_bearer" if int(res_dict.get("disable_local_auth") or 0) == 1 else "api_key"
+            if req.auth_override != "auto":
+                auth_kind = req.auth_override
+            probe = self._execute_data_plane_probe(
+                res_dict,
+                chosen_dep,
+                auth_kind,
+                "sandbox-ephemeral-probe-credential-0000",
+                live_network=False,
+            )
+            return {
+                "resource_id": resource_id,
+                "resource_name": res_dict["name"],
+                "available_models": candidates,
+                "probe": probe,
+            }
 
-        raw_cred = ""
-        if live_net:
-            if auth_kind == "entra_bearer":
-                raw_cred = self.get_resource_cognitive_token(res_dict) or ""
-            else:
-                arm_tok, arm_base = self._get_resource_arm_token(res_dict)
-                if arm_tok:
-                    keys_url = (
-                        f"{arm_base}/subscriptions/{res_dict['subscription_id']}/resourceGroups/{res_dict['resource_group']}"
-                        f"/providers/Microsoft.CognitiveServices/accounts/{res_dict['name']}/listKeys?api-version=2023-05-01"
-                    )
-                    try:
-                        with build_resilient_http_client(headers={"Authorization": f"Bearer {arm_tok}"}) as http:
-                            kr = http.post(keys_url)
-                            if kr.status_code == 200:
-                                kb = kr.json()
-                                slot = "key2" if res_dict.get("active_key_slot") == "key2" else "key1"
-                                raw_cred = str(kb.get(slot) or kb.get("key1") or "")
-                    except Exception:
-                        raw_cred = ""
+        # Live Azure Connectivity Probe with Dual-Stack Auto-Fallback (`api_key` <-> `entra_bearer`)
+        if req.auth_override == "entra_bearer" or (req.auth_override == "auto" and int(res_dict.get("disable_local_auth") or 0) == 1):
+            entra_tok = self.get_resource_cognitive_token(res_dict) or ""
+            probe = self._execute_data_plane_probe(
+                res_dict,
+                chosen_dep,
+                "entra_bearer",
+                entra_tok,
+                live_network=True,
+                missing_cred_reason="未能获取认知服务 Entra STS 令牌，请确认本机 az 登录未过期",
+            )
+        elif req.auth_override == "api_key":
+            raw_key, key_err = self._fetch_resource_static_key_with_diag(res_dict)
+            probe = self._execute_data_plane_probe(
+                res_dict,
+                chosen_dep,
+                "api_key",
+                raw_key,
+                live_network=True,
+                missing_cred_reason=key_err,
+            )
         else:
-            raw_cred = "sandbox-ephemeral-probe-credential-0000"
+            # req.auth_override == "auto" and disable_local_auth == 0:
+            # 1) Try static API Key first; 2) If listKeys is blocked (e.g. Reader / OpenAI User RBAC) or 401/403, auto-fallback to Entra Bearer!
+            raw_key, key_err = self._fetch_resource_static_key_with_diag(res_dict)
+            key_probe: dict[str, Any] | None = None
+            if raw_key:
+                key_probe = self._execute_data_plane_probe(res_dict, chosen_dep, "api_key", raw_key, live_network=True)
+                if key_probe["ok"]:
+                    return {
+                        "resource_id": resource_id,
+                        "resource_name": res_dict["name"],
+                        "available_models": candidates,
+                        "probe": key_probe,
+                    }
 
-        probe = self._execute_data_plane_probe(res_dict, chosen_dep, auth_kind, raw_cred, live_network=live_net)
+            entra_tok = self.get_resource_cognitive_token(res_dict) or ""
+            if entra_tok:
+                entra_probe = self._execute_data_plane_probe(res_dict, chosen_dep, "entra_bearer", entra_tok, live_network=True)
+                if entra_probe["ok"] or key_probe is None:
+                    if not entra_probe["ok"] and key_err:
+                        entra_probe["detail"] = f"{entra_probe['detail']}（静态Key读取亦受限：{key_err}）"
+                    probe = entra_probe
+                else:
+                    probe = key_probe
+            elif key_probe is not None:
+                probe = key_probe
+            else:
+                probe = self._execute_data_plane_probe(
+                    res_dict,
+                    chosen_dep,
+                    "api_key",
+                    "",
+                    live_network=True,
+                    missing_cred_reason=key_err or "ARM listKeys 与 Entra 认知令牌均未获取成功，请重新登录 az CLI",
+                )
+
         return {
             "resource_id": resource_id,
             "resource_name": res_dict["name"],
@@ -2042,11 +2269,7 @@ class AzureFoundryControlEngine:
                             live_prev_disable_local = bool((ar.json().get("properties") or {}).get("disableLocalAuth"))
                             from_mode_label = "entra_rbac" if live_prev_disable_local else "api_key_open"
                         if not live_prev_disable_local:
-                            kr = http.post(f"{acct_arm_url}/listKeys?api-version=2023-05-01")
-                            if kr.status_code == 200:
-                                kb = kr.json()
-                                cur_slot = "key2" if pre_state["active_key_slot"] == "key2" else "key1"
-                                pre_raw_api_key = str(kb.get(cur_slot) or kb.get("key1") or "")
+                            pre_raw_api_key, _ = self._fetch_resource_static_key_with_diag(res_dict)
                 except Exception:
                     pass
 
@@ -2056,7 +2279,7 @@ class AzureFoundryControlEngine:
         db_mutated = False
         remediation_cli = ""
 
-        # Step 1: Pre-Flight Baseline Probe using current auth
+        # Step 1: Pre-Flight Baseline Probe using current auth (with automatic Entra fallback when listKeys is RBAC-restricted)
         pre_auth_kind = "entra_bearer" if live_prev_disable_local else "api_key"
         pre_cred = (
             (self.get_resource_cognitive_token(res_dict) or "")
@@ -2071,6 +2294,14 @@ class AzureFoundryControlEngine:
             pre_cred,
             live_network=is_live_azure,
         )
+        if is_live_azure and not pre_probe["ok"] and pre_auth_kind == "api_key":
+            alt_entra = self.get_resource_cognitive_token(res_dict) or ""
+            if alt_entra:
+                alt_probe = self._execute_data_plane_probe(res_dict, chosen_dep, "entra_bearer", alt_entra, live_network=True)
+                if alt_probe["ok"] or not pre_cred:
+                    pre_auth_kind = "entra_bearer"
+                    pre_cred = alt_entra
+                    pre_probe = alt_probe
         steps.append(
             {
                 "step": 1,
@@ -2114,7 +2345,11 @@ class AzureFoundryControlEngine:
             next_slot = pre_state["active_key_slot"]
             next_k1_masked = pre_state["key1_masked"]
             next_k2_masked = pre_state["key2_masked"]
-            target_kv = (req.key_vault_name or pre_state["key_vault_name"] or f"kv-{res_dict['name'][:16]}").strip()
+            target_kv = (
+                (req.key_vault_name or pre_state["key_vault_name"] or f"kv-{res_dict['name'][:16]}").strip()
+                if req.target_mode == "key_vault"
+                else pre_state["key_vault_name"]
+            )
             target_secret_name = (req.secret_name or f"foundry-{res_dict['name']}-key").strip()
 
             if req.target_mode == "entra_rbac":
@@ -2146,15 +2381,9 @@ class AzureFoundryControlEngine:
                         _patch_cloud_disable_local(False)
                         cloud_mutated = True
                         cloud_target_disable_local = False
-                    if not arm_tok:
-                        raise RuntimeError("未获取到 Azure ARM 令牌，无法读取资源密钥托管至 Key Vault")
-                    with build_resilient_http_client(headers={"Authorization": f"Bearer {arm_tok}"}) as http:
-                        kr = http.post(f"{acct_arm_url}/listKeys?api-version=2023-05-01")
-                        if kr.status_code != 200:
-                            raise RuntimeError(f"读取资源密钥失败 (HTTP {kr.status_code})")
-                        kb = kr.json()
-                        cur_slot = "key2" if pre_state["active_key_slot"] == "key2" else "key1"
-                        cand_cred = str(kb.get(cur_slot) or kb.get("key1") or "")
+                    cand_cred, kv_key_err = self._fetch_resource_static_key_with_diag({**res_dict, "disable_local_auth": 0})
+                    if not cand_cred:
+                        raise RuntimeError(f"读取资源密钥失败：{kv_key_err or '无法获取静态 API Key'}")
                     kv_tok, vault_suffix = self._get_resource_vault_token(res_dict)
                     if not kv_tok:
                         remediation_cli = helper_bundle["key_vault_create_cli"]
@@ -2676,26 +2905,86 @@ class AzureFoundryControlEngine:
             "newapi_channel_json": newapi_channel_payload,
         }
 
-    def _fetch_resource_static_key(self, res_dict: dict[str, Any]) -> str:
-        if not res_dict or int(res_dict.get("disable_local_auth") or 0) == 1 or self.mode == "twin":
-            return os.environ.get("AZURE_OPENAI_API_KEY", "")
+    def _fetch_resource_static_key_with_diag(self, res_dict: dict[str, Any]) -> tuple[str, str]:
+        env_fallback = os.environ.get("AZURE_OPENAI_API_KEY", "").strip()
+        if not res_dict or self.mode == "twin":
+            return env_fallback, ""
+        if int(res_dict.get("disable_local_auth") or 0) == 1:
+            return "", "该资源已开启 disableLocalAuth 禁用静态 API Key"
+
+        sub_id = str(res_dict.get("subscription_id") or "")
+        rg_name = str(res_dict.get("resource_group") or "")
+        res_name = str(res_dict.get("name") or "")
+        slot = "key2" if res_dict.get("active_key_slot") == "key2" else "key1"
+
         arm_tok, arm_base = self._get_resource_arm_token(res_dict)
-        if not arm_tok:
-            return os.environ.get("AZURE_OPENAI_API_KEY", "")
-        keys_url = (
-            f"{arm_base}/subscriptions/{res_dict['subscription_id']}/resourceGroups/{res_dict['resource_group']}"
-            f"/providers/Microsoft.CognitiveServices/accounts/{res_dict['name']}/listKeys?api-version=2023-05-01"
-        )
-        try:
-            with build_resilient_http_client(headers={"Authorization": f"Bearer {arm_tok}"}) as http:
-                kr = http.post(keys_url)
-                if kr.status_code == 200:
-                    kb = kr.json()
-                    slot = "key2" if res_dict.get("active_key_slot") == "key2" else "key1"
-                    return str(kb.get(slot) or kb.get("key1") or "")
-        except Exception:
-            pass
-        return os.environ.get("AZURE_OPENAI_API_KEY", "")
+        last_err = ""
+        if arm_tok:
+            for api_ver in ("2024-10-01", "2023-05-01"):
+                keys_url = (
+                    f"{arm_base}/subscriptions/{sub_id}/resourceGroups/{rg_name}"
+                    f"/providers/Microsoft.CognitiveServices/accounts/{res_name}/listKeys?api-version={api_ver}"
+                )
+                try:
+                    with build_resilient_http_client(headers={"Authorization": f"Bearer {arm_tok}"}) as http:
+                        kr = http.post(keys_url)
+                        if kr.status_code == 200:
+                            kb = kr.json()
+                            val = str(kb.get(slot) or kb.get("key1") or "").strip()
+                            if val:
+                                return val, ""
+                        elif kr.status_code == 403:
+                            last_err = "当前账号无 ARM listKeys 密钥读取权限 (HTTP 403，如仅具 Reader 角色)"
+                            break
+                        else:
+                            last_err = f"ARM listKeys HTTP {kr.status_code}"
+                except Exception as exc:
+                    last_err = f"ARM listKeys 异常 ({exc.__class__.__name__})"
+        else:
+            last_err = "未能获取该订阅的 Azure ARM 管理令牌"
+
+        # Fallback: local `az cognitiveservices account keys list --subscription <sub_id>`
+        az_bin = self.az_manager.resolve_az_binary()
+        acct_env, _ = self._get_subscription_cli_env(sub_id)
+        if az_bin and acct_env is not None and sub_id and rg_name and res_name:
+            try:
+                proc = subprocess.run(
+                    [
+                        az_bin,
+                        "cognitiveservices",
+                        "account",
+                        "keys",
+                        "list",
+                        "--subscription",
+                        sub_id,
+                        "-g",
+                        rg_name,
+                        "-n",
+                        res_name,
+                        "-o",
+                        "json",
+                    ],
+                    env=acct_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    kb = json.loads(proc.stdout)
+                    val = str(kb.get(slot) or kb.get("key1") or "").strip()
+                    if val:
+                        return val, ""
+            except Exception:
+                pass
+
+        if env_fallback:
+            return env_fallback, ""
+        return "", last_err
+
+    def _fetch_resource_static_key(self, res_dict: dict[str, Any]) -> str:
+        val, _ = self._fetch_resource_static_key_with_diag(res_dict)
+        return val
 
     def sync_channels_to_gateway(self, node_id: str) -> dict[str, Any]:
         """Idempotently upserts discovered Foundry deployments into a live LiteLLM or NewAPI node (multi-account aware)."""
@@ -2887,6 +3176,9 @@ class AzureFoundryControlEngine:
             detail = exc.__class__.__name__
 
         latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+        poll_map = dict(self.db.get_setting("gateway_poll_status") or {})
+        poll_map[node_id] = {"status": "ok" if healthy else f"unreachable:{detail}", "polled_at": utc_now_iso()}
+        self.db.set_setting("gateway_poll_status", poll_map)
         return {
             "node_id": node_id,
             "endpoint": endpoint,
@@ -2896,6 +3188,46 @@ class AzureFoundryControlEngine:
             "detail": detail,
             "models_ready": models_ready,
         }
+
+    def archive_gateway_node(self, node_id: str, archived: bool = True) -> dict[str, Any]:
+        now_iso = utc_now_iso() if archived else ""
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT id, name FROM gateway_nodes WHERE id = ?", (node_id,)).fetchone()
+            if not row:
+                raise KeyError(f"Gateway node {node_id} not found")
+            conn.execute("UPDATE gateway_nodes SET archived_at = ? WHERE id = ?", (now_iso, node_id))
+        self.db.log_business_event("gateway_node_archived" if archived else "gateway_node_unarchived", entity_id=node_id)
+        return {"node_id": node_id, "archived": archived, "archived_at": now_iso}
+
+    def archive_unreachable_gateways(self) -> dict[str, Any]:
+        poll_statuses = self.db.get_setting("gateway_poll_status") or {}
+        now_iso = utc_now_iso()
+        archived_ids: list[str] = []
+        with self.db.connect() as conn:
+            rows = conn.execute("SELECT id, action FROM gateway_nodes WHERE COALESCE(archived_at, '') = ''").fetchall()
+            for r in rows:
+                nid = str(r["id"])
+                st = str((poll_statuses.get(nid) or {}).get("status") or "")
+                if r["action"] == "dry_run_prepared" or st not in ("", "ok", "ready", "dry_run_preview", "missing_admin_key"):
+                    conn.execute("UPDATE gateway_nodes SET archived_at = ? WHERE id = ?", (now_iso, nid))
+                    archived_ids.append(nid)
+        return {"archived_count": len(archived_ids), "archived_node_ids": archived_ids, "archived_at": now_iso}
+
+    def delete_gateway_node(self, node_id: str) -> dict[str, Any]:
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT id, name FROM gateway_nodes WHERE id = ?", (node_id,)).fetchone()
+            if not row:
+                raise KeyError(f"Gateway node {node_id} not found")
+            conn.execute("DELETE FROM gateway_node_credentials WHERE node_id = ?", (node_id,))
+            conn.execute("DELETE FROM gateway_nodes WHERE id = ?", (node_id,))
+            bridge_email = f"{node_id[:18]}@gateway-bridge.local"
+            conn.execute("DELETE FROM principals WHERE email = ?", (bridge_email,))
+        poll_map = dict(self.db.get_setting("gateway_poll_status") or {})
+        if node_id in poll_map:
+            poll_map.pop(node_id, None)
+            self.db.set_setting("gateway_poll_status", poll_map)
+        self.db.log_business_event("gateway_node_deleted", entity_id=node_id)
+        return {"deleted": node_id}
 
     def bootstrap_gateway_node(self, req: GatewayBootstrapRequest) -> dict[str, Any]:
         port = req.port or (4000 if req.engine == "litellm" else 3000)
@@ -3091,7 +3423,8 @@ class AzureFoundryControlEngine:
                     upstream_resource_name = excluded.upstream_resource_name,
                     upstream_region = excluded.upstream_region,
                     fg_bridge_url = excluded.fg_bridge_url,
-                    bind_host = excluded.bind_host
+                    bind_host = excluded.bind_host,
+                    archived_at = ''
                 """,
                 (
                     node_id,

@@ -91,10 +91,16 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
     expect(chartsSource).toContain("cache_read_tokens");
     expect(chartsSource).toContain("cache_write_tokens");
 
+    const primitivesSource = RAW_TSX_MODULES["./components/ActionPrimitives.tsx"] || "";
+    expect(primitivesSource).toContain("w-[min(100cqw,calc(100vw-2rem),42rem)]");
+    expect(primitivesSource).not.toContain("mt-2 w-full max-w-2xl");
+
     const settingsView = RAW_TSX_MODULES["./components/LocalAndSettingsView.tsx"] || "";
     expect(settingsView).toContain("唤起本机浏览器登录");
     expect(settingsView).toContain("managed_identity");
     expect(settingsView).toContain("pkce_login_cli");
+    expect(settingsView).toContain("subscriptions_explicitly_configured: true");
+    expect(settingsView).not.toContain("selectedSubs.length === 0 && s.is_default");
 
     const benchSource = RAW_TSX_MODULES["./components/BenchmarkArenaView.tsx"] || "";
     expect(benchSource).toContain("resolvePresetCachePct");
@@ -104,6 +110,7 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
     const accessSource = RAW_TSX_MODULES["./components/GatewaysAndAccessView.tsx"] || "";
     expect(accessSource).toContain("overflow-hidden");
     expect(accessSource).toContain("● Entra 免密");
+    expect(accessSource).toContain("● 静态 API Key");
     expect(accessSource).not.toContain("● 当前生效：Entra 免密 (推荐)");
     expect(accessSource).toContain("/migrate-auth");
     expect(accessSource).toContain("/probe-connectivity");
@@ -114,6 +121,8 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
     expect(accessSource).toContain("host.docker.internal:8787/v1");
     expect(accessSource).toContain("togglePrincipalResourceIsolation");
     expect(accessSource).toContain("generated_admin_key");
+    expect(accessSource).toContain("/api/v1/gateways/archive-unreachable");
+    expect(accessSource).toContain("收起回执");
 
     expect(ledgerHub).toContain("/api/v1/ledger/export.csv");
     expect(ledgerHub).toContain("utc_offset_minutes");

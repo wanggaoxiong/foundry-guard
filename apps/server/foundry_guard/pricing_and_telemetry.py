@@ -537,6 +537,7 @@ class TelemetryEngine:
         win_h = max(1, min(720, int(window_hours)))
         now_utc = datetime.now(timezone.utc).replace(microsecond=0)
         cutoff_iso = (now_utc - timedelta(hours=win_h)).isoformat()
+        allowed_subs = self.db.get_effective_allowed_subscription_ids()
 
         with self.db.connect() as conn:
             sub_map = {
@@ -551,6 +552,8 @@ class TelemetryEngine:
                 r["subscription_name"] = sm.get("subscription_name") or r["subscription_id"][:12]
                 r["account_id"] = sm.get("account_id", "acct-host-default")
                 r["account_alias"] = sm.get("account_alias", "本机默认 Azure CLI 账号")
+                if allowed_subs is not None and r["subscription_id"] not in allowed_subs:
+                    continue
                 if account_id and r["account_id"] != account_id:
                     continue
                 if subscription_id and r["subscription_id"] != subscription_id:
@@ -558,7 +561,7 @@ class TelemetryEngine:
                 resources.append(r)
                 res_by_name[r["name"]] = r
 
-            scoped = bool(account_id or subscription_id)
+            scoped = bool(account_id or subscription_id or allowed_subs is not None)
             dep_rows_all = [dict(r) for r in conn.execute("SELECT * FROM foundry_deployments").fetchall()]
             gw_nodes = {
                 r["id"]: dict(r)

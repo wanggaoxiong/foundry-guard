@@ -432,6 +432,7 @@ export const SettingsAndOnboardingView: React.FC<{
           tenant_id: string;
           client_id: string;
           selected_subscriptions: string[];
+          subscriptions_explicitly_configured?: boolean;
           prefer_az_cli_mutations: boolean;
           brain_resource_name: string;
           brain_deployment: string;
@@ -454,7 +455,13 @@ export const SettingsAndOnboardingView: React.FC<{
     setTenantId(s.tenant_id || "");
     setClientId(s.client_id || "");
     setPreferAzCli(s.prefer_az_cli_mutations);
-    setSelectedSubs(s.selected_subscriptions || []);
+    const savedSel = s.selected_subscriptions || [];
+    if (s.subscriptions_explicitly_configured || savedSel.length > 0) {
+      setSelectedSubs(savedSel);
+    } else {
+      const defIds = subs.items.filter((x) => x.is_default).map((x) => x.id);
+      setSelectedSubs(defIds.length > 0 ? defIds : subs.items.slice(0, 1).map((x) => x.id));
+    }
     setBrainResource(s.brain_resource_name || (resources[0]?.name ?? ""));
     setBrainDeployment(s.brain_deployment || "gpt-6.2-sol");
     setRtResource(s.realtime_resource_name || (resources[0]?.name ?? ""));
@@ -488,6 +495,7 @@ export const SettingsAndOnboardingView: React.FC<{
           client_secret: clientSecret,
           bearer_token: bearerToken,
           selected_subscriptions: selectedSubs,
+          subscriptions_explicitly_configured: true,
           prefer_az_cli_mutations: preferAzCli,
           brain_resource_name: brainResource,
           brain_deployment: brainDeployment,
@@ -811,11 +819,45 @@ export const SettingsAndOnboardingView: React.FC<{
           {/* Right Column of Sub-Tab 1: Multi-Subscription Picker */}
           <div className="apple-card p-6 flex flex-col justify-between space-y-4">
             <div className="space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h4 className="text-[14px] font-semibold text-[#1D1D1F]">订阅纳管范围选择 ({subsList.length} 个可用订阅)</h4>
-                  <p className="text-[11px] text-[#86868B]">支持本机 `az` 离线缓存兜底，瞬时网络抖动绝不闪空为 0 订阅</p>
+                  <h4 className="text-[14px] font-semibold text-[#1D1D1F]">
+                    订阅纳管范围选择（已勾选 {selectedSubs.length} / {subsList.length} 个订阅）
+                  </h4>
+                  <p className="text-[11px] text-[#86868B]">
+                    仅已勾选的订阅进入资产纳管、顶部切换与账本统计；支持跨租户自动合并发现
+                  </p>
                 </div>
+                {subsList.length > 0 && (
+                  <div className="inline-flex items-center gap-1.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedSubs(subsList.map((x) => x.id))}
+                      className="rounded-lg border border-black/10 bg-white px-2 py-0.5 font-medium text-[#1D1D1F] hover:bg-[#F5F5F7]"
+                    >
+                      全选
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedSubs([])}
+                      className="rounded-lg border border-black/10 bg-white px-2 py-0.5 font-medium text-[#515154] hover:bg-[#F5F5F7]"
+                    >
+                      清空
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const fresh = await apiFetch<{ items: Array<{ id: string; name: string; is_default: boolean; account_alias?: string }> }>(
+                          "/api/v1/settings/subscriptions?refresh=true"
+                        );
+                        setSubsList(fresh.items);
+                      }}
+                      className="rounded-lg border border-black/10 bg-white px-2 py-0.5 font-medium text-[#0071E3] hover:bg-[#0071E3]/10"
+                    >
+                      重新扫描
+                    </button>
+                  </div>
+                )}
               </div>
 
               <input
@@ -832,12 +874,12 @@ export const SettingsAndOnboardingView: React.FC<{
                 {filteredSubs.length === 0 ? (
                   <div className="py-6 text-center text-[12px] text-[#86868B]">未读取到订阅列表（请确认已登录 Azure CLI 或配置 SP）</div>
                 ) : (
-                  filteredSubs.slice(0, 40).map((s) => (
+                  filteredSubs.slice(0, 60).map((s) => (
                     <label key={s.id} className="flex items-center justify-between py-2 text-[12px] cursor-pointer">
                       <div className="flex items-center gap-2 min-w-0">
                         <input
                           type="checkbox"
-                          checked={selectedSubs.includes(s.id) || (selectedSubs.length === 0 && s.is_default)}
+                          checked={selectedSubs.includes(s.id)}
                           onChange={() => toggleSub(s.id)}
                         />
                         <span className="truncate font-medium text-[#1D1D1F]">{s.name}</span>
@@ -1036,13 +1078,46 @@ export const SettingsAndOnboardingView: React.FC<{
               </div>
 
               {ac.discovered_subscriptions.length > 0 && ac.id !== "acct-host-default" && (
-                <div className="rounded-xl bg-white/80 border border-black/[0.05] p-2.5 space-y-1">
-                  <div className="text-[10px] font-medium text-[#86868B]">
-                    勾选该账号需纳管的订阅（全不勾默认纳管全部 {ac.discovered_subscriptions.length} 个）：
+                <div className="rounded-xl bg-white/80 border border-black/[0.05] p-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] font-medium text-[#86868B]">
+                    <span>勾选该账号需纳管与统计的订阅：</span>
+                    <span className="inline-flex gap-1.5">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await apiFetch(`/api/v1/accounts/${ac.id}`, {
+                            method: "PATCH",
+                            body: JSON.stringify({ selected_subscriptions: ac.discovered_subscriptions.map((d) => d.subscription_id) }),
+                          });
+                          await loadSettings();
+                          await onRefreshAll();
+                        }}
+                        className="text-[#0071E3] hover:underline"
+                      >
+                        全选
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await apiFetch(`/api/v1/accounts/${ac.id}`, {
+                            method: "PATCH",
+                            body: JSON.stringify({ selected_subscriptions: [] }),
+                          });
+                          await loadSettings();
+                          await onRefreshAll();
+                        }}
+                        className="text-[#515154] hover:underline"
+                      >
+                        清空
+                      </button>
+                    </span>
                   </div>
                   <div className="max-h-24 overflow-y-auto space-y-1">
                     {ac.discovered_subscriptions.map((ds) => {
-                      const checked = ac.selected_subscriptions.includes(ds.subscription_id);
+                      const effSelected = ac.subscriptions_configured
+                        ? ac.selected_subscriptions
+                        : ac.discovered_subscriptions.map((d) => d.subscription_id);
+                      const checked = effSelected.includes(ds.subscription_id);
                       return (
                         <label key={ds.subscription_id} className="flex items-center justify-between text-[11px] cursor-pointer">
                           <span className="flex items-center gap-1.5 truncate">
@@ -1051,8 +1126,8 @@ export const SettingsAndOnboardingView: React.FC<{
                               checked={checked}
                               onChange={async () => {
                                 const nextSel = checked
-                                  ? ac.selected_subscriptions.filter((x) => x !== ds.subscription_id)
-                                  : [...ac.selected_subscriptions, ds.subscription_id];
+                                  ? effSelected.filter((x) => x !== ds.subscription_id)
+                                  : [...effSelected, ds.subscription_id];
                                 await apiFetch(`/api/v1/accounts/${ac.id}`, {
                                   method: "PATCH",
                                   body: JSON.stringify({ selected_subscriptions: nextSel }),

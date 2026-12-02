@@ -89,6 +89,9 @@ class MultiAccountAndConsentEngine:
         return CLOUD_ENDPOINTS.get(cloud_env, CLOUD_ENDPOINTS["AzureCloud"])
 
     def list_accounts(self) -> list[dict[str, Any]]:
+        conn_cfg = self.db.get_setting("connection_settings") or {}
+        host_explicit = bool(conn_cfg.get("subscriptions_explicitly_configured")) or bool(conn_cfg.get("selected_subscriptions"))
+        host_selected_set = set(conn_cfg.get("selected_subscriptions") or [])
         with self.db.connect() as conn:
             rows = conn.execute("SELECT * FROM cloud_accounts ORDER BY created_at ASC").fetchall()
             subs = conn.execute("SELECT * FROM subscription_registry ORDER BY subscription_name ASC").fetchall()
@@ -100,10 +103,28 @@ class MultiAccountAndConsentEngine:
         out: list[dict[str, Any]] = []
         for r in rows:
             d = dict(r)
-            d["selected_subscriptions"] = json.loads(d.pop("selected_subscriptions_json") or "[]")
+            raw_sel = json.loads(d.pop("selected_subscriptions_json") or "[]")
+            subs_configured = bool(d.pop("subscriptions_configured", 0))
+            if d["id"] == "acct-host-default":
+                d["selected_subscriptions"] = list(conn_cfg.get("selected_subscriptions") or [])
+                d["subscriptions_configured"] = host_explicit
+                eff_sel_set = host_selected_set
+                eff_configured = host_explicit
+            else:
+                d["selected_subscriptions"] = raw_sel
+                d["subscriptions_configured"] = subs_configured or bool(raw_sel)
+                eff_sel_set = set(raw_sel)
+                eff_configured = d["subscriptions_configured"]
+
             d["has_client_secret"] = bool(d.pop("client_secret", ""))
             d["has_bearer_token"] = bool(d.pop("bearer_token", ""))
-            d["discovered_subscriptions"] = subs_by_acct.get(d["id"], [])
+            disc_subs = subs_by_acct.get(d["id"], [])
+            d["discovered_subscriptions"] = disc_subs
+            d["managed_subscriptions"] = (
+                [s for s in disc_subs if s["subscription_id"] in eff_sel_set]
+                if eff_configured
+                else disc_subs
+            )
             d["device_login"] = self._device_flows.get(d["id"])
             if d["auth_type"] == "isolated_az_profile" and d.get("az_config_dir"):
                 prof_ok = (Path(d["az_config_dir"]) / "azureProfile.json").exists()
@@ -120,7 +141,7 @@ class MultiAccountAndConsentEngine:
                 d["auth_ready"] = d["has_bearer_token"]
                 d["pkce_login_cli"] = ""
             else:
-                d["auth_ready"] = len(d["discovered_subscriptions"]) > 0
+                d["auth_ready"] = len(disc_subs) > 0
                 d["pkce_login_cli"] = ""
             out.append(d)
         return out
@@ -145,8 +166,9 @@ class MultiAccountAndConsentEngine:
                 """
                 INSERT INTO cloud_accounts (
                     id, alias, cloud_env, auth_type, az_config_dir, tenant_id, client_id,
-                    client_secret, bearer_token, selected_subscriptions_json, user_principal, enabled, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    client_secret, bearer_token, selected_subscriptions_json, subscriptions_configured,
+                    user_principal, enabled, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     acct_id,
@@ -159,6 +181,7 @@ class MultiAccountAndConsentEngine:
                     enc_secret,
                     enc_bearer,
                     json.dumps(req.selected_subscriptions),
+                    1 if req.selected_subscriptions else 0,
                     req.client_id.strip() if req.auth_type == "service_principal" else "",
                     1 if req.enabled else 0,
                     now_iso,
@@ -174,6 +197,7 @@ class MultiAccountAndConsentEngine:
                 raise KeyError(f"Account {account_id} not found")
             alias = req.alias.strip() if req.alias is not None else row["alias"]
             sel_subs = json.dumps(req.selected_subscriptions) if req.selected_subscriptions is not None else row["selected_subscriptions_json"]
+            subs_cfg = 1 if req.selected_subscriptions is not None else int(row["subscriptions_configured"] if "subscriptions_configured" in row.keys() else 0)
             tenant_id = req.tenant_id.strip() if req.tenant_id is not None else row["tenant_id"]
             client_id = req.client_id.strip() if req.client_id is not None else row["client_id"]
             client_secret = (
@@ -191,12 +215,15 @@ class MultiAccountAndConsentEngine:
             conn.execute(
                 """
                 UPDATE cloud_accounts
-                SET alias = ?, selected_subscriptions_json = ?, tenant_id = ?, client_id = ?,
+                SET alias = ?, selected_subscriptions_json = ?, subscriptions_configured = ?, tenant_id = ?, client_id = ?,
                     client_secret = ?, bearer_token = ?, enabled = ?
                 WHERE id = ?
                 """,
-                (alias, sel_subs, tenant_id, client_id, client_secret, bearer_token, enabled, account_id),
+                (alias, sel_subs, subs_cfg, tenant_id, client_id, client_secret, bearer_token, enabled, account_id),
             )
+        allowed_after = self.db.get_effective_allowed_subscription_ids()
+        if allowed_after is not None:
+            self.db.prune_unselected_subscription_assets(allowed_after)
         with self._lock:
             self._token_cache = {k: v for k, v in self._token_cache.items() if k[0] != account_id}
         return next(a for a in self.list_accounts() if a["id"] == account_id)
@@ -236,8 +263,8 @@ class MultiAccountAndConsentEngine:
                 conn.execute("DELETE FROM regional_quotas")
                 conn.execute(
                     """
-                    INSERT INTO regional_quotas (region, model_family, sku, used_tpm, limit_tpm, used_rpm, limit_rpm)
-                    SELECT region, model_family, sku, SUM(used_tpm), SUM(limit_tpm), SUM(used_rpm), SUM(limit_rpm)
+                    INSERT INTO regional_quotas (region, model_family, sku, total_tpm_k, used_tpm_k)
+                    SELECT region, model_family, sku, SUM(total_tpm_k), SUM(used_tpm_k)
                     FROM subscription_regional_quotas
                     GROUP BY region, model_family, sku
                     """
@@ -331,7 +358,14 @@ class MultiAccountAndConsentEngine:
         ready_evt.wait(timeout=4.5)
         return self._device_flows[account_id]
 
-    def get_account_token(self, acct: dict[str, Any], scope_kind: str = "arm") -> str | None:
+    def get_account_token(
+        self,
+        acct: dict[str, Any],
+        scope_kind: str = "arm",
+        *,
+        subscription_id: str = "",
+        tenant_override: str = "",
+    ) -> str | None:
         endpoints = self.get_cloud_endpoints(acct.get("cloud_env", "AzureCloud"))
         if scope_kind == "arm":
             resource_url = endpoints["arm_base"]
@@ -339,7 +373,8 @@ class MultiAccountAndConsentEngine:
             resource_url = endpoints["vault_scope"]
         else:
             resource_url = endpoints["cognitive_scope"]
-        cache_key = (acct["id"], resource_url)
+        eff_tenant = (tenant_override or acct.get("tenant_id") or "").strip()
+        cache_key = (acct["id"], f"{resource_url}|{eff_tenant}|{subscription_id}")
 
         now = time.monotonic()
         with self._lock:
@@ -354,10 +389,10 @@ class MultiAccountAndConsentEngine:
 
         if auth_type == "managed_identity":
             token = fetch_imds_managed_identity_token(resource_url, client_id=str(acct.get("client_id") or ""))
-        elif auth_type == "service_principal" and acct.get("tenant_id") and acct.get("client_id") and dec_secret:
+        elif auth_type == "service_principal" and eff_tenant and acct.get("client_id") and dec_secret:
             try:
                 resp = httpx.post(
-                    f"{endpoints['login_base']}/{acct['tenant_id']}/oauth2/v2.0/token",
+                    f"{endpoints['login_base']}/{eff_tenant}/oauth2/v2.0/token",
                     data={
                         "grant_type": "client_credentials",
                         "client_id": acct["client_id"],
@@ -382,9 +417,20 @@ class MultiAccountAndConsentEngine:
                     env["AZURE_CONFIG_DIR"] = acct["az_config_dir"]
                 try:
                     cmd = [az_bin, "account", "get-access-token", "--resource", resource_url, "--output", "json"]
-                    if acct.get("tenant_id"):
-                        cmd.extend(["--tenant", acct["tenant_id"]])
+                    if subscription_id:
+                        cmd.extend(["--subscription", subscription_id])
+                    elif eff_tenant:
+                        cmd.extend(["--tenant", eff_tenant])
                     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=7, check=False)
+                    if proc.returncode != 0 and subscription_id and eff_tenant:
+                        proc = subprocess.run(
+                            [az_bin, "account", "get-access-token", "--resource", resource_url, "--tenant", eff_tenant, "--output", "json"],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=7,
+                            check=False,
+                        )
                     if proc.returncode == 0:
                         token = json.loads(proc.stdout).get("accessToken")
                 except Exception:

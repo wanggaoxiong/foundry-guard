@@ -242,7 +242,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             is_sensitive_get = (
                 path == "/api/v1/codex/profile"
                 and request.query_params.get("preview_only", "false").lower() != "true"
-            )
+            ) or (path.startswith("/api/v1/gateways/") and path.endswith("/credentials"))
             if (request.method in ("POST", "PUT", "PATCH", "DELETE") or is_sensitive_get) and sess["role"] != "admin":
                 return JSONResponse(status_code=403, content={"detail": "Admin role required for mutating or credential-export operations", "code": "forbidden_role"})
 
@@ -1330,6 +1330,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def sync_gateway_channels(node_id: str) -> dict[str, Any]:
         try:
             return ctx().azure_ctl.sync_channels_to_gateway(node_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/v1/gateways/{node_id}/credentials")
+    def get_gateway_node_credentials_api(node_id: str) -> dict[str, Any]:
+        try:
+            return ctx().azure_ctl.get_gateway_credentials(node_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

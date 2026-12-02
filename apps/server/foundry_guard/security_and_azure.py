@@ -3230,6 +3230,44 @@ class AzureFoundryControlEngine:
         self.db.log_business_event("gateway_node_deleted", entity_id=node_id)
         return {"deleted": node_id}
 
+    def get_gateway_credentials(self, node_id: str) -> dict[str, Any]:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT g.id, g.name, g.engine, g.target_type, g.port, g.endpoint, COALESCE(c.admin_key, '') AS admin_key
+                FROM gateway_nodes g
+                LEFT JOIN gateway_node_credentials c ON g.id = c.node_id
+                WHERE g.id = ?
+                """,
+                (node_id,),
+            ).fetchone()
+            if not row:
+                raise KeyError(f"Gateway node {node_id} not found")
+            node = dict(row)
+
+        admin_key = self.db.decrypt_secret(str(node.get("admin_key") or ""))
+        newapi_root_pw = ""
+        if node["target_type"] == "local":
+            state_base = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
+            cred_env = state_base / f"gateway-{node['engine']}-{node['port']}" / "gateway-credentials.env"
+            if cred_env.is_file():
+                for line in cred_env.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("GATEWAY_ADMIN_KEY=") and not admin_key:
+                        admin_key = line.split("=", 1)[1].strip()
+                    elif line.startswith("NEWAPI_ROOT_PASSWORD="):
+                        newapi_root_pw = line.split("=", 1)[1].strip()
+
+        return {
+            "node_id": node_id,
+            "name": node["name"],
+            "engine": node["engine"],
+            "endpoint": node["endpoint"],
+            "admin_key": admin_key,
+            "admin_key_masked": _mask_secret(admin_key) if admin_key else "",
+            "newapi_root_username": "root" if node["engine"] == "newapi" else "",
+            "newapi_root_password": newapi_root_pw,
+        }
+
     def bootstrap_gateway_node(self, req: GatewayBootstrapRequest) -> dict[str, Any]:
         port = req.port or (4000 if req.engine == "litellm" else 3000)
         now_iso = utc_now_iso()
@@ -3237,9 +3275,46 @@ class AzureFoundryControlEngine:
         cb_url = f"{cb_clean.rstrip('/')}/api/v1/telemetry/litellm-webhook" if cb_clean else ""
         eff_bridge_url = self._resolve_effective_bridge_url(req.target_type, req.fg_bridge_url)
 
+        # 1. Resolve deterministic target identity FIRST so existing Admin Keys are 100% reused idempotently!
+        endpoint_clean = ""
+        clean_ssh_host = ""
+        clean_ssh_key = ""
+        if req.target_type == "external_url":
+            if not req.external_endpoint:
+                raise ValueError("external_endpoint is required when target_type='external_url'")
+            endpoint_clean = validate_safe_outbound_url(req.external_endpoint.strip(), "外部网关地址").rstrip("/")
+            parsed = urlparse(endpoint_clean)
+            host_label = parsed.hostname or "remote-gateway"
+            port = parsed.port or port
+        elif req.target_type == "local":
+            host_label = "localhost"
+        else:
+            if not req.ssh_host:
+                raise ValueError("ssh_host is required when target_type='ssh'")
+            clean_ssh_host, clean_ssh_key = validate_ssh_target(req.ssh_host, req.ssh_key_path)
+            host_label = clean_ssh_host
+
+        node_id = f"gw-{req.engine}-{host_label.replace('@', '-').replace('.', '-').replace(':', '-')}-{port}"
+        state_base = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
+        local_install_dir = state_base / f"gateway-{req.engine}-{port}"
+
         with self.db.connect() as conn:
             resources = [dict(r) for r in conn.execute("SELECT * FROM foundry_resources ORDER BY created_at ASC").fetchall()]
             deployments = [dict(r) for r in conn.execute("SELECT * FROM foundry_deployments ORDER BY capacity_tpm_k DESC").fetchall()]
+            cred_row = conn.execute(
+                "SELECT admin_key FROM gateway_node_credentials WHERE node_id = ?",
+                (node_id,),
+            ).fetchone()
+
+        existing_db_key = self.db.decrypt_secret(str(cred_row["admin_key"])) if (cred_row and cred_row["admin_key"]) else ""
+        existing_disk_key = ""
+        if req.target_type == "local":
+            cred_env_path = local_install_dir / "gateway-credentials.env"
+            if cred_env_path.is_file():
+                for line in cred_env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("GATEWAY_ADMIN_KEY="):
+                        existing_disk_key = line.split("=", 1)[1].strip()
+                        break
 
         chosen_res = next(
             (r for r in resources if req.upstream_resource_name and r["name"] == req.upstream_resource_name),
@@ -3250,19 +3325,26 @@ class AzureFoundryControlEngine:
         scoped_deps = [d for d in deployments if not req.upstream_resource_name or d["resource_name"] == req.upstream_resource_name] or deployments
         primary_model = scoped_deps[0]["deployment_name"] if scoped_deps else "gpt-5.4"
 
-        generated_admin_key = ""
-        effective_admin_key = req.admin_key.strip()
-        if not effective_admin_key and req.target_type != "external_url":
-            generated_admin_key = f"sk-fg-{secrets.token_hex(16)}"
-            effective_admin_key = generated_admin_key
+        # Stable Idempotent Key Lifecycle: explicit input > running local disk env > encrypted DB vault > generate once
+        if req.admin_key.strip():
+            effective_admin_key = req.admin_key.strip()
+            admin_key_source = "explicit_input"
+        elif existing_disk_key:
+            effective_admin_key = existing_disk_key
+            admin_key_source = "reused_existing"
+        elif existing_db_key:
+            effective_admin_key = existing_db_key
+            admin_key_source = "reused_existing"
+        elif req.target_type != "external_url":
+            effective_admin_key = f"sk-fg-{secrets.token_hex(16)}"
+            admin_key_source = "newly_generated"
+        else:
+            effective_admin_key = ""
+            admin_key_source = "none"
+
+        generated_admin_key = effective_admin_key if (effective_admin_key and req.target_type != "external_url") else ""
 
         if req.target_type == "external_url":
-            if not req.external_endpoint:
-                raise ValueError("external_endpoint is required when target_type='external_url'")
-            endpoint_clean = validate_safe_outbound_url(req.external_endpoint.strip(), "外部网关地址").rstrip("/")
-            parsed = urlparse(endpoint_clean)
-            host_label = parsed.hostname or "remote-gateway"
-            port = parsed.port or port
             detected_ver = "remote-adopted"
             try:
                 with build_resilient_http_client() as http:
@@ -3290,10 +3372,9 @@ class AzureFoundryControlEngine:
                 "message": f"Registered external {req.engine} gateway ({endpoint_clean}) for automatic log polling.",
             }
         else:
-            node_stub = f"gw-{req.engine}-{(req.ssh_host or 'localhost').replace('@', '-').replace('.', '-').replace(':', '-')}-{port}"
             allowed_scope = [req.upstream_resource_name] if req.upstream_resource_name else ["*"]
             bridge_vk = (
-                self.db.ensure_service_bridge_principal(alias_tag=node_stub[:18], allowed_resources=allowed_scope)
+                self.db.ensure_service_bridge_principal(alias_tag=node_id[:18], allowed_resources=allowed_scope)
                 if (req.wire_foundry_channels and not req.dry_run and req.upstream_mode == "fg_bridge")
                 else ""
             )
@@ -3310,7 +3391,6 @@ class AzureFoundryControlEngine:
                 and os.environ.get("FG_HOST", "127.0.0.1").strip() in ("127.0.0.1", "localhost", "::1")
                 and not req.dry_run
             ):
-                # Note for Linux operators if Foundry Guard wasn't installed via install-ubuntu.sh (--host 0.0.0.0)
                 linux_bridge_hint = (
                     "Linux Docker 提示：容器内 host.docker.internal 指向 docker0 (172.17.0.1)，"
                     "请确保 Foundry Guard 已通过 './service-ctl.sh install --host 0.0.0.0 --port 8787 --system' 监听。"
@@ -3331,7 +3411,6 @@ class AzureFoundryControlEngine:
                 "--skip-inline-channel",
                 "--json-only",
             ]
-            local_install_dir = Path.cwd() / ".foundry-guard-data" / f"gateway-{req.engine}-{port}"
             if req.target_type == "local":
                 cmd_args.extend(["--install-dir", str(local_install_dir)])
             if upstream_ep:
@@ -3360,17 +3439,12 @@ class AzureFoundryControlEngine:
 
             if req.target_type == "local":
                 cmd = ["bash", str(self.bootstrap_script), *cmd_args]
-                host_label = "localhost"
             else:
-                if not req.ssh_host:
-                    raise ValueError("ssh_host is required when target_type='ssh'")
-                clean_ssh_host, clean_ssh_key = validate_ssh_target(req.ssh_host, req.ssh_key_path)
                 ssh_cmd = ["bash", str(self.remote_script), "--host", clean_ssh_host, "--ssh-port", str(req.ssh_port)]
                 if clean_ssh_key:
                     ssh_cmd.extend(["--ssh-key", clean_ssh_key])
                 ssh_cmd.extend(["--", *cmd_args])
                 cmd = ssh_cmd
-                host_label = clean_ssh_host
 
             try:
                 proc = subprocess.run(cmd, env=sub_env, capture_output=True, text=True, timeout=360, check=False)
@@ -3469,6 +3543,7 @@ class AzureFoundryControlEngine:
             "node_id": node_id,
             "upstream_mode": req.upstream_mode,
             "effective_bridge_url": eff_bridge_url,
+            "admin_key_source": admin_key_source,
             "channel_sync": channel_sync_res,
             "synced_foundry_deployments": (channel_sync_res["pushed_models"] if channel_sync_res else (dep_count if req.wire_foundry_channels else 0)),
             "telemetry_collection_mode": "pull_and_webhook" if cb_url else "active_pull_poller",

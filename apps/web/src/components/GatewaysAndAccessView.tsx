@@ -548,7 +548,9 @@ export const GatewaysBootstrapView: React.FC<{
               <div className="mt-4 rounded-xl border border-emerald-500/30 bg-emerald-50/80 p-3.5 flex flex-wrap items-center justify-between gap-2 text-[12px]">
                 <div>
                   <div className="font-semibold text-emerald-950">
-                    ✓ 已自动签发并加密保存该网关 Admin / Root Key（登录 LiteLLM UI 或 NewAPI 管理台时使用）：
+                    {lastReport.admin_key_source === "reused_existing"
+                      ? "✓ 已自动复用该网关持久加密托管的 Admin / Root Key（幂等不变更 · 不会冲掉运行中容器鉴权）："
+                      : "✓ 首次自动签发并加密托管该网关 Admin / Root Key（后续重复执行将固定复用此密钥）："}
                   </div>
                   <code className="mt-1 inline-block select-all rounded bg-white px-2.5 py-0.5 font-mono-tabular text-[#1D1D1F] border border-black/10">
                     {lastReport.generated_admin_key}
@@ -637,6 +639,31 @@ export const GatewaysBootstrapView: React.FC<{
                           已绑定 {gw.synced_models_count} 个模型 · 归集 {gw.ingested_count ?? 0} 条日志
                         </div>
                         <div className="flex flex-wrap items-center justify-end gap-1.5">
+                          {Boolean(gw.has_admin_key) && (
+                            <ActionButton
+                              size="sm"
+                              variant="secondary"
+                              label="复制密钥"
+                              busyLabel="读取中..."
+                              doneLabel="已复制密钥"
+                              icon={<KeyRound className="h-3 w-3" />}
+                              onClick={async () => {
+                                const cred = await apiFetch<{
+                                  admin_key: string;
+                                  engine: string;
+                                  newapi_root_password?: string;
+                                }>(`/api/v1/gateways/${gw.id}/credentials`);
+                                if (cred.admin_key) {
+                                  await copyTextSafely(cred.admin_key);
+                                  const extraPw =
+                                    cred.engine === "newapi" && cred.newapi_root_password
+                                      ? ` | NewAPI 初始后台 root 密码: ${cred.newapi_root_password}`
+                                      : "";
+                                  setProbeMsg(`已复制 ${gw.name} 持久托管 Admin Key (${cred.admin_key})${extraPw}`);
+                                }
+                              }}
+                            />
+                          )}
                           {gwViewTab === "active" && !isDryRunNode && (
                             <>
                               <ActionButton

@@ -2721,6 +2721,21 @@ def test_v52_strict_subscription_selection_gateway_archive_delete_and_probe_dual
     host_mi = next(a for a in accts_mi if a["id"] == "acct-host-default")
     assert host_mi["alias"] == "Azure VM 托管身份 (IMDS)"
 
+    # 6. Permanent Regression (v5.2.3): Idempotent Gateway Admin Key Lifecycle — repeated bootstrap MUST reuse exact same Admin Key!
+    gw_run1 = client.post(
+        "/api/v1/gateways/bootstrap",
+        json={"target_type": "local", "engine": "litellm", "port": 59533, "admin_key": "", "dry_run": True},
+    ).json()
+    gw_run2 = client.post(
+        "/api/v1/gateways/bootstrap",
+        json={"target_type": "local", "engine": "litellm", "port": 59533, "admin_key": "", "dry_run": True},
+    ).json()
+    assert gw_run1["admin_key_source"] == "newly_generated"
+    assert gw_run2["admin_key_source"] == "reused_existing"
+    assert gw_run1["generated_admin_key"] == gw_run2["generated_admin_key"]
+    cred_get = client.get(f"/api/v1/gateways/{gw_run1['node_id']}/credentials").json()
+    assert cred_get["admin_key"] == gw_run1["generated_admin_key"]
+
 
 
 

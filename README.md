@@ -1,6 +1,6 @@
 # Foundry Guard
 
-**Apple × Figma 极简风格 · Ubuntu/Azure VM 一键托管身份部署、多订阅精准勾选纳管、LiteLLM/NewAPI 归档治理与四维精算平台 (v5.2.2)**
+**Apple × Figma 极简风格 · Ubuntu/Azure VM 一键托管身份部署、多订阅精准勾选纳管、LiteLLM/NewAPI 归档治理与四维精算平台 (v5.2.3)**
 
 Foundry Guard 为企业安全、可观测、零摩擦地使用 **Microsoft Azure Foundry**（并支持可选协同纳管企业 **GitHub Copilot Business/Enterprise 席位与超额 Azure ACR 账单**）提供一站式闭环控制舱，彻底解决 API Key 共享泄露、Token 被盗刷、跨 Region 盲试配额失败、瀑布流界面难理解、以及多网关/Codex 终端配置割裂等痛点。
 

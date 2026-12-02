@@ -38,21 +38,25 @@ EOF
 done
 
 echo "[foundry-guard-ubuntu] Target repo: ${REPO_DIR} | bind=${HOST}:${PORT}"
+TARGET_USER="${SUDO_USER:-$(id -un)}"
+
+run_root() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    "$@"
+  else
+    sudo "$@"
+  fi
+}
 
 if [[ "$DRY_RUN" == "true" ]]; then
-  echo "[foundry-guard-ubuntu] Dry-run OK: verified installer syntax and parameters."
+  echo "[foundry-guard-ubuntu] Dry-run OK: verified installer syntax and parameters (target_user=${TARGET_USER})."
   exit 0
-fi
-
-SUDO_BIN=""
-if [[ "$(id -u)" -ne 0 ]]; then
-  SUDO_BIN="sudo"
 fi
 
 if command -v apt-get >/dev/null 2>&1; then
   echo "[foundry-guard-ubuntu] Step 1/4 Ensuring base Ubuntu/Debian packages (python3-venv, curl, git, sqlite3)..."
-  $SUDO_BIN apt-get update -qq
-  $SUDO_BIN env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+  run_root env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -qq
+  run_root env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq \
     ca-certificates curl git python3 python3-venv python3-pip sqlite3 iproute2 gnupg
 
   # Install Node.js 22 LTS only if web dist isn't already built and node >= 18 is missing
@@ -68,31 +72,39 @@ if command -v apt-get >/dev/null 2>&1; then
 
   if [[ "$NEED_NODE" == "true" ]]; then
     echo "[foundry-guard-ubuntu] Installing Node.js 22 LTS for Web Console build..."
-    curl -fsSL https://deb.nodesource.com/setup_22.x | $SUDO_BIN -E bash -
-    $SUDO_BIN env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs
+    curl -fsSL https://deb.nodesource.com/setup_22.x | run_root env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a bash -
+    run_root env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq nodejs
   fi
 
-  if [[ "$WITH_DOCKER" == "true" ]] && ! command -v docker >/dev/null 2>&1; then
-    echo "[foundry-guard-ubuntu] Step 2/4 Installing Docker Engine & Compose v2..."
-    $SUDO_BIN env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io docker-compose-v2
-    $SUDO_BIN systemctl enable --now docker
-    TARGET_USER="${SUDO_USER:-$(id -un)}"
+  if [[ "$WITH_DOCKER" == "true" ]]; then
+    if ! command -v docker >/dev/null 2>&1; then
+      echo "[foundry-guard-ubuntu] Step 2/4 Installing Docker Engine & Compose v2..."
+      run_root env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq docker.io docker-compose-v2
+    fi
+    run_root systemctl enable --now docker
     if [[ "$TARGET_USER" != "root" ]]; then
-      $SUDO_BIN usermod -aG docker "$TARGET_USER" || true
+      run_root usermod -aG docker "$TARGET_USER" || true
+    fi
+    if [[ -r /proc/meminfo ]]; then
+      TOTAL_MEM_MB="$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 4096)"
+      SWAP_TOTAL_MB="$(awk '/SwapTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
+      if [[ "${TOTAL_MEM_MB:-4096}" -lt 3600 && "${SWAP_TOTAL_MB:-0}" -lt 1024 ]]; then
+        echo "[foundry-guard-ubuntu] Notice: VM RAM is ${TOTAL_MEM_MB}MB with 0 swap. For co-locating BOTH LiteLLM + NewAPI, >=4GB RAM or a 2GB /swapfile is recommended."
+      fi
     fi
   fi
 
   if [[ "$WITH_AZ_CLI" == "true" ]] && ! command -v az >/dev/null 2>&1; then
     echo "[foundry-guard-ubuntu] Step 3/4 Installing Microsoft Azure CLI..."
-    curl -sL https://aka.ms/InstallAzureCliDeb | $SUDO_BIN bash
+    curl -sL https://aka.ms/InstallAzureCliDeb | run_root env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a bash
   fi
 fi
 
 echo "[foundry-guard-ubuntu] Step 4/4 Building & registering persistent systemd service..."
-if command -v ufw >/dev/null 2>&1 && $SUDO_BIN ufw status 2>/dev/null | grep -q "Status: active"; then
+if command -v ufw >/dev/null 2>&1 && run_root ufw status 2>/dev/null | grep -q "Status: active"; then
   echo "[foundry-guard-ubuntu] Allowing co-located Docker bridge (docker0 / 172.16.0.0/12) -> TCP ${PORT} in UFW..."
-  $SUDO_BIN ufw allow in on docker0 to any port "$PORT" proto tcp >/dev/null 2>&1 || true
-  $SUDO_BIN ufw allow from 172.16.0.0/12 to any port "$PORT" proto tcp >/dev/null 2>&1 || true
+  run_root ufw allow in on docker0 to any port "$PORT" proto tcp >/dev/null 2>&1 || true
+  run_root ufw allow from 172.16.0.0/12 to any port "$PORT" proto tcp >/dev/null 2>&1 || true
 fi
 
 chmod +x "${REPO_DIR}/service-ctl.sh"
@@ -102,7 +114,7 @@ cat <<EOF
 
 ================================================================================
  Foundry Guard v5.1 Ubuntu Server Ready!
- - Local / SSH Tunnel URL : ssh -L ${PORT}:127.0.0.1:${PORT} ${TARGET_USER}@<VM_PUBLIC_IP>
+ - Local / SSH Tunnel URL : ssh -L ${PORT}:127.0.0.1:${PORT} -L 4000:127.0.0.1:4000 -L 3000:127.0.0.1:3000 ${TARGET_USER}@<VM_PUBLIC_IP>
                             then open http://127.0.0.1:${PORT}
  - Direct VM URL          : http://<VM_IP>:${PORT} (unlock with passcode in .foundry-guard-data/foundry-guard.env)
  - Zero-Secret Cloud Auth : Enable System-Assigned Managed Identity on this Azure VM,

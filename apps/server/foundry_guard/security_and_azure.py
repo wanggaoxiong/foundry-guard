@@ -3039,7 +3039,13 @@ class AzureFoundryControlEngine:
                 cmd = ssh_cmd
                 host_label = clean_ssh_host
 
-            proc = subprocess.run(cmd, env=sub_env, capture_output=True, text=True, timeout=90, check=False)
+            try:
+                proc = subprocess.run(cmd, env=sub_env, capture_output=True, text=True, timeout=360, check=False)
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"Gateway bootstrap timed out after 360s while pulling Docker images for {req.engine}; "
+                    "containers may still be downloading in the background — click '幂等探测' in 1-2 minutes."
+                ) from exc
             if proc.returncode != 0:
                 raise RuntimeError(f"Gateway bootstrap failed: {proc.stderr.strip() or proc.stdout.strip()}")
 

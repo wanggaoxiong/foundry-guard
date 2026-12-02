@@ -278,11 +278,20 @@ log_step "Step 3/5 No existing ${ENGINE} detected. Preparing production artifact
 mkdir -p "$INSTALL_DIR"
 chmod 700 "$INSTALL_DIR"
 
-if [[ -z "$ADMIN_KEY" ]]; then
-  ADMIN_KEY="sk-fg-$(gen_secret)"
+if [[ -f "${INSTALL_DIR}/gateway-credentials.env" ]]; then
+  # Preserve existing DB/session secrets across idempotent re-runs so Postgres volumes stay consistent!
+  EXISTING_DB_PASS="$(sed -n 's/^GATEWAY_DB_PASS=//p' "${INSTALL_DIR}/gateway-credentials.env" | head -n 1 || true)"
+  EXISTING_SESSION_SECRET="$(sed -n 's/^GATEWAY_SESSION_SECRET=//p' "${INSTALL_DIR}/gateway-credentials.env" | head -n 1 || true)"
+  EXISTING_NEWAPI_PASS="$(sed -n 's/^NEWAPI_ROOT_PASSWORD=//p' "${INSTALL_DIR}/gateway-credentials.env" | head -n 1 || true)"
+  EXISTING_ADMIN_KEY="$(sed -n 's/^GATEWAY_ADMIN_KEY=//p' "${INSTALL_DIR}/gateway-credentials.env" | head -n 1 || true)"
 fi
-DB_PASS="$(gen_secret)"
-SESSION_SECRET="$(gen_secret)"
+
+if [[ -z "$ADMIN_KEY" ]]; then
+  ADMIN_KEY="${EXISTING_ADMIN_KEY:-sk-fg-$(gen_secret)}"
+fi
+DB_PASS="${EXISTING_DB_PASS:-$(gen_secret)}"
+SESSION_SECRET="${EXISTING_SESSION_SECRET:-$(gen_secret)}"
+NEWAPI_ROOT_PASSWORD="${EXISTING_NEWAPI_PASS:-FgAdm_$(gen_secret | cut -c1-12)!9}"
 
 if [[ "$ENGINE" == "litellm" ]]; then
   UPSTREAM_BASE="${AZURE_ENDPOINT:-http://host.docker.internal:8787/v1}"
@@ -346,7 +355,7 @@ services:
       WEBHOOK_URL: "${CALLBACK_URL}"
     volumes:
       - ./litellm_config.yaml:/app/config.yaml:ro
-    command: ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "4"]
+    command: ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "${LITELLM_WORKERS:-2}"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -412,6 +421,9 @@ cat > "${INSTALL_DIR}/gateway-credentials.env" <<EOF
 GATEWAY_ENGINE=${ENGINE}
 GATEWAY_PORT=${PORT}
 GATEWAY_ADMIN_KEY=${ADMIN_KEY}
+GATEWAY_DB_PASS=${DB_PASS}
+GATEWAY_SESSION_SECRET=${SESSION_SECRET}
+NEWAPI_ROOT_PASSWORD=${NEWAPI_ROOT_PASSWORD}
 EOF
 chmod 600 "${INSTALL_DIR}/gateway-credentials.env"
 
@@ -464,12 +476,26 @@ if [[ "$DOCKER_RUNNING" == "true" ]]; then
   log_step "Step 5/5 Verifying ${ENGINE} readiness on port ${PORT}..."
   HEALTH_PATH="/health/liveliness"
   [[ "$ENGINE" == "newapi" ]] && HEALTH_PATH="/api/status"
-  for _ in $(seq 1 25); do
+  for _ in $(seq 1 60); do
     if curl -sf "http://127.0.0.1:${PORT}${HEALTH_PATH}" >/dev/null 2>&1; then
       break
     fi
     sleep 1
   done
+  if [[ "$ENGINE" == "newapi" ]]; then
+    # Auto-complete NewAPI first-boot setup & wire root access_token so channel sync & log polling work zero-click!
+    SETUP_BODY="$(curl -sf "http://127.0.0.1:${PORT}/api/setup" 2>/dev/null || true)"
+    if [[ "$SETUP_BODY" == *"\"status\":false"* ]]; then
+      curl -sf -X POST "http://127.0.0.1:${PORT}/api/setup" \
+        -H "Content-Type: application/json" \
+        -d "{\"username\":\"root\",\"password\":\"${NEWAPI_ROOT_PASSWORD}\",\"confirmPassword\":\"${NEWAPI_ROOT_PASSWORD}\",\"SelfUseModeEnabled\":true,\"DemoSiteEnabled\":false}" >/dev/null 2>&1 || true
+    fi
+    SAFE_ADMIN_KEY="$(printf '%s' "$ADMIN_KEY" | tr -cd 'a-zA-Z0-9_-')"
+    if [[ -n "$SAFE_ADMIN_KEY" ]]; then
+      (cd "$INSTALL_DIR" && run_docker compose exec -T postgres psql -U newapi -d newapi -c "UPDATE users SET access_token = '${SAFE_ADMIN_KEY}' WHERE id = 1 AND (access_token IS NULL OR access_token = '');" </dev/null >/dev/null 2>&1 || true)
+      (cd "$INSTALL_DIR" && run_docker compose exec -T redis redis-cli FLUSHDB </dev/null >/dev/null 2>&1 || true)
+    fi
+  fi
   if [[ "$SKIP_INLINE_CHANNEL" != "true" && "$ENGINE" == "newapi" && -n "$AZURE_ENDPOINT" && -n "$AZURE_API_KEY" ]]; then
     curl -s -X POST "http://127.0.0.1:${PORT}/api/channel/" \
       -H "Authorization: Bearer ${ADMIN_KEY}" \

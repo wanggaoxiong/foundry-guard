@@ -2124,10 +2124,58 @@ def test_v51_ubuntu_imds_multiacct_isolation_gateway_idempotency_and_appsec(
     from foundry_guard import multi_account_and_consent
     from foundry_guard.main import create_app
 
-    # 1. Verify Ubuntu Turnkey Installer dry-run + Bootstrap `--bind-host 127.0.0.1` UFW safety & env vars
+    import os
+    import shutil
+
+    # 1. Verify Ubuntu Turnkey Installer dry-run + permanent guard against `$SUDO_BIN -E` (`-E: command not found` under sudo!)
     ubuntu_sh = REPO_ROOT / "deploy" / "install-ubuntu.sh"
+    ubuntu_txt = ubuntu_sh.read_text(encoding="utf-8")
+    assert "$SUDO_BIN" not in ubuntu_txt, "Never expand empty $SUDO_BIN before flags like -E; always use run_root()!"
+    assert "run_root env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a bash -" in ubuntu_txt
     u_proc = subprocess.run(["bash", str(ubuntu_sh), "--dry-run"], capture_output=True, text=True, check=True)
     assert "Dry-run OK" in u_proc.stdout
+
+    # Simulate running `sudo ./deploy/install-ubuntu.sh --with-docker --with-az-cli` as root (`id -u` == 0) with mocked binaries
+    fake_bin = tmp_path / "fake-root-bin"
+    fake_bin.mkdir()
+    mock_log = tmp_path / "root-calls.log"
+    for tool_name, body in {
+        "id": '#!/usr/bin/env bash\nif [[ "${1:-}" == "-u" ]]; then echo 0; else echo root; fi\n',
+        "node": '#!/usr/bin/env bash\necho "v12.0.0"\n',
+        "npm": '#!/usr/bin/env bash\necho "6.0.0"\n',
+        "apt-get": f'#!/usr/bin/env bash\necho "apt-get $*" >> "{mock_log}"\n',
+        "curl": '#!/usr/bin/env bash\necho "echo nodesource_or_az_ok"\n',
+        "systemctl": f'#!/usr/bin/env bash\necho "systemctl $*" >> "{mock_log}"\n',
+        "usermod": f'#!/usr/bin/env bash\necho "usermod $*" >> "{mock_log}"\n',
+        "ufw": '#!/usr/bin/env bash\necho "Status: inactive"\n',
+    }.items():
+        p = fake_bin / tool_name
+        p.write_text(body, encoding="utf-8")
+        p.chmod(0o755)
+
+    sim_repo = tmp_path / "sim-ubuntu-repo"
+    (sim_repo / "deploy").mkdir(parents=True)
+    shutil.copy2(ubuntu_sh, sim_repo / "deploy" / "install-ubuntu.sh")
+    fake_svc = sim_repo / "service-ctl.sh"
+    fake_svc.write_text(f'#!/usr/bin/env bash\necho "service-ctl $*" >> "{mock_log}"\n', encoding="utf-8")
+    fake_svc.chmod(0o755)
+    sim_env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:/usr/bin:/bin",
+        "SUDO_USER": "azureuser",
+    }
+    sim_root_run = subprocess.run(
+        ["bash", str(sim_repo / "deploy" / "install-ubuntu.sh"), "--with-docker", "--with-az-cli"],
+        env=sim_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Ubuntu Server Ready!" in sim_root_run.stdout
+    assert "azureuser@<VM_PUBLIC_IP>" in sim_root_run.stdout
+    logged_cmds = mock_log.read_text(encoding="utf-8")
+    assert "apt-get install -y -qq nodejs" in logged_cmds
+    assert "service-ctl install --host 0.0.0.0 --port 8787 --system" in logged_cmds
 
     gw_dir = tmp_path / "gw-ubuntu-safe"
     b_proc = subprocess.run(

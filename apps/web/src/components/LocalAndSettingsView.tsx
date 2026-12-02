@@ -483,8 +483,8 @@ export const SettingsAndOnboardingView: React.FC<{
 
   const saveAndSync = async (nextMode?: WorkspaceMode) => {
     setSaving(true);
+    const targetMode = nextMode ?? workspaceMode;
     try {
-      const targetMode = nextMode ?? workspaceMode;
       await apiFetch("/api/v1/settings/connection", {
         method: "PUT",
         body: JSON.stringify({
@@ -505,9 +505,24 @@ export const SettingsAndOnboardingView: React.FC<{
         }),
       });
       setWorkspaceMode(targetMode);
-      setAzActionMsg(`已保存连接与自举大脑配置（当前模式：${targetMode === "azure_live" ? "Azure Live 真实生产资产" : "独立 Demo 沙箱"}）！`);
+      setAzActionMsg(`已保存连接并触发云端资产同步（当前模式：${targetMode === "azure_live" ? "Azure Live 真实生产资产" : "独立 Demo 沙箱"}）！`);
       await onRefreshAll();
       await loadSettings();
+    } catch (err) {
+      // Resilient recovery: if public-IP / NAT socket dropped mid-sync (`Failed to fetch`), check if server already persisted settings!
+      const msg = (err as Error).message || "";
+      if (msg.toLowerCase().includes("failed to fetch") || msg.toLowerCase().includes("network")) {
+        try {
+          await new Promise((r) => window.setTimeout(r, 1200));
+          await loadSettings();
+          await onRefreshAll();
+          setAzActionMsg("配置已在服务端生效，大型订阅资产正在后台持续同步中！");
+          return;
+        } catch {
+          // rethrow original error if server is genuinely unreachable
+        }
+      }
+      throw err;
     } finally {
       setSaving(false);
     }

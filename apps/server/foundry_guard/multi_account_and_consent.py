@@ -106,6 +106,14 @@ class MultiAccountAndConsentEngine:
             raw_sel = json.loads(d.pop("selected_subscriptions_json") or "[]")
             subs_configured = bool(d.pop("subscriptions_configured", 0))
             if d["id"] == "acct-host-default":
+                host_auth = str(conn_cfg.get("auth_method") or "az_cli")
+                if d.get("alias") == "本机默认 Azure CLI 账号 (~/.azure)":
+                    if host_auth == "managed_identity":
+                        d["alias"] = "Azure VM 托管身份 (IMDS)"
+                    elif host_auth == "service_principal":
+                        d["alias"] = "Service Principal 免 CLI 连接"
+                    elif host_auth == "bearer_token":
+                        d["alias"] = "Bearer 令牌直连"
                 d["selected_subscriptions"] = list(conn_cfg.get("selected_subscriptions") or [])
                 d["subscriptions_configured"] = host_explicit
                 eff_sel_set = host_selected_set

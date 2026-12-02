@@ -73,7 +73,7 @@ export const GatewaysBootstrapView: React.FC<{
   const [imageRegistry, setImageRegistry] = useState("");
   const [mode, setMode] = useState<"auto" | "check-only" | "provision">("auto");
   const [port, setPort] = useState(4000);
-  const [dryRun, setDryRun] = useState(true);
+  const [dryRun, setDryRun] = useState(false);
   const [copiedGenKey, setCopiedGenKey] = useState(false);
   const [gwViewTab, setGwViewTab] = useState<"active" | "archived">("active");
   const [deletingGwIds, setDeletingGwIds] = useState<string[]>([]);
@@ -416,8 +416,8 @@ export const GatewaysBootstrapView: React.FC<{
             />
             <ActionButton
               size="full"
-              label={`2. 装配 ${engine.toUpperCase()}`}
-              busyLabel="装配中..."
+              label={dryRun ? "2. 仅生成预演清单" : `2. 部署 ${engine.toUpperCase()} 并注入模型`}
+              busyLabel={dryRun ? "生成清单中..." : "拉起容器并注入模型 (首次约1~2m)..."}
               doneLabel="装配完成"
               onClick={runBootstrap}
             />
@@ -637,7 +637,7 @@ export const GatewaysBootstrapView: React.FC<{
                           已绑定 {gw.synced_models_count} 个模型 · 归集 {gw.ingested_count ?? 0} 条日志
                         </div>
                         <div className="flex flex-wrap items-center justify-end gap-1.5">
-                          {gwViewTab === "active" && (
+                          {gwViewTab === "active" && !isDryRunNode && (
                             <>
                               <ActionButton
                                 size="sm"
@@ -670,17 +670,19 @@ export const GatewaysBootstrapView: React.FC<{
                                   await onRefreshGateways();
                                 }}
                               />
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  await apiFetch(`/api/v1/gateways/${gw.id}/archive`, { method: "POST" });
-                                  await onRefreshGateways();
-                                }}
-                                className="rounded-full border border-black/10 bg-white px-2.5 py-1 text-[11px] font-medium text-[#515154] hover:bg-black/5"
-                              >
-                                归档
-                              </button>
                             </>
+                          )}
+                          {gwViewTab === "active" && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await apiFetch(`/api/v1/gateways/${gw.id}/archive`, { method: "POST" });
+                                await onRefreshGateways();
+                              }}
+                              className="rounded-full border border-black/10 bg-white px-2.5 py-1 text-[11px] font-medium text-[#515154] hover:bg-black/5"
+                            >
+                              归档
+                            </button>
                           )}
                           {gwViewTab === "archived" && (
                             <button

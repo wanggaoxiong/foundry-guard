@@ -296,8 +296,9 @@ class AzureFoundryControlEngine:
             return dict(self._az_status_cache[0])
 
         az_bin = self.az_manager.resolve_az_binary()
+        auth_method = cfg.get("auth_method", "az_cli")
         result: dict[str, Any] | None = None
-        if az_bin:
+        if az_bin and auth_method == "az_cli":
             try:
                 proc = subprocess.run([az_bin, "account", "show", "--output", "json"], capture_output=True, text=True, timeout=5, check=False)
                 if proc.returncode == 0:

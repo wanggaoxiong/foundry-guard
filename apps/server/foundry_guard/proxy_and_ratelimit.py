@@ -184,7 +184,13 @@ class GovernedInferenceProxy:
             bearer = self.azure_ctl.get_resource_cognitive_token(resource_row)
         if not bearer:
             bearer = self.token_provider()
-        if bearer and int(resource_row.get("disable_local_auth") or 0) == 1:
+        conn_cfg = self.db.get_setting("connection_settings") or {}
+        prefer_entra = (
+            int(resource_row.get("disable_local_auth") or 0) == 1
+            or resource_row.get("security_mode") == "entra_rbac"
+            or conn_cfg.get("auth_method") == "managed_identity"
+        )
+        if bearer and prefer_entra:
             return {"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"}
         if not int(resource_row.get("disable_local_auth") or 0):
             if self.azure_ctl is not None and hasattr(self.azure_ctl, "_fetch_resource_static_key"):
@@ -215,6 +221,8 @@ class GovernedInferenceProxy:
             url = f"{endpoint}/openai/deployments/{deployment_name}/embeddings?api-version=2025-04-01-preview"
         elif wire_api == "messages":
             url = f"{endpoint}/anthropic/v1/messages"
+        elif endpoint.endswith(".services.ai.azure.com"):
+            url = f"{endpoint}/openai/v1/chat/completions"
         else:
             url = f"{endpoint}/openai/deployments/{deployment_name}/chat/completions?api-version=2025-04-01-preview"
         return url, headers

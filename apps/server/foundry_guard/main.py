@@ -380,7 +380,17 @@ def create_app(db_path: str | None = None) -> FastAPI:
             live_bundle.db.prune_unselected_subscription_assets(allowed_subs_now)
 
         if req.workspace_mode == "azure_live" and not is_twin:
-            live_bundle.azure_ctl.sync_azure_inventory(force_refresh=True)
+            # Bound synchronous wait to 6s so public-IP / NAT idle TCP timers NEVER drop PUT /settings/connection (`Failed to fetch`) on large subscriptions!
+            sync_done = threading.Event()
+
+            def _bounded_bg_sync() -> None:
+                try:
+                    live_bundle.azure_ctl.sync_azure_inventory(force_refresh=True)
+                finally:
+                    sync_done.set()
+
+            threading.Thread(target=_bounded_bg_sync, daemon=True).start()
+            sync_done.wait(timeout=6.0)
 
         return get_connection_settings()
 

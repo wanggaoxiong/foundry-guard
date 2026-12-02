@@ -133,9 +133,30 @@ rotate_logs_if_needed() {
   fi
 }
 
+repair_repo_ownership() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    local target_u="${SUDO_USER:-}"
+    if [[ -z "$target_u" || "$target_u" == "root" ]] && command -v stat >/dev/null 2>&1; then
+      target_u="$(stat -c '%U' "$REPO_DIR" 2>/dev/null || echo "")"
+    fi
+    if [[ -n "$target_u" && "$target_u" != "root" ]]; then
+      local target_g
+      target_g="$(id -gn "$target_u" 2>/dev/null || echo "$target_u")"
+      chown -R "${target_u}:${target_g}" "$REPO_DIR" 2>/dev/null || true
+    fi
+  elif [[ "$OS_KERNEL" == "Linux" ]]; then
+    if [[ -n "$(find "$REPO_DIR" -maxdepth 4 -user root -print -quit 2>/dev/null || true)" ]]; then
+      echo "[foundry-guard] Healing root-owned build/git artifacts from previous sudo run..."
+      sudo chown -R "$(id -un):$(id -gn)" "$REPO_DIR" 2>/dev/null || true
+    fi
+  fi
+}
+
 ensure_built() {
+  repair_repo_ownership
   if [[ ! -f "${REPO_DIR}/apps/web/dist/index.html" ]] || [[ -n "$(find "${REPO_DIR}/apps/web/src" -newer "${REPO_DIR}/apps/web/dist/index.html" 2>/dev/null | head -n 1)" ]]; then
     echo "[foundry-guard] Building Web Console dist..."
+    rm -f "${REPO_DIR}/apps/web/tsconfig.tsbuildinfo" 2>/dev/null || true
     if [[ ! -d "${REPO_DIR}/apps/web/node_modules" ]]; then
       (cd "${REPO_DIR}/apps/web" && npm install --no-audit --no-fund)
     fi
@@ -152,11 +173,7 @@ ensure_built() {
     "${REPO_DIR}/.venv/bin/pip" install --quiet --no-build-isolation -e "${REPO_DIR}/apps/server[dev]" || \
       "${REPO_DIR}/.venv/bin/pip" install --quiet -e "${REPO_DIR}/apps/server[dev]"
   fi
-  if [[ "$(id -u)" -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
-    local su_grp
-    su_grp="$(id -gn "${SUDO_USER}" 2>/dev/null || echo "${SUDO_USER}")"
-    chown -R "${SUDO_USER}:${su_grp}" "$DATA_DIR" "${REPO_DIR}/.venv" "${REPO_DIR}/apps/web/dist" "${REPO_DIR}/apps/web/node_modules" "${REPO_DIR}/apps/server/foundry_guard.egg-info" 2>/dev/null || true
-  fi
+  repair_repo_ownership
 }
 
 wait_for_health() {
@@ -460,6 +477,7 @@ WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo mult
     ;;
 
   upgrade)
+    repair_repo_ownership
     QUARANTINE_SHAS="${DATA_DIR}/quarantine-shas.txt"
     touch "$QUARANTINE_SHAS"
     PREV_SHA="$(git -C "$REPO_DIR" rev-parse HEAD)"
@@ -472,6 +490,7 @@ WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo mult
     fi
     echo "[foundry-guard] Pulling latest updates from git remote..."
     git -C "$REPO_DIR" pull --ff-only
+    repair_repo_ownership
     NEW_SHA="$(git -C "$REPO_DIR" rev-parse HEAD)"
     if [[ "$NEW_SHA" != "$PREV_SHA" ]] && grep -qF "$NEW_SHA" "$QUARANTINE_SHAS" 2>/dev/null; then
       echo "[foundry-guard] Target commit ${NEW_SHA} is in quarantine blacklist! Reverting to ${PREV_SHA}..." >&2

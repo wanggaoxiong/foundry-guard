@@ -2702,6 +2702,12 @@ def test_v52_strict_subscription_selection_gateway_archive_delete_and_probe_dual
         healed_kv = conn.execute("SELECT key_vault_name FROM foundry_resources WHERE id = 'res-legacy-aoai'").fetchone()["key_vault_name"]
         assert healed_kv == ""
 
+    # 5. Permanent Regression (v5.2.1): service-ctl.sh MUST clean stale tsconfig.tsbuildinfo and repair full REPO_DIR ownership!
+    svc_txt = (REPO_ROOT / "service-ctl.sh").read_text(encoding="utf-8")
+    assert "repair_repo_ownership()" in svc_txt
+    assert 'rm -f "${REPO_DIR}/apps/web/tsconfig.tsbuildinfo"' in svc_txt
+    assert 'chown -R "${target_u}:${target_g}" "$REPO_DIR"' in svc_txt
+
 
 
 

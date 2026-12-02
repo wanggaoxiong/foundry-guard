@@ -22,6 +22,7 @@ IMAGE_REGISTRY=""
 DRY_RUN="false"
 JSON_ONLY="false"
 SKIP_INLINE_CHANNEL="false"
+KEEP_EXISTING_CONFIG="false"
 
 usage() {
   cat <<'EOF'
@@ -65,6 +66,7 @@ while [[ $# -gt 0 ]]; do
     --admin-key) ADMIN_KEY="$2"; shift 2 ;;
     --image-registry) IMAGE_REGISTRY="${2%/}/"; shift 2 ;;
     --skip-inline-channel) SKIP_INLINE_CHANNEL="true"; shift ;;
+    --keep-existing-config) KEEP_EXISTING_CONFIG="true"; shift ;;
     --dry-run) DRY_RUN="true"; shift ;;
     --json-only) JSON_ONLY="true"; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -283,6 +285,7 @@ if [[ -f "${INSTALL_DIR}/gateway-credentials.env" ]]; then
   EXISTING_DB_PASS="$(sed -n 's/^GATEWAY_DB_PASS=//p' "${INSTALL_DIR}/gateway-credentials.env" | head -n 1 || true)"
   EXISTING_SESSION_SECRET="$(sed -n 's/^GATEWAY_SESSION_SECRET=//p' "${INSTALL_DIR}/gateway-credentials.env" | head -n 1 || true)"
   EXISTING_NEWAPI_PASS="$(sed -n 's/^NEWAPI_ROOT_PASSWORD=//p' "${INSTALL_DIR}/gateway-credentials.env" | head -n 1 || true)"
+  EXISTING_NEWAPI_CLIENT_KEY="$(sed -n 's/^NEWAPI_CLIENT_KEY=//p' "${INSTALL_DIR}/gateway-credentials.env" | head -n 1 || true)"
   EXISTING_ADMIN_KEY="$(sed -n 's/^GATEWAY_ADMIN_KEY=//p' "${INSTALL_DIR}/gateway-credentials.env" | head -n 1 || true)"
 fi
 
@@ -292,10 +295,13 @@ fi
 DB_PASS="${EXISTING_DB_PASS:-$(gen_secret)}"
 SESSION_SECRET="${EXISTING_SESSION_SECRET:-$(gen_secret)}"
 NEWAPI_ROOT_PASSWORD="${EXISTING_NEWAPI_PASS:-FgAdm_$(gen_secret | cut -c1-12)!9}"
+# NewAPI /v1/* client tokens split on '-' after 'sk-', so generate 48 pure hex chars with ZERO internal hyphens!
+NEWAPI_CLIENT_KEY="${EXISTING_NEWAPI_CLIENT_KEY:-sk-$(gen_secret)$(gen_secret | cut -c1-16)}"
 
 if [[ "$ENGINE" == "litellm" ]]; then
   UPSTREAM_BASE="${AZURE_ENDPOINT:-http://host.docker.internal:8787/v1}"
-  cat > "${INSTALL_DIR}/litellm_config.yaml" <<EOF
+  if [[ "$KEEP_EXISTING_CONFIG" != "true" || ! -f "${INSTALL_DIR}/litellm_config.yaml" ]]; then
+    cat > "${INSTALL_DIR}/litellm_config.yaml" <<EOF
 model_list:
   - model_name: ${AZURE_MODEL}
     litellm_params:
@@ -313,6 +319,7 @@ general_settings:
   master_key: "${ADMIN_KEY}"
   store_model_in_db: true
 EOF
+  fi
   chmod 600 "${INSTALL_DIR}/litellm_config.yaml"
 
   cat > "${INSTALL_DIR}/docker-compose.yml" <<EOF
@@ -424,6 +431,7 @@ GATEWAY_ADMIN_KEY=${ADMIN_KEY}
 GATEWAY_DB_PASS=${DB_PASS}
 GATEWAY_SESSION_SECRET=${SESSION_SECRET}
 NEWAPI_ROOT_PASSWORD=${NEWAPI_ROOT_PASSWORD}
+NEWAPI_CLIENT_KEY=${NEWAPI_CLIENT_KEY}
 EOF
 chmod 600 "${INSTALL_DIR}/gateway-credentials.env"
 
@@ -433,7 +441,7 @@ if [[ "$DRY_RUN" == "true" ]]; then
   exit 0
 fi
 
-# Install Docker automatically on Ubuntu/Debian or CentOS/RHEL/Rocky if missing (gracefully degrades if passwordless sudo is unavailable!)
+# Install Docker automatically on Ubuntu/Debian or CentOS/RHEL/Rocky if missing (strictly redirect stdout >&2 so --json-only stays pure JSON!)
 if [[ "$DOCKER_RUNNING" != "true" && "$OS_FAMILY" == "linux" ]]; then
   if [[ "$(id -u)" -ne 0 ]] && ! sudo -n true >/dev/null 2>&1; then
     emit_json "manifests_ready_sudo_required" "false" "Docker not running and passwordless sudo unavailable; generated hardened manifests in ${INSTALL_DIR} ready for ops execution."
@@ -441,26 +449,26 @@ if [[ "$DOCKER_RUNNING" != "true" && "$OS_FAMILY" == "linux" ]]; then
   fi
   if command -v apt-get >/dev/null 2>&1; then
     log_step "Step 4/5 Installing Docker Engine on Ubuntu/Debian..."
-    sudo -n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -qq </dev/null
-    sudo -n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq ca-certificates curl docker.io docker-compose-v2 </dev/null
-    sudo -n systemctl enable --now docker </dev/null
-    sudo -n usermod -aG docker "${SUDO_USER:-$(id -un)}" </dev/null 2>/dev/null || true
+    sudo -n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -qq </dev/null >&2
+    sudo -n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq ca-certificates curl docker.io docker-compose-v2 </dev/null >&2
+    sudo -n systemctl enable --now docker </dev/null >&2
+    sudo -n usermod -aG docker "${SUDO_USER:-$(id -un)}" </dev/null >&2 2>/dev/null || true
     DOCKER_RUNNING="true"
   elif command -v dnf >/dev/null 2>&1; then
     log_step "Step 4/5 Installing Docker Engine on CentOS/RHEL/Rocky via dnf..."
-    sudo -n dnf -y install dnf-plugins-core ca-certificates curl </dev/null
-    sudo -n dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo </dev/null || true
-    sudo -n dnf -y install docker-ce docker-ce-cli containerd.io docker-compose-plugin </dev/null
-    sudo -n systemctl enable --now docker </dev/null
-    sudo -n usermod -aG docker "${SUDO_USER:-$(id -un)}" </dev/null 2>/dev/null || true
+    sudo -n dnf -y install dnf-plugins-core ca-certificates curl </dev/null >&2
+    sudo -n dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo </dev/null >&2 || true
+    sudo -n dnf -y install docker-ce docker-ce-cli containerd.io docker-compose-plugin </dev/null >&2
+    sudo -n systemctl enable --now docker </dev/null >&2
+    sudo -n usermod -aG docker "${SUDO_USER:-$(id -un)}" </dev/null >&2 2>/dev/null || true
     DOCKER_RUNNING="true"
   elif command -v yum >/dev/null 2>&1; then
     log_step "Step 4/5 Installing Docker Engine on CentOS/RHEL via yum..."
-    sudo -n yum install -y yum-utils ca-certificates curl </dev/null
-    sudo -n yum-config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo </dev/null || true
-    sudo -n yum install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin </dev/null
-    sudo -n systemctl enable --now docker </dev/null
-    sudo -n usermod -aG docker "${SUDO_USER:-$(id -un)}" </dev/null 2>/dev/null || true
+    sudo -n yum install -y yum-utils ca-certificates curl </dev/null >&2
+    sudo -n yum-config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo </dev/null >&2 || true
+    sudo -n yum install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin </dev/null >&2
+    sudo -n systemctl enable --now docker </dev/null >&2
+    sudo -n usermod -aG docker "${SUDO_USER:-$(id -un)}" </dev/null >&2 2>/dev/null || true
     DOCKER_RUNNING="true"
   fi
   if docker info >/dev/null 2>&1; then
@@ -472,18 +480,18 @@ fi
 
 if [[ "$DOCKER_RUNNING" == "true" ]]; then
   log_step "Step 4/5 Starting ${ENGINE} stack via Docker Compose..."
-  (cd "$INSTALL_DIR" && run_docker compose up -d </dev/null)
+  (cd "$INSTALL_DIR" && run_docker compose up -d </dev/null >&2)
   log_step "Step 5/5 Verifying ${ENGINE} readiness on port ${PORT}..."
   HEALTH_PATH="/health/liveliness"
   [[ "$ENGINE" == "newapi" ]] && HEALTH_PATH="/api/status"
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 90); do
     if curl -sf "http://127.0.0.1:${PORT}${HEALTH_PATH}" >/dev/null 2>&1; then
       break
     fi
     sleep 1
   done
   if [[ "$ENGINE" == "newapi" ]]; then
-    # Auto-complete NewAPI first-boot setup & wire root access_token so channel sync & log polling work zero-click!
+    # Auto-complete NewAPI first-boot setup, wire root access_token AND auto-create a ready-to-call sk-... client token!
     SETUP_BODY="$(curl -sf "http://127.0.0.1:${PORT}/api/setup" 2>/dev/null || true)"
     if [[ "$SETUP_BODY" == *"\"status\":false"* ]]; then
       curl -sf -X POST "http://127.0.0.1:${PORT}/api/setup" \
@@ -491,8 +499,12 @@ if [[ "$DOCKER_RUNNING" == "true" ]]; then
         -d "{\"username\":\"root\",\"password\":\"${NEWAPI_ROOT_PASSWORD}\",\"confirmPassword\":\"${NEWAPI_ROOT_PASSWORD}\",\"SelfUseModeEnabled\":true,\"DemoSiteEnabled\":false}" >/dev/null 2>&1 || true
     fi
     SAFE_ADMIN_KEY="$(printf '%s' "$ADMIN_KEY" | tr -cd 'a-zA-Z0-9_-')"
+    RAW_CLIENT_TOKEN="$(printf '%s' "${NEWAPI_CLIENT_KEY#sk-}" | tr -cd 'a-zA-Z0-9')"
     if [[ -n "$SAFE_ADMIN_KEY" ]]; then
       (cd "$INSTALL_DIR" && run_docker compose exec -T postgres psql -U newapi -d newapi -c "UPDATE users SET access_token = '${SAFE_ADMIN_KEY}' WHERE id = 1 AND (access_token IS NULL OR access_token = '');" </dev/null >/dev/null 2>&1 || true)
+      if [[ -n "$RAW_CLIENT_TOKEN" ]]; then
+        (cd "$INSTALL_DIR" && run_docker compose exec -T postgres psql -U newapi -d newapi -c "INSERT INTO tokens (user_id, key, status, name, created_time, accessed_time, expired_time, remain_quota, unlimited_quota, used_quota, model_limits_enabled, model_limits, allow_ips, \"group\") SELECT 1, '${RAW_CLIENT_TOKEN}', 1, 'foundry-guard-client', EXTRACT(EPOCH FROM NOW())::bigint, EXTRACT(EPOCH FROM NOW())::bigint, -1, 50000000, true, 0, false, '', '', 'default' WHERE NOT EXISTS (SELECT 1 FROM tokens WHERE name = 'foundry-guard-client');" </dev/null >/dev/null 2>&1 || true)
+      fi
       (cd "$INSTALL_DIR" && run_docker compose exec -T redis redis-cli FLUSHDB </dev/null >/dev/null 2>&1 || true)
     fi
   fi

@@ -49,6 +49,7 @@ from .schemas import (
     DeploymentCreateRequest,
     DeploymentScaleRequest,
     GatewayBootstrapRequest,
+    GatewayTestInferenceRequest,
     GitHubCopilotConfigUpdate,
     GovernanceStageUpdateRequest,
     LocalHardenRequest,
@@ -1302,8 +1303,18 @@ def create_app(db_path: str | None = None) -> FastAPI:
             for r in rows:
                 d = dict(r)
                 ps = poll_statuses.get(d["id"], {})
-                default_st = "dry_run_preview" if d.get("action") == "dry_run_prepared" else ("ready" if d.get("has_admin_key") else "missing_admin_key")
+                default_st = (
+                    "provisioning: 正在后台部署..."
+                    if d.get("action") == "provisioning_async"
+                    else ("dry_run_preview" if d.get("action") == "dry_run_prepared" else ("ready" if d.get("has_admin_key") else "missing_admin_key"))
+                )
                 d["last_poll_status"] = ps.get("status", default_st)
+                bound = b.azure_ctl.resolve_gateway_bound_models(str(d.get("upstream_resource_name") or ""))
+                d["bound_models"] = bound
+                d["recommended_test_model"] = next(
+                    (m["deployment_name"] for m in bound if m["is_chat"]),
+                    bound[0]["deployment_name"] if bound else "gpt-5.4",
+                )
                 if d.get("archived_at"):
                     if include_archived:
                         archived_items.append(d)
@@ -1337,6 +1348,20 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def get_gateway_node_credentials_api(node_id: str) -> dict[str, Any]:
         try:
             return ctx().azure_ctl.get_gateway_credentials(node_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/v1/gateways/{node_id}/test-inference")
+    def test_gateway_node_inference_api(node_id: str, req: GatewayTestInferenceRequest) -> dict[str, Any]:
+        b = ctx()
+        try:
+            res = b.azure_ctl.test_gateway_inference(node_id, req)
+            if res.get("ok"):
+                try:
+                    b.collector.poll_external_gateways(target_node_id=node_id)
+                except Exception:
+                    pass
+            return res
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

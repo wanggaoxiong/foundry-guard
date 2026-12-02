@@ -26,6 +26,25 @@ import type {
 } from "../types/api";
 import { ActionButton, HelpTip, MaskedSecretInput, ModuleGuideBanner, UndoToastBar } from "./ActionPrimitives";
 
+interface GatewayBoundModel {
+  deployment_name: string;
+  model_name: string;
+  resource_name: string;
+  region: string;
+  capacity_tpm_k: number;
+  is_chat: boolean;
+}
+
+interface GatewayInferenceTestResult {
+  ok: boolean;
+  status_code: number;
+  latency_ms: number;
+  model_tested: string;
+  reply_preview: string;
+  error_detail: string;
+  curl_command: string;
+}
+
 interface GatewayNode {
   id: string;
   name: string;
@@ -51,6 +70,8 @@ interface GatewayNode {
   fg_bridge_url?: string;
   bind_host?: string;
   archived_at?: string;
+  bound_models?: GatewayBoundModel[];
+  recommended_test_model?: string;
 }
 
 export const GatewaysBootstrapView: React.FC<{
@@ -76,9 +97,22 @@ export const GatewaysBootstrapView: React.FC<{
   const [dryRun, setDryRun] = useState(false);
   const [copiedGenKey, setCopiedGenKey] = useState(false);
   const [gwViewTab, setGwViewTab] = useState<"active" | "archived">("active");
+  const [expandedGwModels, setExpandedGwModels] = useState<Record<string, boolean>>({});
+  const [selectedTestModels, setSelectedTestModels] = useState<Record<string, string>>({});
+  const [gwTestResults, setGwTestResults] = useState<Record<string, GatewayInferenceTestResult>>({});
+  const [gwSampleCurls, setGwSampleCurls] = useState<Record<string, string>>({});
   const [deletingGwIds, setDeletingGwIds] = useState<string[]>([]);
   const [pendingDeleteGw, setPendingDeleteGw] = useState<{ gw: GatewayNode; timerId: number } | null>(null);
   const pendingDeleteRef = useRef<{ gw: GatewayNode; timerId: number } | null>(null);
+
+  const hasProvisioningNode = gateways.some((g) => g.action === "provisioning_async");
+  useEffect(() => {
+    if (!hasProvisioningNode) return;
+    const iv = window.setInterval(() => {
+      void onRefreshGateways();
+    }, 3000);
+    return () => window.clearInterval(iv);
+  }, [hasProvisioningNode, onRefreshGateways]);
 
   const commitGatewayDeleteNow = async (nodeId: string) => {
     try {
@@ -131,6 +165,7 @@ export const GatewaysBootstrapView: React.FC<{
     upstream_resource_name: upstreamResourceName,
     fg_bridge_url: fgBridgeUrl,
     image_registry: imageRegistry,
+    async_provision: !dryRun && targetType !== "external_url",
   });
 
   const runPreviewManifests = async () => {
@@ -142,12 +177,23 @@ export const GatewaysBootstrapView: React.FC<{
   };
 
   const runBootstrap = async () => {
-    const res = await apiFetch<Record<string, unknown>>("/api/v1/gateways/bootstrap", {
-      method: "POST",
-      body: JSON.stringify(buildPayload()),
-    });
-    setLastReport(res);
-    await onRefreshGateways();
+    try {
+      const res = await apiFetch<Record<string, unknown>>("/api/v1/gateways/bootstrap", {
+        method: "POST",
+        body: JSON.stringify(buildPayload()),
+      });
+      setLastReport(res);
+      await onRefreshGateways();
+    } catch (err) {
+      const msg = (err as Error).message || "";
+      if (msg.toLowerCase().includes("failed to fetch") || msg.toLowerCase().includes("network")) {
+        await new Promise((r) => window.setTimeout(r, 1500));
+        await onRefreshGateways();
+        setProbeMsg("网关容器正在后台拉取与启动中（公网连接抖动已自动重连恢复），请观察下方卡片状态变绿。");
+        return;
+      }
+      throw err;
+    }
   };
 
   const pollRemoteLogs = async () => {
@@ -603,89 +649,231 @@ export const GatewaysBootstrapView: React.FC<{
                 }
                 return visibleList.map((gw) => {
                   const isDryRunNode = gw.action === "dry_run_prepared";
+                  const isProvisioning = gw.action === "provisioning_async";
+                  const isFailedNode = gw.action === "provision_failed";
+                  const boundModels = gw.bound_models || [];
+                  const activeModelForTest =
+                    selectedTestModels[gw.id] ||
+                    gw.recommended_test_model ||
+                    boundModels[0]?.deployment_name ||
+                    "gpt-5.4";
+                  const isModelsOpen = Boolean(expandedGwModels[gw.id]);
+                  const testRes = gwTestResults[gw.id];
                   const pollOk =
                     !isDryRunNode &&
+                    !isProvisioning &&
+                    !isFailedNode &&
                     (!gw.last_poll_status || gw.last_poll_status === "ok" || gw.last_poll_status === "ready");
                   return (
-                    <div key={gw.id} className="rounded-xl border border-black/[0.06] bg-[#F5F5F7]/60 p-4 flex flex-wrap items-center justify-between gap-3">
-                      <div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className={`h-2 w-2 rounded-full ${pollOk ? "bg-emerald-500" : "bg-amber-500"}`} />
-                          <span className="text-[14px] font-semibold text-[#1D1D1F]">{gw.name}</span>
-                          <span className="rounded-full bg-white px-2.5 py-0.5 text-[11px] font-mono-tabular border border-black/[0.06]">
-                            {isDryRunNode
-                              ? "预演清单 (未拉起容器)"
-                              : gw.skipped_install
-                              ? "✓ 已存在 · 跳过重复安装 (Adopted)"
-                              : "✓ 容器已部署"}
-                          </span>
-                          {gw.upstream_resource_name && (
-                            <span className="rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[10.5px] font-mono-tabular text-[#0071E3]">
-                              上游: {gw.upstream_resource_name}
-                            </span>
-                          )}
-                          {!pollOk && !isDryRunNode && (
-                            <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-mono-tabular text-amber-900">
-                              日志轮询: {gw.last_poll_status}
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-1 text-[12px] text-[#515154] font-mono-tabular">
-                          OS: {gw.os_family} · Endpoint: {gw.endpoint} · 网卡: {gw.bind_host || "127.0.0.1"} · 模式: {gw.upstream_mode || "fg_bridge"}
-                        </div>
-                      </div>
-                      <div className="text-right text-[12px] space-y-1.5">
-                        <div className="font-semibold text-[#1D1D1F]">
-                          已绑定 {gw.synced_models_count} 个模型 · 归集 {gw.ingested_count ?? 0} 条日志
-                        </div>
-                        <div className="flex flex-wrap items-center justify-end gap-1.5">
-                          {Boolean(gw.has_admin_key) && (
-                            <ActionButton
-                              size="sm"
-                              variant="secondary"
-                              label="复制密钥"
-                              busyLabel="读取中..."
-                              doneLabel="已复制密钥"
-                              icon={<KeyRound className="h-3 w-3" />}
-                              onClick={async () => {
-                                const cred = await apiFetch<{
-                                  admin_key: string;
-                                  engine: string;
-                                  newapi_root_password?: string;
-                                }>(`/api/v1/gateways/${gw.id}/credentials`);
-                                if (cred.admin_key) {
-                                  await copyTextSafely(cred.admin_key);
-                                  const extraPw =
-                                    cred.engine === "newapi" && cred.newapi_root_password
-                                      ? ` | NewAPI 初始后台 root 密码: ${cred.newapi_root_password}`
-                                      : "";
-                                  setProbeMsg(`已复制 ${gw.name} 持久托管 Admin Key (${cred.admin_key})${extraPw}`);
-                                }
-                              }}
+                    <div key={gw.id} className="rounded-xl border border-black/[0.06] bg-[#F5F5F7]/60 p-4 space-y-3">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`h-2 w-2 rounded-full ${
+                                isProvisioning ? "bg-[#0071E3] animate-pulse" : pollOk ? "bg-emerald-500" : "bg-amber-500"
+                              }`}
                             />
+                            <span className="text-[14px] font-semibold text-[#1D1D1F]">{gw.name}</span>
+                            <span
+                              className={`rounded-full px-2.5 py-0.5 text-[11px] font-mono-tabular border ${
+                                isProvisioning
+                                  ? "bg-[#0071E3]/10 text-[#0071E3] border-[#0071E3]/20"
+                                  : isFailedNode
+                                  ? "bg-red-50 text-red-700 border-red-500/20"
+                                  : "bg-white border-black/[0.06]"
+                              }`}
+                            >
+                              {isProvisioning
+                                ? "⏳ 正在后台拉取镜像并启动容器..."
+                                : isDryRunNode
+                                ? "预演清单 (未拉起容器)"
+                                : isFailedNode
+                                ? "⚠ 部署异常"
+                                : gw.skipped_install
+                                ? "✓ 已存在 · 跳过重复安装 (Adopted)"
+                                : "✓ 容器已部署"}
+                            </span>
+                            {gw.upstream_resource_name && (
+                              <span className="rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[10.5px] font-mono-tabular text-[#0071E3]">
+                                上游: {gw.upstream_resource_name}
+                              </span>
+                            )}
+                            {!pollOk && !isDryRunNode && (
+                              <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-mono-tabular text-amber-900">
+                                状态: {gw.last_poll_status}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[12px] text-[#515154] font-mono-tabular">
+                            OS: {gw.os_family} · Endpoint: {gw.endpoint} · 网卡: {gw.bind_host || "127.0.0.1"} · 模式: {gw.upstream_mode || "fg_bridge"}
+                          </div>
+
+                          {/* Visible Bound Model Pills + Expandable Full List & curl Helper */}
+                          {boundModels.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                              <span className="text-[11px] text-[#86868B] mr-0.5">可用模型:</span>
+                              {boundModels.slice(0, 5).map((bm) => (
+                                <button
+                                  key={bm.deployment_name}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedTestModels((prev) => ({ ...prev, [gw.id]: bm.deployment_name }));
+                                    setExpandedGwModels((prev) => ({ ...prev, [gw.id]: true }));
+                                  }}
+                                  className={`rounded-md px-1.5 py-0.5 text-[10.5px] font-mono-tabular border transition ${
+                                    activeModelForTest === bm.deployment_name
+                                      ? "border-[#0071E3] bg-[#0071E3]/10 text-[#0071E3] font-semibold"
+                                      : "border-black/10 bg-white text-[#1D1D1F] hover:border-[#0071E3]/40"
+                                  }`}
+                                  title={`${bm.resource_name} (${bm.region}) · 点击选为测试模型`}
+                                >
+                                  {bm.deployment_name}
+                                </button>
+                              ))}
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const nextOpen = !isModelsOpen;
+                                  setExpandedGwModels((prev) => ({ ...prev, [gw.id]: nextOpen }));
+                                  if (nextOpen && !gwSampleCurls[gw.id] && gw.has_admin_key) {
+                                    try {
+                                      const cred = await apiFetch<{ sample_curl?: string; inference_api_key?: string }>(
+                                        `/api/v1/gateways/${gw.id}/credentials`
+                                      );
+                                      if (cred.sample_curl) {
+                                        setGwSampleCurls((prev) => ({ ...prev, [gw.id]: String(cred.sample_curl) }));
+                                      }
+                                    } catch {
+                                      // ignore
+                                    }
+                                  }
+                                }}
+                                className="rounded-md px-2 py-0.5 text-[10.5px] font-medium text-[#0071E3] hover:bg-[#0071E3]/10"
+                              >
+                                {isModelsOpen
+                                  ? "收起列表 ▴"
+                                  : `查看全部 ${boundModels.length} 个模型 & curl ▾`}
+                              </button>
+                            </div>
                           )}
-                          {gwViewTab === "active" && !isDryRunNode && (
-                            <>
+                        </div>
+
+                        <div className="text-right text-[12px] space-y-1.5">
+                          <div className="font-semibold text-[#1D1D1F]">
+                            已绑定 {boundModels.length || gw.synced_models_count} 个模型 · 归集 {gw.ingested_count ?? 0} 条日志
+                          </div>
+                          <div className="flex flex-wrap items-center justify-end gap-1.5">
+                            {gwViewTab === "active" && isDryRunNode && gw.target_type === "local" && (
                               <ActionButton
                                 size="sm"
-                                variant="secondary"
-                                label="连通拨测"
-                                busyLabel="探测中..."
-                                doneLabel="已探测"
-                                icon={<Activity className="h-3 w-3" />}
+                                variant="blue"
+                                label="▶ 立即拉起容器"
+                                busyLabel="启动任务中..."
+                                doneLabel="已转后台启动"
                                 onClick={async () => {
-                                  const pr = await apiFetch<{ healthy: boolean; latency_ms: number; detail: string }>(
-                                    `/api/v1/gateways/${gw.id}/probe`,
-                                    { method: "POST" }
-                                  );
-                                  setProbeMsg(`${gw.name}: ${pr.healthy ? "✓ 在线健康" : "⚠ 未就绪"} (${pr.detail} · ${pr.latency_ms}ms)`);
+                                  await apiFetch("/api/v1/gateways/bootstrap", {
+                                    method: "POST",
+                                    body: JSON.stringify({
+                                      target_type: "local",
+                                      engine: gw.engine,
+                                      mode: "auto",
+                                      port: gw.port,
+                                      bind_host: gw.bind_host || "127.0.0.1",
+                                      dry_run: false,
+                                      wire_foundry_channels: true,
+                                      upstream_mode: gw.upstream_mode || "fg_bridge",
+                                      upstream_resource_name: gw.upstream_resource_name || "",
+                                      fg_bridge_url: gw.fg_bridge_url || "http://host.docker.internal:8787/v1",
+                                      async_provision: true,
+                                    }),
+                                  });
+                                  setProbeMsg(`已启动 ${gw.name} 容器拉取与模型自动注入，约 1~2 分钟自动就绪。`);
                                   await onRefreshGateways();
                                 }}
                               />
+                            )}
+                            {gwViewTab === "active" && !isDryRunNode && !isProvisioning && (
+                              <ActionButton
+                                size="sm"
+                                variant="blue"
+                                label={`实测 ${activeModelForTest}`}
+                                busyLabel="调用实测中..."
+                                doneLabel="实测完成"
+                                icon={<Activity className="h-3 w-3" />}
+                                onClick={async () => {
+                                  const tr = await apiFetch<GatewayInferenceTestResult>(
+                                    `/api/v1/gateways/${gw.id}/test-inference`,
+                                    {
+                                      method: "POST",
+                                      body: JSON.stringify({ model: activeModelForTest }),
+                                    }
+                                  );
+                                  setGwTestResults((prev) => ({ ...prev, [gw.id]: tr }));
+                                  if (tr.curl_command) {
+                                    setGwSampleCurls((prev) => ({ ...prev, [gw.id]: tr.curl_command }));
+                                  }
+                                  await onRefreshGateways();
+                                }}
+                              />
+                            )}
+                            {Boolean(gw.has_admin_key) && !isDryRunNode && !isProvisioning && (
                               <ActionButton
                                 size="sm"
                                 variant="secondary"
-                                label="同步模型渠道"
+                                label="复制调用 curl"
+                                busyLabel="生成中..."
+                                doneLabel="已复制 curl"
+                                icon={<Copy className="h-3 w-3" />}
+                                onClick={async () => {
+                                  const cred = await apiFetch<{
+                                    inference_api_key: string;
+                                    endpoint: string;
+                                    engine: string;
+                                  }>(`/api/v1/gateways/${gw.id}/credentials`);
+                                  const cmdTxt = `curl -sS ${cred.endpoint}/v1/chat/completions \\\n  -H "Authorization: Bearer ${cred.inference_api_key}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${activeModelForTest}","messages":[{"role":"user","content":"Ping via ${cred.engine.toUpperCase()}"}]}'`;
+                                  await copyTextSafely(cmdTxt);
+                                  setGwSampleCurls((prev) => ({ ...prev, [gw.id]: cmdTxt }));
+                                  setExpandedGwModels((prev) => ({ ...prev, [gw.id]: true }));
+                                  setProbeMsg(
+                                    cred.engine === "newapi"
+                                      ? `已复制 ${gw.name} 客户端调用命令（已自动签发 NewAPI 专用客户端 sk-... 令牌，区别于管理台 Root Key）`
+                                      : `已复制 ${gw.name} 调用命令（模型: ${activeModelForTest}）`
+                                  );
+                                }}
+                              />
+                            )}
+                            {Boolean(gw.has_admin_key) && (
+                              <ActionButton
+                                size="sm"
+                                variant="secondary"
+                                label="管理密钥"
+                                busyLabel="读取中..."
+                                doneLabel="已复制"
+                                icon={<KeyRound className="h-3 w-3" />}
+                                onClick={async () => {
+                                  const cred = await apiFetch<{
+                                    admin_key: string;
+                                    inference_api_key?: string;
+                                    engine: string;
+                                    newapi_root_password?: string;
+                                  }>(`/api/v1/gateways/${gw.id}/credentials`);
+                                  if (cred.admin_key) {
+                                    await copyTextSafely(cred.admin_key);
+                                    const extraPw =
+                                      cred.engine === "newapi"
+                                        ? ` | 后台 root 密码: ${cred.newapi_root_password || "见配置文件"}（注：调 /v1 接口请点左侧「复制调用 curl」使用客户端令牌 ${cred.inference_api_key || ""}）`
+                                        : "";
+                                    setProbeMsg(`已复制 ${gw.name} 管理台 Admin Key (${cred.admin_key})${extraPw}`);
+                                  }
+                                }}
+                              />
+                            )}
+                            {gwViewTab === "active" && !isDryRunNode && !isProvisioning && (
+                              <ActionButton
+                                size="sm"
+                                variant="secondary"
+                                label="同步渠道"
                                 busyLabel="推送中..."
                                 doneLabel="已推送"
                                 onClick={async () => {
@@ -697,52 +885,101 @@ export const GatewaysBootstrapView: React.FC<{
                                   await onRefreshGateways();
                                 }}
                               />
-                            </>
-                          )}
-                          {gwViewTab === "active" && (
+                            )}
+                            {gwViewTab === "active" && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await apiFetch(`/api/v1/gateways/${gw.id}/archive`, { method: "POST" });
+                                  await onRefreshGateways();
+                                }}
+                                className="rounded-full border border-black/10 bg-white px-2.5 py-1 text-[11px] font-medium text-[#515154] hover:bg-black/5"
+                              >
+                                归档
+                              </button>
+                            )}
+                            {gwViewTab === "archived" && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await apiFetch(`/api/v1/gateways/${gw.id}/unarchive`, { method: "POST" });
+                                  await onRefreshGateways();
+                                }}
+                                className="rounded-full border border-[#0071E3]/30 bg-white px-2.5 py-1 text-[11px] font-medium text-[#0071E3] hover:bg-[#0071E3]/10"
+                              >
+                                恢复纳管
+                              </button>
+                            )}
                             <button
                               type="button"
-                              onClick={async () => {
-                                await apiFetch(`/api/v1/gateways/${gw.id}/archive`, { method: "POST" });
-                                await onRefreshGateways();
+                              onClick={() => {
+                                if (pendingDeleteGw) {
+                                  window.clearTimeout(pendingDeleteGw.timerId);
+                                  void commitGatewayDeleteNow(pendingDeleteGw.gw.id);
+                                }
+                                setDeletingGwIds((prev) => (prev.includes(gw.id) ? prev : [...prev, gw.id]));
+                                const timerId = window.setTimeout(() => {
+                                  setPendingDeleteGw((cur) => (cur?.gw.id === gw.id ? null : cur));
+                                  void commitGatewayDeleteNow(gw.id);
+                                }, 3200);
+                                setPendingDeleteGw({ gw, timerId });
                               }}
-                              className="rounded-full border border-black/10 bg-white px-2.5 py-1 text-[11px] font-medium text-[#515154] hover:bg-black/5"
+                              className="rounded-full border border-red-500/20 bg-white px-2.5 py-1 text-[11px] font-medium text-red-700 hover:bg-red-50"
                             >
-                              归档
+                              删除
                             </button>
-                          )}
-                          {gwViewTab === "archived" && (
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                await apiFetch(`/api/v1/gateways/${gw.id}/unarchive`, { method: "POST" });
-                                await onRefreshGateways();
-                              }}
-                              className="rounded-full border border-[#0071E3]/30 bg-white px-2.5 py-1 text-[11px] font-medium text-[#0071E3] hover:bg-[#0071E3]/10"
-                            >
-                              恢复纳管
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (pendingDeleteGw) {
-                                window.clearTimeout(pendingDeleteGw.timerId);
-                                void commitGatewayDeleteNow(pendingDeleteGw.gw.id);
-                              }
-                              setDeletingGwIds((prev) => (prev.includes(gw.id) ? prev : [...prev, gw.id]));
-                              const timerId = window.setTimeout(() => {
-                                setPendingDeleteGw((cur) => (cur?.gw.id === gw.id ? null : cur));
-                                void commitGatewayDeleteNow(gw.id);
-                              }, 3200);
-                              setPendingDeleteGw({ gw, timerId });
-                            }}
-                            className="rounded-full border border-red-500/20 bg-white px-2.5 py-1 text-[11px] font-medium text-red-700 hover:bg-red-50"
-                          >
-                            删除
-                          </button>
+                          </div>
                         </div>
                       </div>
+
+                      {testRes && (
+                        <div
+                          className={`rounded-xl border px-3 py-2 text-[11.5px] font-mono-tabular ${
+                            testRes.ok
+                              ? "border-emerald-500/30 bg-emerald-50/80 text-emerald-950"
+                              : "border-red-500/25 bg-red-50/80 text-red-800"
+                          }`}
+                        >
+                          <div className="font-semibold">
+                            {testRes.ok ? "✓ 网关全链路调用实测通过" : "⚠ 网关调用异常"} · 模型: {testRes.model_tested} · HTTP{" "}
+                            {testRes.status_code} ({testRes.latency_ms}ms)
+                          </div>
+                          <div className="mt-0.5 font-sans text-[11px] break-words">
+                            {testRes.ok ? `模型返回: ${testRes.reply_preview}` : testRes.error_detail}
+                          </div>
+                        </div>
+                      )}
+
+                      {isModelsOpen && boundModels.length > 0 && (
+                        <div className="rounded-xl border border-black/[0.06] bg-white p-3 space-y-2.5 text-[11px]">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[#515154]">
+                            <span>点击任一模型即可切换为实测与 `curl` 目标模型（共 {boundModels.length} 个）：</span>
+                            <span className="font-mono-tabular text-[#0071E3]">当前已选: {activeModelForTest}</span>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {boundModels.map((bm) => (
+                              <button
+                                key={bm.deployment_name}
+                                type="button"
+                                onClick={() => setSelectedTestModels((prev) => ({ ...prev, [gw.id]: bm.deployment_name }))}
+                                className={`rounded-lg px-2 py-1 font-mono-tabular text-[11px] border transition ${
+                                  activeModelForTest === bm.deployment_name
+                                    ? "border-[#0071E3] bg-[#0071E3] text-white font-semibold"
+                                    : "border-black/10 bg-[#F5F5F7]/70 text-[#1D1D1F] hover:bg-white"
+                                }`}
+                              >
+                                {bm.deployment_name}{" "}
+                                <span className="opacity-70 text-[10px]">({bm.resource_name} · {bm.region})</span>
+                              </button>
+                            ))}
+                          </div>
+                          {gwSampleCurls[gw.id] && (
+                            <pre className="rounded-lg bg-[#1D1D1F] p-2.5 text-[10.5px] font-mono-tabular text-emerald-300 overflow-x-auto">
+                              {gwSampleCurls[gw.id].replace(/"model":"[^"]+"/, `"model":"${activeModelForTest}"`)}
+                            </pre>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 });

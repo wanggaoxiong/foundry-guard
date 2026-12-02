@@ -25,6 +25,7 @@ from .multi_account_and_consent import MultiAccountAndConsentEngine, fetch_imds_
 from .schemas import (
     DeploymentCreateRequest,
     GatewayBootstrapRequest,
+    GatewayTestInferenceRequest,
     ResourceAuthMigrationRequest,
     ResourceConnectivityProbeRequest,
     SecurityModeUpdateRequest,
@@ -3208,6 +3209,8 @@ class AzureFoundryControlEngine:
             rows = conn.execute("SELECT id, action FROM gateway_nodes WHERE COALESCE(archived_at, '') = ''").fetchall()
             for r in rows:
                 nid = str(r["id"])
+                if r["action"] == "provisioning_async":
+                    continue
                 st = str((poll_statuses.get(nid) or {}).get("status") or "")
                 if r["action"] == "dry_run_prepared" or st not in ("", "ok", "ready", "dry_run_preview", "missing_admin_key"):
                     conn.execute("UPDATE gateway_nodes SET archived_at = ? WHERE id = ?", (now_iso, nid))
@@ -3230,11 +3233,48 @@ class AzureFoundryControlEngine:
         self.db.log_business_event("gateway_node_deleted", entity_id=node_id)
         return {"deleted": node_id}
 
+    def resolve_gateway_bound_models(self, upstream_resource_name: str = "") -> list[dict[str, Any]]:
+        allowed_subs = self.db.get_effective_allowed_subscription_ids()
+        with self.db.connect() as conn:
+            res_map = {
+                r["name"]: dict(r)
+                for r in conn.execute("SELECT * FROM foundry_resources").fetchall()
+                if allowed_subs is None or r["subscription_id"] in allowed_subs
+            }
+            all_deps = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM foundry_deployments ORDER BY capacity_tpm_k DESC, deployment_name ASC").fetchall()
+                if r["resource_name"] in res_map
+            ]
+
+        scoped = [d for d in all_deps if not upstream_resource_name or d["resource_name"] == upstream_resource_name] or all_deps
+        seen: set[str] = set()
+        out: list[dict[str, Any]] = []
+        for d in scoped:
+            dn = str(d["deployment_name"])
+            if dn in seen:
+                continue
+            seen.add(dn)
+            mn_low = f"{dn} {d['model_name']}".lower()
+            is_chat = not any(k in mn_low for k in ("embed", "image", "dall-e", "whisper", "tts", "realtime", "audio", "sora"))
+            out.append(
+                {
+                    "deployment_name": dn,
+                    "model_name": str(d["model_name"]),
+                    "resource_name": str(d["resource_name"]),
+                    "region": str(d["region"]),
+                    "capacity_tpm_k": int(d.get("capacity_tpm_k") or 0),
+                    "is_chat": is_chat,
+                }
+            )
+        return out
+
     def get_gateway_credentials(self, node_id: str) -> dict[str, Any]:
         with self.db.connect() as conn:
             row = conn.execute(
                 """
-                SELECT g.id, g.name, g.engine, g.target_type, g.port, g.endpoint, COALESCE(c.admin_key, '') AS admin_key
+                SELECT g.id, g.name, g.engine, g.target_type, g.port, g.endpoint, g.upstream_resource_name,
+                       COALESCE(c.admin_key, '') AS admin_key
                 FROM gateway_nodes g
                 LEFT JOIN gateway_node_credentials c ON g.id = c.node_id
                 WHERE g.id = ?
@@ -3247,6 +3287,7 @@ class AzureFoundryControlEngine:
 
         admin_key = self.db.decrypt_secret(str(node.get("admin_key") or ""))
         newapi_root_pw = ""
+        newapi_client_key = ""
         if node["target_type"] == "local":
             state_base = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
             cred_env = state_base / f"gateway-{node['engine']}-{node['port']}" / "gateway-credentials.env"
@@ -3256,17 +3297,199 @@ class AzureFoundryControlEngine:
                         admin_key = line.split("=", 1)[1].strip()
                     elif line.startswith("NEWAPI_ROOT_PASSWORD="):
                         newapi_root_pw = line.split("=", 1)[1].strip()
+                    elif line.startswith("NEWAPI_CLIENT_KEY="):
+                        newapi_client_key = line.split("=", 1)[1].strip()
+
+        endpoint = str(node["endpoint"]).rstrip("/")
+        if node["engine"] == "newapi" and not newapi_client_key and admin_key:
+            hdrs = {"Authorization": f"Bearer {admin_key}", "New-Api-User": "1", "Content-Type": "application/json"}
+            try:
+                with build_resilient_http_client(headers=hdrs) as http:
+                    tr = http.get(f"{endpoint}/api/token/?p=0&size=20")
+                    if tr.status_code == 200:
+                        t_data = tr.json().get("data")
+                        t_items = t_data.get("items", []) if isinstance(t_data, dict) else (t_data if isinstance(t_data, list) else [])
+                        if not t_items:
+                            http.post(
+                                f"{endpoint}/api/token/",
+                                json={"name": "foundry-guard-client", "remain_quota": 50000000, "expired_time": -1, "unlimited_quota": True},
+                            )
+                            tr2 = http.get(f"{endpoint}/api/token/?p=0&size=20")
+                            if tr2.status_code == 200:
+                                td2 = tr2.json().get("data")
+                                t_items = td2.get("items", []) if isinstance(td2, dict) else (td2 if isinstance(td2, list) else [])
+                        for ti in t_items:
+                            if isinstance(ti, dict) and ti.get("key"):
+                                rk = str(ti["key"]).strip()
+                                newapi_client_key = rk if rk.startswith("sk-") else f"sk-{rk}"
+                                break
+            except Exception:
+                pass
+
+        # Fallback for local Dockerized NewAPI (e.g. upgraded from v5.2.3 where /api/token/ requires web session):
+        # Directly query/mint a 48-hex-char client token in local NewAPI Postgres + flush Redis cache!
+        if node["engine"] == "newapi" and node["target_type"] == "local" and not newapi_client_key and self.mode != "twin":
+            state_base = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
+            local_dir = state_base / f"gateway-{node['engine']}-{node['port']}"
+            if (local_dir / "docker-compose.yml").is_file() and shutil.which("docker"):
+                dk_prefix = ["docker"]
+                try:
+                    if subprocess.run(["docker", "info"], capture_output=True, timeout=4, check=False).returncode != 0:
+                        dk_prefix = ["sudo", "-n", "docker"]
+                    q_proc = subprocess.run(
+                        [*dk_prefix, "compose", "exec", "-T", "postgres", "psql", "-U", "newapi", "-d", "newapi", "-t", "-A", "-c", "SELECT key FROM tokens WHERE user_id = 1 AND status = 1 ORDER BY id ASC LIMIT 1;"],
+                        cwd=str(local_dir),
+                        capture_output=True,
+                        text=True,
+                        timeout=6,
+                        check=False,
+                    )
+                    existing_tok = q_proc.stdout.strip().splitlines()[0].strip() if (q_proc.returncode == 0 and q_proc.stdout.strip()) else ""
+                    if not existing_tok:
+                        minted_raw = secrets.token_hex(24)
+                        ins_sql = (
+                            f"INSERT INTO tokens (user_id, key, status, name, created_time, accessed_time, expired_time, "
+                            f"remain_quota, unlimited_quota, used_quota, model_limits_enabled, model_limits, allow_ips, \"group\") "
+                            f"VALUES (1, '{minted_raw}', 1, 'foundry-guard-client', EXTRACT(EPOCH FROM NOW())::bigint, "
+                            f"EXTRACT(EPOCH FROM NOW())::bigint, -1, 50000000, true, 0, false, '', '', 'default');"
+                        )
+                        ins_p = subprocess.run(
+                            [*dk_prefix, "compose", "exec", "-T", "postgres", "psql", "-U", "newapi", "-d", "newapi", "-c", ins_sql],
+                            cwd=str(local_dir),
+                            capture_output=True,
+                            text=True,
+                            timeout=6,
+                            check=False,
+                        )
+                        if ins_p.returncode == 0:
+                            existing_tok = minted_raw
+                            subprocess.run(
+                                [*dk_prefix, "compose", "exec", "-T", "redis", "redis-cli", "FLUSHDB"],
+                                cwd=str(local_dir),
+                                capture_output=True,
+                                timeout=4,
+                                check=False,
+                            )
+                    if existing_tok:
+                        newapi_client_key = existing_tok if existing_tok.startswith("sk-") else f"sk-{existing_tok}"
+                        cred_env_f = local_dir / "gateway-credentials.env"
+                        try:
+                            cur_txt = cred_env_f.read_text(encoding="utf-8", errors="ignore") if cred_env_f.is_file() else ""
+                            if "NEWAPI_CLIENT_KEY=" not in cur_txt:
+                                cred_env_f.write_text(cur_txt.rstrip("\n") + f"\nNEWAPI_CLIENT_KEY={newapi_client_key}\n", encoding="utf-8")
+                                os.chmod(cred_env_f, 0o600)
+                        except OSError:
+                            pass
+                except Exception:
+                    pass
+
+        inference_key = admin_key if node["engine"] == "litellm" else (newapi_client_key or admin_key)
+        bound = self.resolve_gateway_bound_models(str(node.get("upstream_resource_name") or ""))
+        rec_model = next((m["deployment_name"] for m in bound if m["is_chat"]), bound[0]["deployment_name"] if bound else "gpt-5.4")
+        sample_curl = (
+            f"curl -sS {endpoint}/v1/chat/completions \\\n"
+            f'  -H "Authorization: Bearer {inference_key or "<GATEWAY_KEY>"}" \\\n'
+            '  -H "Content-Type: application/json" \\\n'
+            f'  -d \'{{"model":"{rec_model}","messages":[{{"role":"user","content":"Ping via {node["engine"].upper()}"}}]}}\''
+        )
 
         return {
             "node_id": node_id,
             "name": node["name"],
             "engine": node["engine"],
-            "endpoint": node["endpoint"],
+            "endpoint": endpoint,
             "admin_key": admin_key,
             "admin_key_masked": _mask_secret(admin_key) if admin_key else "",
+            "inference_api_key": inference_key,
+            "recommended_test_model": rec_model,
+            "sample_curl": sample_curl,
             "newapi_root_username": "root" if node["engine"] == "newapi" else "",
             "newapi_root_password": newapi_root_pw,
         }
+
+    def test_gateway_inference(self, node_id: str, req: GatewayTestInferenceRequest) -> dict[str, Any]:
+        cred = self.get_gateway_credentials(node_id)
+        endpoint = str(cred["endpoint"]).rstrip("/")
+        inf_key = str(cred.get("inference_api_key") or "")
+        chosen_model = req.model.strip() or str(cred["recommended_test_model"])
+        prompt_text = req.prompt.strip() or "Reply with OK in one short sentence."
+        curl_cmd = (
+            f"curl -sS {endpoint}/v1/chat/completions \\\n"
+            f'  -H "Authorization: Bearer {inf_key or "<GATEWAY_KEY>"}" \\\n'
+            '  -H "Content-Type: application/json" \\\n'
+            f'  -d \'{{"model":"{chosen_model}","messages":[{{"role":"user","content":"Ping via {cred["engine"].upper()}"}}]}}\''
+        )
+        if not inf_key:
+            return {
+                "ok": False,
+                "status_code": 401,
+                "latency_ms": 0,
+                "model_tested": chosen_model,
+                "reply_preview": "",
+                "error_detail": "该网关尚未配置可用的调用密钥 (inference_api_key 为空)",
+                "curl_command": curl_cmd,
+            }
+
+        t0 = time.perf_counter()
+        try:
+            with build_resilient_http_client() as http:
+                resp = http.post(
+                    f"{endpoint}/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {inf_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": chosen_model,
+                        "messages": [{"role": "user", "content": prompt_text}],
+                        "max_tokens": 32,
+                    },
+                )
+            lat = max(5, int((time.perf_counter() - t0) * 1000))
+            if 200 <= resp.status_code < 300:
+                body = resp.json()
+                choices = body.get("choices") or []
+                reply_txt = str(((choices[0].get("message") or {}).get("content")) if choices else "")[:160]
+                return {
+                    "ok": True,
+                    "status_code": resp.status_code,
+                    "latency_ms": lat,
+                    "model_tested": chosen_model,
+                    "reply_preview": reply_txt or "(200 OK)",
+                    "error_detail": "",
+                    "curl_command": curl_cmd,
+                }
+            return {
+                "ok": False,
+                "status_code": resp.status_code,
+                "latency_ms": lat,
+                "model_tested": chosen_model,
+                "reply_preview": "",
+                "error_detail": f"HTTP {resp.status_code}: {resp.text[:180]}",
+                "curl_command": curl_cmd,
+            }
+        except Exception as exc:
+            lat_e = max(5, int((time.perf_counter() - t0) * 1000))
+            return {
+                "ok": False,
+                "status_code": 502,
+                "latency_ms": lat_e,
+                "model_tested": chosen_model,
+                "reply_preview": "",
+                "error_detail": f"网关端口未就绪或连接被拒绝 ({exc.__class__.__name__})：请确认容器已启动而非预演模式",
+                "curl_command": curl_cmd,
+            }
+
+    @staticmethod
+    def _parse_trailing_json_report(raw_stdout: str) -> dict[str, Any]:
+        cleaned = raw_stdout.strip()
+        try:
+            return json.loads(cleaned)
+        except Exception:
+            idx = cleaned.rfind("\n{")
+            if idx != -1:
+                return json.loads(cleaned[idx + 1 :])
+            idx2 = cleaned.find("{")
+            if idx2 != -1:
+                return json.loads(cleaned[idx2:])
+            raise
 
     def bootstrap_gateway_node(self, req: GatewayBootstrapRequest) -> dict[str, Any]:
         port = req.port or (4000 if req.engine == "litellm" else 3000)
@@ -3422,6 +3645,18 @@ class AzureFoundryControlEngine:
             if req.dry_run:
                 cmd_args.append("--dry-run")
 
+            # Pre-write full multi-deployment litellm_config.yaml BEFORE launching Docker so LiteLLM boots with all models!
+            if req.target_type == "local" and req.engine == "litellm" and req.wire_foundry_channels:
+                local_install_dir.mkdir(parents=True, exist_ok=True)
+                prev_yaml = self.preview_gateway_manifests(req)["litellm_config_yaml"]
+                cfg_yaml_path = local_install_dir / "litellm_config.yaml"
+                cfg_yaml_path.write_text(prev_yaml, encoding="utf-8")
+                try:
+                    os.chmod(cfg_yaml_path, 0o600)
+                except OSError:
+                    pass
+                cmd_args.append("--keep-existing-config")
+
             # Pass secrets via environment (NEVER CLI argv, preventing ps aux exposure!)
             sub_env = os.environ.copy()
             if effective_admin_key:
@@ -3446,6 +3681,144 @@ class AzureFoundryControlEngine:
                 ssh_cmd.extend(["--", *cmd_args])
                 cmd = ssh_cmd
 
+            # Non-blocking Async Provision Mode: returns HTTP 200 in <100ms so public HTTP / NAT never drops with `Failed to fetch`!
+            if req.async_provision and not req.dry_run:
+                enc_admin_key = self.db.encrypt_secret(effective_admin_key) if effective_admin_key else ""
+                bound_cnt = len(self.resolve_gateway_bound_models(req.upstream_resource_name))
+                default_ep = f"http://{host_label.split('@')[-1] if req.target_type == 'ssh' else '127.0.0.1'}:{port}"
+                with self.db.connect() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO gateway_nodes (
+                            id, name, engine, target_type, host, os_family, port, endpoint,
+                            action, skipped_install, responses_api_ready, detected_version,
+                            synced_models_count, last_checked_at, upstream_mode, upstream_resource_name, upstream_region,
+                            fg_bridge_url, bind_host
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                            endpoint = excluded.endpoint,
+                            action = 'provisioning_async',
+                            last_checked_at = excluded.last_checked_at,
+                            upstream_mode = excluded.upstream_mode,
+                            upstream_resource_name = excluded.upstream_resource_name,
+                            upstream_region = excluded.upstream_region,
+                            fg_bridge_url = excluded.fg_bridge_url,
+                            bind_host = excluded.bind_host,
+                            archived_at = ''
+                        """,
+                        (
+                            node_id,
+                            f"{req.engine.upper()} ({host_label}:{port})",
+                            req.engine,
+                            req.target_type,
+                            host_label,
+                            platform.system().lower(),
+                            port,
+                            default_ep,
+                            "provisioning_async",
+                            0,
+                            1,
+                            "provisioning",
+                            bound_cnt,
+                            now_iso,
+                            req.upstream_mode,
+                            resolved_up_res,
+                            resolved_up_reg,
+                            eff_bridge_url,
+                            req.bind_host,
+                        ),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO gateway_node_credentials (node_id, admin_key, callback_url, last_polled_at, ingested_count)
+                        VALUES (?, ?, ?, NULL, 0)
+                        ON CONFLICT(node_id) DO UPDATE SET
+                            admin_key = CASE WHEN excluded.admin_key != '' THEN excluded.admin_key ELSE gateway_node_credentials.admin_key END,
+                            callback_url = CASE WHEN excluded.callback_url != '' THEN excluded.callback_url ELSE gateway_node_credentials.callback_url END
+                        """,
+                        (node_id, enc_admin_key, cb_url),
+                    )
+                poll_map = dict(self.db.get_setting("gateway_poll_status") or {})
+                poll_map[node_id] = {"status": "provisioning: 正在拉取 Docker 镜像并启动容器...", "polled_at": now_iso}
+                self.db.set_setting("gateway_poll_status", poll_map)
+
+                def _bg_provision_worker() -> None:
+                    try:
+                        p_res = subprocess.run(cmd, env=sub_env, capture_output=True, text=True, timeout=420, check=False)
+                        if p_res.returncode != 0:
+                            err_t = (p_res.stderr.strip() or p_res.stdout.strip() or "exit_nonzero")[-160:]
+                            with self.db.connect() as c2:
+                                c2.execute("UPDATE gateway_nodes SET action = 'provision_failed', last_checked_at = ? WHERE id = ?", (utc_now_iso(), node_id))
+                            pm2 = dict(self.db.get_setting("gateway_poll_status") or {})
+                            pm2[node_id] = {"status": f"provision_failed:{err_t[:80]}", "polled_at": utc_now_iso()}
+                            self.db.set_setting("gateway_poll_status", pm2)
+                            return
+
+                        rep = self._parse_trailing_json_report(p_res.stdout)
+                        ep_final = rep.get("endpoint", default_ep)
+                        if req.target_type == "ssh" and str(ep_final).startswith("http://127.0.0.1"):
+                            ep_final = f"http://{host_label.split('@')[-1]}:{port}"
+
+                        with self.db.connect() as c2:
+                            c2.execute(
+                                """
+                                UPDATE gateway_nodes
+                                SET endpoint = ?, os_family = ?, action = ?, skipped_install = ?,
+                                    responses_api_ready = ?, detected_version = ?, last_checked_at = ?
+                                WHERE id = ?
+                                """,
+                                (
+                                    ep_final,
+                                    rep.get("os_family", platform.system().lower()),
+                                    rep.get("action", "provisioned"),
+                                    1 if rep.get("skipped_install") else 0,
+                                    1 if rep.get("responses_api_ready") else 0,
+                                    rep.get("detected_version", "ready"),
+                                    utc_now_iso(),
+                                    node_id,
+                                ),
+                            )
+                        pushed_ok = False
+                        if req.wire_foundry_channels and effective_admin_key:
+                            for _ in range(8):
+                                sr = self.sync_channels_to_gateway(node_id)
+                                if int(sr.get("pushed_models") or 0) > 0:
+                                    pushed_ok = True
+                                    break
+                                time.sleep(4.0)
+                        if req.engine == "newapi" and req.target_type == "local":
+                            try:
+                                self.get_gateway_credentials(node_id)
+                            except Exception:
+                                pass
+                        pm3 = dict(self.db.get_setting("gateway_poll_status") or {})
+                        pm3[node_id] = {"status": "ok" if pushed_ok else "ready", "polled_at": utc_now_iso()}
+                        self.db.set_setting("gateway_poll_status", pm3)
+                    except Exception as bg_exc:
+                        with self.db.connect() as c3:
+                            c3.execute("UPDATE gateway_nodes SET action = 'provision_failed', last_checked_at = ? WHERE id = ?", (utc_now_iso(), node_id))
+                        pm_e = dict(self.db.get_setting("gateway_poll_status") or {})
+                        pm_e[node_id] = {"status": f"provision_failed:{bg_exc.__class__.__name__}", "polled_at": utc_now_iso()}
+                        self.db.set_setting("gateway_poll_status", pm_e)
+
+                threading.Thread(target=_bg_provision_worker, daemon=True).start()
+                out_async: dict[str, Any] = {
+                    "node_id": node_id,
+                    "engine": req.engine,
+                    "action": "provisioning_async",
+                    "skipped_install": False,
+                    "port": port,
+                    "endpoint": default_ep,
+                    "upstream_mode": req.upstream_mode,
+                    "effective_bridge_url": eff_bridge_url,
+                    "admin_key_source": admin_key_source,
+                    "synced_foundry_deployments": bound_cnt,
+                    "message": f"已在后台启动 {req.engine.upper()} 容器拉取与模型自动注入任务（首次拉镜像约 1~2 分钟，下方卡片会自动变绿就绪）。",
+                }
+                if generated_admin_key:
+                    out_async["generated_admin_key"] = generated_admin_key
+                return out_async
+
             try:
                 proc = subprocess.run(cmd, env=sub_env, capture_output=True, text=True, timeout=360, check=False)
             except subprocess.TimeoutExpired as exc:
@@ -3456,23 +3829,12 @@ class AzureFoundryControlEngine:
             if proc.returncode != 0:
                 raise RuntimeError(f"Gateway bootstrap failed: {proc.stderr.strip() or proc.stdout.strip()}")
 
-            report = json.loads(proc.stdout.strip())
+            report = self._parse_trailing_json_report(proc.stdout)
             if linux_bridge_hint:
                 report["message"] = f"{report.get('message', '')} ({linux_bridge_hint})".strip()
             if req.target_type == "ssh" and report.get("endpoint", "").startswith("http://127.0.0.1"):
                 ssh_hostname = host_label.split("@")[-1]
                 report["endpoint"] = f"http://{ssh_hostname}:{port}"
-
-            # Generate full multi-deployment litellm_config.yaml if local LiteLLM manifests were written
-            if req.target_type == "local" and req.engine == "litellm" and req.wire_foundry_channels:
-                cfg_yaml_path = local_install_dir / "litellm_config.yaml"
-                if cfg_yaml_path.parent.exists():
-                    prev = self.preview_gateway_manifests(req)
-                    cfg_yaml_path.write_text(prev["litellm_config_yaml"], encoding="utf-8")
-                    try:
-                        os.chmod(cfg_yaml_path, 0o600)
-                    except OSError:
-                        pass
 
         node_id = f"gw-{req.engine}-{host_label.replace('@', '-').replace('.', '-').replace(':', '-')}-{port}"
         enc_admin_key = self.db.encrypt_secret(effective_admin_key) if effective_admin_key else ""

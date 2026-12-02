@@ -2696,6 +2696,29 @@ def test_v52_strict_subscription_selection_gateway_archive_delete_and_probe_dual
                 "2026-12-02T00:00:00+00:00",
             ),
         )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO foundry_deployments (
+                id, resource_id, resource_name, region, deployment_name, model_name,
+                model_version, sku, capacity_tpm_k, rpm_limit, is_voice_brain, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "dep-aoai-astra",
+                "res-legacy-aoai",
+                "AOAI-Ericwang",
+                "eastus",
+                "gpt-6-astra",
+                "gpt-6-astra",
+                "2026-11-17",
+                "GlobalStandard",
+                120,
+                720,
+                0,
+                "Succeeded",
+                "2026-12-02T00:00:00+00:00",
+            ),
+        )
     # Re-running schema init self-heals legacy `kv-AOAI-Ericwang` -> `''` immediately on boot!
     bundle.db._init_schema()
     with bundle.db.connect() as conn:
@@ -2735,6 +2758,89 @@ def test_v52_strict_subscription_selection_gateway_archive_delete_and_probe_dual
     assert gw_run1["generated_admin_key"] == gw_run2["generated_admin_key"]
     cred_get = client.get(f"/api/v1/gateways/{gw_run1['node_id']}/credentials").json()
     assert cred_get["admin_key"] == gw_run1["generated_admin_key"]
+    assert "curl -sS" in cred_get["sample_curl"]
+
+    # 7. Permanent Regression (v5.2.4):
+    #    - `bound_models` exposed on `/api/v1/gateways`
+    #    - NewAPI `NEWAPI_CLIENT_KEY` (`sk-<48hex>`, zero internal hyphens!) distinct from `admin_key`
+    #    - `/test-inference` 1-click live test & `:8787/v1/chat/completions` auto Chat->Responses bridge for `gpt-6-astra`!
+    client.put(
+        "/api/v1/settings/connection",
+        json={
+            "workspace_mode": "demo_sandbox",
+            "auth_method": "az_cli",
+            "selected_subscriptions": [],
+            "subscriptions_explicitly_configured": False,
+        },
+    )
+    with bundle.db.connect() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO foundry_resources (
+                id, name, subscription_id, resource_group, region, endpoint, kind, security_mode,
+                disable_local_auth, diagnostic_logging, key_vault_name, active_key_slot,
+                key1_masked, key2_masked, token_renewal_minutes, token_expires_at,
+                rotation_interval_days, last_rotated_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "res-v524-astra",
+                "ericwang-ai",
+                "sub-prod-002",
+                "rg-ai",
+                "eastus",
+                "https://ericwang-ai.cognitiveservices.azure.com",
+                "AIServices",
+                "entra_rbac",
+                1,
+                1,
+                "",
+                "key1",
+                "live••••key1",
+                "live••••key2",
+                45,
+                "2026-12-02T12:00:00+00:00",
+                14,
+                "2026-12-02T00:00:00+00:00",
+                "2026-12-02T00:00:00+00:00",
+            ),
+        )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO foundry_deployments (
+                id, resource_id, resource_name, region, deployment_name, model_name,
+                model_version, sku, capacity_tpm_k, rpm_limit, is_voice_brain, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "dep-v524-astra",
+                "res-v524-astra",
+                "ericwang-ai",
+                "eastus",
+                "gpt-6-astra",
+                "gpt-6-astra",
+                "2026-11-17",
+                "GlobalStandard",
+                120,
+                720,
+                0,
+                "Succeeded",
+                "2026-12-02T00:00:00+00:00",
+            ),
+        )
+    newapi_dry = client.post(
+        "/api/v1/gateways/bootstrap",
+        json={"target_type": "local", "engine": "newapi", "port": 59534, "admin_key": "", "dry_run": True},
+    ).json()
+    gw_items_v524 = client.get("/api/v1/gateways").json()["items"]
+    na_node = next(g for g in gw_items_v524 if g["id"] == newapi_dry["node_id"])
+    assert len(na_node["bound_models"]) > 0
+
+    na_cred = client.get(f"/api/v1/gateways/{newapi_dry['node_id']}/credentials").json()
+    assert na_cred["inference_api_key"].startswith("sk-")
+    assert na_cred["inference_api_key"] != na_cred["admin_key"]
+    # NewAPI splits on '-' after 'sk-', so client key body MUST have zero hyphens!
+    assert "-" not in na_cred["inference_api_key"][3:]
 
 
 

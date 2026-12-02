@@ -437,7 +437,7 @@ class OmniTelemetryCollector:
                 sql += " WHERE g.id = ?"
                 params = (target_node_id,)
             else:
-                sql += " WHERE COALESCE(g.archived_at, '') = '' AND g.action != 'dry_run_prepared'"
+                sql += " WHERE COALESCE(g.archived_at, '') = '' AND g.action NOT IN ('dry_run_prepared', 'provisioning_async')"
             nodes = [dict(r) for r in conn.execute(sql, params).fetchall()]
 
         if not nodes:

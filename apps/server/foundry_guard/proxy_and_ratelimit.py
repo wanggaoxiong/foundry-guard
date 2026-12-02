@@ -725,9 +725,15 @@ class GovernedInferenceProxy:
 
                     return StreamingResponse(_sse_generator(), media_type="text/event-stream")
 
-                # Non-streaming real upstream request (with Cross-Region 429/503 Failover)
+                # Non-streaming real upstream request (with max_completion_tokens normalization, Chat->Responses bridge & Cross-Region 429/503 Failover)
                 try:
-                    resp = await client.post(upstream_url, headers=upstream_headers, json=body)
+                    req_body = dict(body)
+                    if wire_api == "chat" and "max_tokens" in req_body and "max_completion_tokens" not in req_body:
+                        m_low = resolved_model.lower()
+                        if any(k in m_low for k in ("gpt-5", "gpt-6", "o1", "o3", "o4", "sol", "astra", "terra", "luna")):
+                            req_body["max_completion_tokens"] = req_body.pop("max_tokens")
+
+                    resp = await client.post(upstream_url, headers=upstream_headers, json=req_body)
                     if resp.status_code in (429, 503) and len(cand_deps) > 1:
                         alt_dep = cand_deps[1]
                         alt_res = res_lookup.get(alt_dep["resource_id"], {})
@@ -736,7 +742,79 @@ class GovernedInferenceProxy:
                             resolved_region = alt_dep["region"]
                             resolved_resource = alt_dep["resource_name"]
                             resolved_model = alt_dep["model_name"]
-                            resp = await client.post(alt_up[0], headers=alt_up[1], json=body)
+                            resp = await client.post(alt_up[0], headers=alt_up[1], json=req_body)
+
+                    # Automatic Chat -> /openai/v1/responses Protocol Bridge for Responses-only Foundry models (e.g. gpt-6-astra, gpt-6.2-astra, gpt-5.3-codex)
+                    if wire_api == "chat" and resp.status_code in (400, 404) and "OperationNotSupported" in resp.text:
+                        r_up = self._build_upstream_target(
+                            res_row,
+                            primary_dep["deployment_name"] if primary_dep else requested_model,
+                            "responses",
+                        )
+                        if r_up is not None:
+                            r_payload: dict[str, Any] = {
+                                "model": primary_dep["deployment_name"] if primary_dep else requested_model,
+                                "input": req_body.get("messages") or "ping",
+                            }
+                            max_out = req_body.get("max_completion_tokens") or req_body.get("max_tokens")
+                            if isinstance(max_out, int) and max_out > 0:
+                                r_payload["max_output_tokens"] = max(16, max_out)
+                            r_bridge = await client.post(r_up[0], headers=r_up[1], json=r_payload)
+                            if 200 <= r_bridge.status_code < 300:
+                                rj = r_bridge.json()
+                                out_txt = str(rj.get("output_text") or "")
+                                if not out_txt:
+                                    parts_txt: list[str] = []
+                                    for item in rj.get("output") or []:
+                                        if isinstance(item, dict):
+                                            for c_blk in item.get("content") or []:
+                                                if isinstance(c_blk, dict) and c_blk.get("text"):
+                                                    parts_txt.append(str(c_blk["text"]))
+                                    out_txt = "\n".join(parts_txt)
+                                r_usage = rj.get("usage") or {}
+                                in_tok = int(r_usage.get("input_tokens") or 0)
+                                out_tok = int(r_usage.get("output_tokens") or 0)
+                                cached_tok = int((r_usage.get("input_tokens_details") or {}).get("cached_tokens") or 0)
+                                synth_chat = {
+                                    "id": rj.get("id", f"chatcmpl-{secrets.token_hex(6)}"),
+                                    "object": "chat.completion",
+                                    "created": int(time.time()),
+                                    "model": requested_model,
+                                    "choices": [
+                                        {
+                                            "index": 0,
+                                            "message": {"role": "assistant", "content": out_txt},
+                                            "finish_reason": "stop",
+                                        }
+                                    ],
+                                    "usage": {
+                                        "prompt_tokens": in_tok,
+                                        "prompt_tokens_details": {"cached_tokens": cached_tok},
+                                        "completion_tokens": out_tok,
+                                        "total_tokens": in_tok + out_tok,
+                                    },
+                                }
+                                elapsed_ms = max(20, int((time.perf_counter() - t0) * 1000))
+                                inv = self.telemetry.record_invocation(
+                                    principal_email=principal["email"],
+                                    team=principal["team"],
+                                    client_ip=client_ip,
+                                    geo_location=None,
+                                    user_agent=user_agent,
+                                    auth_mode=principal["auth_mode"],
+                                    region=resolved_region,
+                                    resource_name=resolved_resource,
+                                    deployment_name=requested_model,
+                                    model_name=resolved_model,
+                                    wire_api="responses",
+                                    status_code=200,
+                                    ttft_ms=int(elapsed_ms * 0.35),
+                                    latency_ms=elapsed_ms,
+                                    usage=r_usage,
+                                    prompt_preview="[Live Azure Foundry Inference · Auto Chat->Responses]",
+                                )
+                                self.alerts.evaluate_post_invocation(inv)
+                                return JSONResponse(status_code=200, content=synth_chat)
 
                     elapsed_ms = max(20, int((time.perf_counter() - t0) * 1000))
                     resp_json = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {"raw": resp.text}

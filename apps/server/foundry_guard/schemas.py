@@ -166,6 +166,12 @@ class GatewayBootstrapRequest(BaseModel):
     upstream_resource_name: str = ""
     fg_bridge_url: str = "http://127.0.0.1:8787/v1"
     image_registry: str = ""
+    async_provision: bool = False
+
+
+class GatewayTestInferenceRequest(BaseModel):
+    model: str = ""
+    prompt: str = "Reply with OK in one short sentence."
 
 
 class CodexFleetConfigUpdate(BaseModel):

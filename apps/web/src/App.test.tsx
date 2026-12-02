@@ -124,6 +124,9 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
     expect(accessSource).toContain("/api/v1/gateways/archive-unreachable");
     expect(accessSource).toContain("收起回执");
     expect(accessSource).toContain("useState(false)");
+    expect(accessSource).toContain("/test-inference");
+    expect(accessSource).toContain("复制调用 curl");
+    expect(accessSource).toContain("立即拉起容器");
 
     expect(ledgerHub).toContain("/api/v1/ledger/export.csv");
     expect(ledgerHub).toContain("utc_offset_minutes");

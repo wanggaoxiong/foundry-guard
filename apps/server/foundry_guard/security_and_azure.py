@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
+import platform
 import re
 import secrets
 import shutil
@@ -18,8 +19,9 @@ from urllib.parse import urlparse
 import httpx
 
 from .az_cli_manager import AzCliManager
+from .crypto_and_redaction import validate_safe_outbound_url, validate_ssh_target
 from .database import Database, utc_now_iso
-from .multi_account_and_consent import MultiAccountAndConsentEngine
+from .multi_account_and_consent import MultiAccountAndConsentEngine, fetch_imds_managed_identity_token
 from .schemas import (
     DeploymentCreateRequest,
     GatewayBootstrapRequest,
@@ -170,8 +172,12 @@ class AzureFoundryControlEngine:
         auth_method = cfg.get("auth_method", "az_cli")
         token: str | None = None
 
+        # Method 0: Azure VM System/User-Assigned Managed Identity (IMDS 169.254.169.254 — Zero CLI & Zero Secrets!)
+        if auth_method == "managed_identity":
+            token = fetch_imds_managed_identity_token(scope_resource, client_id=str(cfg.get("client_id") or ""))
+
         # Method 1: Service Principal Pure HTTPS (Zero az CLI dependency)
-        if auth_method == "service_principal" and cfg.get("tenant_id") and cfg.get("client_id") and cfg.get("client_secret"):
+        elif auth_method == "service_principal" and cfg.get("tenant_id") and cfg.get("client_id") and cfg.get("client_secret"):
             try:
                 resp = httpx.post(
                     f"https://login.microsoftonline.com/{cfg['tenant_id']}/oauth2/v2.0/token",
@@ -287,22 +293,49 @@ class AzureFoundryControlEngine:
         if result is None:
             arm_tok = self.get_bearer_token("https://management.azure.com")
             if arm_tok:
+                act_label = "managed_identity_imds" if cfg.get("auth_method") == "managed_identity" else "https_rest_live"
                 result = {
                     "az_installed": bool(az_bin),
                     "az_binary_path": az_bin,
                     "logged_in": True,
                     "workspace_mode": "azure_live",
-                    "active_mode": "https_rest_live",
-                    "user": cfg.get("client_id") or "bearer-token-principal",
+                    "active_mode": act_label,
+                    "user": cfg.get("client_id") or ("azure-vm-managed-identity" if act_label == "managed_identity_imds" else "bearer-token-principal"),
                 }
             else:
-                result = {
-                    "az_installed": bool(az_bin),
-                    "az_binary_path": az_bin,
-                    "logged_in": False,
-                    "workspace_mode": ws_mode,
-                    "active_mode": "unauthenticated_live",
-                }
+                # Multi-Account Pool Fallback: even when host ~/.azure is logged out on a clean Ubuntu VM,
+                # any enabled secondary cloud_account (SP / Managed Identity / Isolated CLI / Bearer) activates live sync!
+                pool_acct = None
+                if self.multi_acct is not None:
+                    with self.db.connect() as conn:
+                        sec_accts = [
+                            dict(r)
+                            for r in conn.execute(
+                                "SELECT * FROM cloud_accounts WHERE enabled = 1 AND id != 'acct-host-default' ORDER BY created_at ASC"
+                            ).fetchall()
+                        ]
+                    for sa in sec_accts:
+                        if self.multi_acct.get_account_token(sa, scope_kind="arm"):
+                            pool_acct = sa
+                            break
+                if pool_acct is not None:
+                    result = {
+                        "az_installed": bool(az_bin),
+                        "az_binary_path": az_bin,
+                        "logged_in": True,
+                        "workspace_mode": "azure_live",
+                        "active_mode": "multi_account_pool_live",
+                        "tenant_id": pool_acct.get("tenant_id") or "",
+                        "user": pool_acct.get("user_principal") or pool_acct.get("alias") or "multi-account-connector",
+                    }
+                else:
+                    result = {
+                        "az_installed": bool(az_bin),
+                        "az_binary_path": az_bin,
+                        "logged_in": False,
+                        "workspace_mode": ws_mode,
+                        "active_mode": "unauthenticated_live",
+                    }
 
         self._az_status_cache = (result, now + 300.0)
         return dict(result)
@@ -455,7 +488,9 @@ class AzureFoundryControlEngine:
                 synced_proj_rows: list[tuple[Any, ...]] = []
                 synced_dep_rows: list[tuple[Any, ...]] = []
                 synced_quota_rows: list[tuple[Any, ...]] = []
+                synced_sub_quota_rows: list[tuple[Any, ...]] = []
                 synced_catalog_rows: list[tuple[Any, ...]] = []
+                polled_sub_ids: list[str] = []
                 account_slots: dict[str, dict[str, int]] = {}
                 self._last_network_warning = None
 
@@ -473,12 +508,20 @@ class AzureFoundryControlEngine:
                         acct_subs = list(cfg.get("selected_subscriptions") or [])
                         if not acct_subs and status.get("subscription_id"):
                             acct_subs = [str(status["subscription_id"])]
+                        if not acct_subs:
+                            with self.db.connect() as conn:
+                                acct_subs = [
+                                    r["subscription_id"]
+                                    for r in conn.execute(
+                                        "SELECT subscription_id FROM subscription_registry WHERE account_id = 'acct-host-default' LIMIT 32"
+                                    ).fetchall()
+                                ]
                     elif not acct_subs:
                         with self.db.connect() as conn:
                             acct_subs = [
                                 r["subscription_id"]
                                 for r in conn.execute(
-                                    "SELECT subscription_id FROM subscription_registry WHERE account_id = ? LIMIT 4",
+                                    "SELECT subscription_id FROM subscription_registry WHERE account_id = ? LIMIT 32",
                                     (acct["id"],),
                                 ).fetchall()
                             ]
@@ -489,12 +532,14 @@ class AzureFoundryControlEngine:
                     active_regions: set[str] = set()
                     headers = {"Authorization": f"Bearer {arm_token}"}
                     with build_resilient_http_client(headers=headers) as http:
-                        for sub_id in acct_subs[:8]:
+                        for sub_id in acct_subs[:32]:
                             acct_body = self._safe_get_json(
                                 http,
                                 f"{arm_base}/subscriptions/{sub_id}/resources",
                                 params={"$filter": "resourceType eq 'Microsoft.CognitiveServices/accounts'", "api-version": "2021-04-01"},
                             )
+                            if acct_body is not None and sub_id not in polled_sub_ids:
+                                polled_sub_ids.append(sub_id)
                             res_accounts = acct_body.get("value", []) if acct_body else []
                             ai_accounts = [a for a in res_accounts if a.get("kind") in ("AIServices", "OpenAI")]
 
@@ -634,6 +679,7 @@ class AzureFoundryControlEngine:
                                                     }
                                                 continue
                                             synced_quota_rows.append((reg, mod_fam, sku_n, limit_val, curr_val))
+                                            synced_sub_quota_rows.append((sub_id, reg, mod_fam, sku_n, limit_val, curr_val))
 
                 updated_brain_cfg: dict[str, Any] | None = None
                 with self.db.connect() as conn:
@@ -641,8 +687,11 @@ class AzureFoundryControlEngine:
                         r["id"]
                         for r in conn.execute("SELECT id FROM foundry_deployments WHERE is_voice_brain = 1").fetchall()
                     }
+                    # Incremental per-subscription cleanup: NEVER wipe offline/unpolled secondary accounts!
+                    if polled_sub_ids:
+                        sub_ph = ",".join("?" for _ in polled_sub_ids)
+                        conn.execute(f"DELETE FROM foundry_projects WHERE subscription_id IN ({sub_ph})", polled_sub_ids)
                     if synced_proj_rows:
-                        conn.execute("DELETE FROM foundry_projects")
                         conn.executemany(
                             """
                             INSERT OR REPLACE INTO foundry_projects (
@@ -672,8 +721,19 @@ class AzureFoundryControlEngine:
                             """,
                             r_row,
                         )
+                    if polled_sub_ids:
+                        sub_ph = ",".join("?" for _ in polled_sub_ids)
+                        polled_res_names = [
+                            r["name"]
+                            for r in conn.execute(f"SELECT name FROM foundry_resources WHERE subscription_id IN ({sub_ph})", polled_sub_ids).fetchall()
+                        ]
+                        if polled_res_names:
+                            rn_ph = ",".join("?" for _ in polled_res_names)
+                            conn.execute(
+                                f"DELETE FROM foundry_deployments WHERE id LIKE 'dep-%' AND resource_name IN ({rn_ph})",
+                                polled_res_names,
+                            )
                     if synced_dep_rows:
-                        conn.execute("DELETE FROM foundry_deployments WHERE id LIKE 'dep-%'")
                         restored_dep_rows = [
                             (*d[:10], 1 if d[0] in prev_brains else d[10], *d[11:])
                             for d in synced_dep_rows
@@ -690,6 +750,15 @@ class AzureFoundryControlEngine:
                     conn.execute(
                         "DELETE FROM regional_quotas WHERE UPPER(sku) = 'S0' OR LOWER(model_family) LIKE '%accountcount%'"
                     )
+                    if synced_sub_quota_rows:
+                        conn.executemany(
+                            """
+                            INSERT OR REPLACE INTO subscription_regional_quotas (
+                                subscription_id, region, model_family, sku, total_tpm_k, used_tpm_k
+                            ) VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                            synced_sub_quota_rows,
+                        )
                     if synced_quota_rows:
                         conn.executemany(
                             """
@@ -941,20 +1010,66 @@ class AzureFoundryControlEngine:
             "catalog": catalog,
         }
 
-    def get_quota_matrix(self) -> list[dict[str, Any]]:
+    def get_quota_matrix(self, account_id: str | None = None, subscription_id: str | None = None) -> list[dict[str, Any]]:
         with self.db.connect() as conn:
-            deployed_pairs = {
-                (r["region"], r["model_name"])
-                for r in conn.execute("SELECT region, model_name FROM foundry_deployments").fetchall()
-            }
+            scoped_sub_ids: list[str] = []
+            if subscription_id:
+                scoped_sub_ids = [subscription_id]
+            elif account_id:
+                scoped_sub_ids = [
+                    r["subscription_id"]
+                    for r in conn.execute("SELECT subscription_id FROM subscription_registry WHERE account_id = ?", (account_id,)).fetchall()
+                ]
+
+            if scoped_sub_ids:
+                ph = ",".join("?" for _ in scoped_sub_ids)
+                res_names = [
+                    r["name"]
+                    for r in conn.execute(f"SELECT name FROM foundry_resources WHERE subscription_id IN ({ph})", scoped_sub_ids).fetchall()
+                ]
+                if res_names:
+                    rn_ph = ",".join("?" for _ in res_names)
+                    deployed_pairs = {
+                        (r["region"], r["model_name"])
+                        for r in conn.execute(
+                            f"SELECT region, model_name FROM foundry_deployments WHERE resource_name IN ({rn_ph})",
+                            res_names,
+                        ).fetchall()
+                    }
+                else:
+                    deployed_pairs = set()
+                sq_rows = conn.execute(
+                    f"""
+                    SELECT region, model_family, sku,
+                           SUM(total_tpm_k) AS total_tpm_k,
+                           SUM(used_tpm_k) AS used_tpm_k,
+                           SUM(total_tpm_k - used_tpm_k) AS available_tpm_k
+                    FROM subscription_regional_quotas
+                    WHERE subscription_id IN ({ph})
+                    GROUP BY region, model_family, sku
+                    """,
+                    scoped_sub_ids,
+                ).fetchall()
+                rows = sq_rows if sq_rows else conn.execute(
+                    """
+                    SELECT region, model_family, sku, total_tpm_k, used_tpm_k,
+                           (total_tpm_k - used_tpm_k) AS available_tpm_k
+                    FROM regional_quotas
+                    """
+                ).fetchall()
+            else:
+                deployed_pairs = {
+                    (r["region"], r["model_name"])
+                    for r in conn.execute("SELECT region, model_name FROM foundry_deployments").fetchall()
+                }
+                rows = conn.execute(
+                    """
+                    SELECT region, model_family, sku, total_tpm_k, used_tpm_k,
+                           (total_tpm_k - used_tpm_k) AS available_tpm_k
+                    FROM regional_quotas
+                    """
+                ).fetchall()
             deployed_models = {m for _, m in deployed_pairs}
-            rows = conn.execute(
-                """
-                SELECT region, model_family, sku, total_tpm_k, used_tpm_k,
-                       (total_tpm_k - used_tpm_k) AS available_tpm_k
-                FROM regional_quotas
-                """
-            ).fetchall()
 
         enriched: list[dict[str, Any]] = []
         for r in rows:
@@ -1126,38 +1241,41 @@ class AzureFoundryControlEngine:
             # Optional Live Azure Execution via ARM PUT / az CLI when requested in Live Mode
             live_azure_status = "sandbox_committed"
             if req.execute_live_azure and self.mode != "twin":
-                arm_tok = self.get_bearer_token("https://management.azure.com")
+                arm_tok, arm_base = self._get_resource_arm_token({"subscription_id": sub_id})
                 cfg = self.db.get_setting("connection_settings")
                 az_bin = self.az_manager.resolve_az_binary()
-                if cfg.get("prefer_az_cli_mutations", True) and az_bin:
+                acct_env, acct_tenant = self._get_subscription_cli_env(sub_id)
+                if cfg.get("prefer_az_cli_mutations", True) and az_bin and acct_env is not None:
+                    cli_cmd = [
+                        az_bin,
+                        "cognitiveservices",
+                        "account",
+                        "deployment",
+                        "create",
+                        "--subscription",
+                        sub_id,
+                        "-g",
+                        rg_name,
+                        "-n",
+                        res_name,
+                        "--deployment-name",
+                        req.deployment_name,
+                        "--model-name",
+                        req.model_name,
+                        "--model-version",
+                        resolved_ver,
+                        "--model-format",
+                        resolved_fmt,
+                        "--sku-name",
+                        req.sku,
+                        "--sku-capacity",
+                        str(req.capacity_tpm_k),
+                        "-o",
+                        "json",
+                    ]
                     proc = subprocess.run(
-                        [
-                            az_bin,
-                            "cognitiveservices",
-                            "account",
-                            "deployment",
-                            "create",
-                            "--subscription",
-                            sub_id,
-                            "-g",
-                            rg_name,
-                            "-n",
-                            res_name,
-                            "--deployment-name",
-                            req.deployment_name,
-                            "--model-name",
-                            req.model_name,
-                            "--model-version",
-                            resolved_ver,
-                            "--model-format",
-                            resolved_fmt,
-                            "--sku-name",
-                            req.sku,
-                            "--sku-capacity",
-                            str(req.capacity_tpm_k),
-                            "-o",
-                            "json",
-                        ],
+                        cli_cmd,
+                        env=acct_env,
                         capture_output=True,
                         text=True,
                         timeout=60,
@@ -1169,7 +1287,7 @@ class AzureFoundryControlEngine:
                     pipeline_steps.append({"step": "live_azure_cli", "detail": f"Executed live az deployment create on {res_name}"})
                 elif arm_tok:
                     put_url = (
-                        f"https://management.azure.com/subscriptions/{sub_id}/resourceGroups/{rg_name}"
+                        f"{arm_base}/subscriptions/{sub_id}/resourceGroups/{rg_name}"
                         f"/providers/Microsoft.CognitiveServices/accounts/{res_name}/deployments/{req.deployment_name}?api-version=2024-10-01"
                     )
                     arm_resp = httpx.put(
@@ -1294,11 +1412,36 @@ class AzureFoundryControlEngine:
             dep = conn.execute("SELECT * FROM foundry_deployments WHERE id = ?", (deployment_id,)).fetchone()
             if not dep:
                 raise KeyError(f"Deployment {deployment_id} not found")
+            res = conn.execute("SELECT * FROM foundry_resources WHERE name = ?", (dep["resource_name"],)).fetchone()
             delta = new_capacity_tpm_k - int(dep["capacity_tpm_k"])
             if delta > 0:
                 chk = self.precheck_quota(dep["region"], dep["model_name"], delta, dep["sku"])
                 if not chk["sufficient"]:
                     raise ValueError(f"Insufficient remaining regional quota in {dep['region']} for +{delta}K TPM")
+            if execute_live_azure and self.mode != "twin" and res is not None:
+                res_d = dict(res)
+                arm_tok, arm_base = self._get_resource_arm_token(res_d)
+                if arm_tok:
+                    put_url = (
+                        f"{arm_base}/subscriptions/{res_d['subscription_id']}/resourceGroups/{res_d['resource_group']}"
+                        f"/providers/Microsoft.CognitiveServices/accounts/{res_d['name']}/deployments/{dep['deployment_name']}?api-version=2024-10-01"
+                    )
+                    cat_row = conn.execute(
+                        "SELECT model_format FROM foundry_catalog WHERE model_name = ? LIMIT 1",
+                        (dep["model_name"],),
+                    ).fetchone()
+                    m_fmt = cat_row["model_format"] if cat_row else "OpenAI"
+                    r_put = httpx.put(
+                        put_url,
+                        headers={"Authorization": f"Bearer {arm_tok}", "Content-Type": "application/json"},
+                        json={
+                            "sku": {"name": dep["sku"], "capacity": new_capacity_tpm_k},
+                            "properties": {"model": {"format": m_fmt, "name": dep["model_name"], "version": dep["model_version"]}},
+                        },
+                        timeout=35.0,
+                    )
+                    if r_put.status_code >= 400:
+                        raise ValueError(f"Azure ARM scale PUT error ({r_put.status_code}): {r_put.text[:200]}")
             new_rpm = new_capacity_tpm_k * 6
             conn.execute(
                 "UPDATE foundry_deployments SET capacity_tpm_k = ?, rpm_limit = ? WHERE id = ?",
@@ -1321,11 +1464,27 @@ class AzureFoundryControlEngine:
             res = conn.execute("SELECT * FROM foundry_resources WHERE id = ?", (resource_id,)).fetchone()
             if not res:
                 raise KeyError(f"Resource {resource_id} not found")
+            res_d = dict(res)
             disable_local = (
                 int(req.disable_local_auth)
                 if req.disable_local_auth is not None
                 else (1 if req.security_mode == "entra_rbac" else 0)
             )
+            if req.execute_live_azure and self.mode != "twin":
+                arm_tok, arm_base = self._get_resource_arm_token(res_d)
+                if arm_tok:
+                    patch_url = (
+                        f"{arm_base}/subscriptions/{res_d['subscription_id']}/resourceGroups/{res_d['resource_group']}"
+                        f"/providers/Microsoft.CognitiveServices/accounts/{res_d['name']}?api-version=2023-05-01"
+                    )
+                    r_patch = httpx.patch(
+                        patch_url,
+                        headers={"Authorization": f"Bearer {arm_tok}", "Content-Type": "application/json"},
+                        json={"properties": {"disableLocalAuth": bool(disable_local)}},
+                        timeout=25.0,
+                    )
+                    if r_patch.status_code >= 400:
+                        raise ValueError(f"Azure ARM PATCH disableLocalAuth error ({r_patch.status_code}): {r_patch.text[:200]}")
             kv_name = req.key_vault_name or res["key_vault_name"]
             conn.execute(
                 """
@@ -1359,31 +1518,25 @@ class AzureFoundryControlEngine:
             return dict(row)
 
     def refresh_entra_sts_token(self, resource_id: str) -> dict[str, Any]:
-        """Executes STS token renewal (`az account get-access-token` when live, or signed twin token)."""
+        """Executes multi-account-aware STS token renewal (`get_resource_cognitive_token` when live, or signed twin token)."""
+        with self.db.connect() as conn:
+            res = conn.execute("SELECT * FROM foundry_resources WHERE id = ?", (resource_id,)).fetchone()
+            if not res:
+                raise KeyError(f"Resource {resource_id} not found")
+            res_d = dict(res)
         status = self.detect_az_cli_status()
         expires_at = (datetime.now(timezone.utc) + timedelta(minutes=60)).replace(microsecond=0).isoformat()
         source = "entra_sts_twin"
         if status.get("logged_in") and self.mode != "twin":
-            proc = subprocess.run(
-                ["az", "account", "get-access-token", "--resource", "https://cognitiveservices.azure.com", "--output", "json"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            if proc.returncode == 0:
-                payload = json.loads(proc.stdout)
-                expires_at = payload.get("expiresOn", expires_at)
+            live_tok = self.get_resource_cognitive_token(res_d)
+            if live_tok:
                 source = "azure_cli_sts_live"
 
         with self.db.connect() as conn:
             conn.execute("UPDATE foundry_resources SET token_expires_at = ? WHERE id = ?", (expires_at, resource_id))
-            res = conn.execute("SELECT * FROM foundry_resources WHERE id = ?", (resource_id,)).fetchone()
-            if not res:
-                raise KeyError(f"Resource {resource_id} not found")
         return {
             "resource_id": resource_id,
-            "resource_name": res["name"],
+            "resource_name": res_d["name"],
             "token_source": source,
             "token_preview": f"eyJ0eXAiOiJKV1Qi••••{secrets.token_hex(3)}",
             "expires_at": expires_at,
@@ -1416,10 +1569,10 @@ class AzureFoundryControlEngine:
         retired_regenerated_masked = _mask_secret(secrets.token_hex(16))
 
         if execute_live_azure and self.mode != "twin":
-            arm_tok = self.get_bearer_token("https://management.azure.com")
+            arm_tok, arm_base = self._get_resource_arm_token(res_dict)
             if arm_tok and res_dict.get("subscription_id") and res_dict.get("resource_group"):
                 regen_url = (
-                    f"https://management.azure.com/subscriptions/{res_dict['subscription_id']}/resourceGroups/{res_dict['resource_group']}"
+                    f"{arm_base}/subscriptions/{res_dict['subscription_id']}/resourceGroups/{res_dict['resource_group']}"
                     f"/providers/Microsoft.CognitiveServices/accounts/{res_dict['name']}/regenerateKey?api-version=2023-05-01"
                 )
                 try:
@@ -1492,6 +1645,43 @@ class AzureFoundryControlEngine:
         }
 
     # --- Transactional Auth Migration Wizard + Pre/Post Model Connectivity Probe + Automatic Rollback ---
+    def _get_subscription_cli_env(self, sub_id: str) -> tuple[dict[str, str] | None, str]:
+        """Returns isolated CLI environment (or None when account uses pure REST SP/IMDS/Bearer) and tenant_id."""
+        if sub_id and self.multi_acct is not None:
+            with self.db.connect() as conn:
+                reg = conn.execute("SELECT account_id, tenant_id FROM subscription_registry WHERE subscription_id = ?", (sub_id,)).fetchone()
+                acct_id = reg["account_id"] if reg else "acct-host-default"
+                t_id = reg["tenant_id"] if reg else ""
+                if acct_id and acct_id != "acct-host-default":
+                    acct = conn.execute("SELECT * FROM cloud_accounts WHERE id = ? AND enabled = 1", (acct_id,)).fetchone()
+                    if acct:
+                        if acct["auth_type"] == "isolated_az_profile" and acct["az_config_dir"]:
+                            env = os.environ.copy()
+                            env["AZURE_CONFIG_DIR"] = str(acct["az_config_dir"])
+                            return env, str(acct["tenant_id"] or t_id)
+                        return None, str(acct["tenant_id"] or t_id)
+        cfg = self.db.get_setting("connection_settings")
+        if cfg.get("auth_method", "az_cli") != "az_cli":
+            return None, str(cfg.get("tenant_id") or "")
+        return os.environ.copy(), str(cfg.get("tenant_id") or "")
+
+    def _get_resource_vault_token(self, res_dict: dict[str, Any]) -> tuple[str | None, str]:
+        sub_id = str(res_dict.get("subscription_id") or "")
+        vault_suffix = "vault.azure.net"
+        if sub_id and self.multi_acct is not None:
+            with self.db.connect() as conn:
+                reg = conn.execute("SELECT account_id FROM subscription_registry WHERE subscription_id = ?", (sub_id,)).fetchone()
+                acct_id = reg["account_id"] if reg else "acct-host-default"
+                if acct_id and acct_id != "acct-host-default":
+                    acct = conn.execute("SELECT * FROM cloud_accounts WHERE id = ? AND enabled = 1", (acct_id,)).fetchone()
+                    if acct:
+                        acct_d = dict(acct)
+                        vault_suffix = self.multi_acct.get_cloud_endpoints(acct_d["cloud_env"])["vault_suffix"]
+                        tok = self.multi_acct.get_account_token(acct_d, scope_kind="vault")
+                        if tok:
+                            return tok, vault_suffix
+        return self.get_bearer_token("https://vault.azure.net"), vault_suffix
+
     def _get_resource_arm_token(self, res_dict: dict[str, Any]) -> tuple[str | None, str]:
         sub_id = str(res_dict.get("subscription_id") or "")
         arm_base = "https://management.azure.com"
@@ -1965,11 +2155,11 @@ class AzureFoundryControlEngine:
                         kb = kr.json()
                         cur_slot = "key2" if pre_state["active_key_slot"] == "key2" else "key1"
                         cand_cred = str(kb.get(cur_slot) or kb.get("key1") or "")
-                    kv_tok = self.get_bearer_token("https://vault.azure.net")
+                    kv_tok, vault_suffix = self._get_resource_vault_token(res_dict)
                     if not kv_tok:
                         remediation_cli = helper_bundle["key_vault_create_cli"]
-                        raise RuntimeError("无法获取 Key Vault 访问令牌 (https://vault.azure.net)")
-                    kv_secret_url = f"https://{target_kv}.vault.azure.net/secrets/{target_secret_name}?api-version=7.4"
+                        raise RuntimeError(f"无法获取 Key Vault 访问令牌 (https://{vault_suffix})")
+                    kv_secret_url = f"https://{target_kv}.{vault_suffix}/secrets/{target_secret_name}?api-version=7.4"
                     with build_resilient_http_client(
                         headers={"Authorization": f"Bearer {kv_tok}", "Content-Type": "application/json"}
                     ) as http:
@@ -2359,11 +2549,28 @@ class AzureFoundryControlEngine:
             out.append(d)
         return out
 
+    @staticmethod
+    def _resolve_effective_bridge_url(target_type: str, raw_bridge_url: str) -> str:
+        """
+        Prevents the classic Docker 127.0.0.1 loopback deadlock:
+        Inside a Dockerized LiteLLM / NewAPI container on Ubuntu/macOS (`target_type == 'local'`),
+        `127.0.0.1` resolves to the container itself rather than the host `:8787` control plane!
+        Automatically rewrites default loopback bridge URLs to `http://host.docker.internal:<port>/v1`.
+        """
+        local_port = os.environ.get("FG_PORT", "8787")
+        clean = (raw_bridge_url or f"http://127.0.0.1:{local_port}/v1").strip().rstrip("/")
+        if target_type == "local" and any(h in clean for h in ("//127.0.0.1:", "//localhost:")):
+            parsed = urlparse(clean)
+            p_num = parsed.port or int(local_port)
+            return f"{parsed.scheme or 'http'}://host.docker.internal:{p_num}{parsed.path or '/v1'}"
+        return clean
+
     def preview_gateway_manifests(self, req: GatewayBootstrapRequest) -> dict[str, Any]:
         """Pure Read-Only WYSIWYG Previewer: generates real LiteLLM YAML, Docker Compose, and NewAPI channel payloads with ZERO DB writes."""
         port = req.port or (4000 if req.engine == "litellm" else 3000)
         prefix = f"{req.image_registry.rstrip('/')}/" if req.image_registry.strip() else ""
-        cb_url = f"{req.callback_base_url.rstrip('/')}/api/v1/telemetry/litellm-webhook" if req.callback_base_url.strip() else ""
+        cb_clean = validate_safe_outbound_url(req.callback_base_url, "回调地址") if req.callback_base_url.strip() else ""
+        cb_url = f"{cb_clean.rstrip('/')}/api/v1/telemetry/litellm-webhook" if cb_clean else ""
 
         with self.db.connect() as conn:
             resources = {r["name"]: dict(r) for r in conn.execute("SELECT * FROM foundry_resources").fetchall()}
@@ -2380,7 +2587,7 @@ class AzureFoundryControlEngine:
             or (resources.get(scoped_deps[0]["resource_name"]) if scoped_deps else None)
             or {"name": "foundry-managed", "region": "eastus", "endpoint": "https://foundry-managed.cognitiveservices.azure.com", "disable_local_auth": 1}
         )
-        bridge_url = req.fg_bridge_url.rstrip("/")
+        bridge_url = self._resolve_effective_bridge_url(req.target_type, req.fg_bridge_url)
 
         litellm_models_yaml_lines = ["model_list:"]
         for d_name in model_names:
@@ -2429,7 +2636,7 @@ class AzureFoundryControlEngine:
                 "base_url": bridge_url.removesuffix("/v1"),
                 "key": "fg-vk-bridge-•••••••• (签发时自动注入)",
                 "models": ",".join(model_names),
-                "note": "Entra 免密长效桥接：由 Foundry Guard 后台每 40m 自动续期 Azure STS Token，彻底消除 60m 断流",
+                "note": "Entra 免密长效桥接：由 Foundry Guard 后台每 36m 自动续期多账号 Azure STS Token，彻底消除 60m 断流",
             }
             if req.upstream_mode == "fg_bridge"
             else {
@@ -2443,18 +2650,24 @@ class AzureFoundryControlEngine:
         )
 
         svc_img = f"{prefix}ghcr.io/berriai/litellm:main-v1.63.11-stable" if req.engine == "litellm" else f"{prefix}calciumion/new-api:v0.11.4"
+        port_mapping = (
+            f"{port}:{4000 if req.engine == 'litellm' else 3000}"
+            if req.bind_host == "0.0.0.0"
+            else f"{req.bind_host}:{port}:{4000 if req.engine == 'litellm' else 3000}"
+        )
         compose_preview = (
             f"name: foundry-guard-{req.engine}\n"
             "services:\n"
             f"  postgres:\n    image: {prefix}postgres:16-alpine\n"
             f"  redis:\n    image: {prefix}redis:7-alpine\n"
-            f"  {req.engine}:\n    image: {svc_img}\n    ports:\n      - \"{port}:{4000 if req.engine == 'litellm' else 3000}\"\n"
+            f"  {req.engine}:\n    image: {svc_img}\n    ports:\n      - \"{port_mapping}\"\n"
             "    extra_hosts:\n      - \"host.docker.internal:host-gateway\"\n"
         )
 
         return {
             "engine": req.engine,
             "upstream_mode": req.upstream_mode,
+            "effective_bridge_url": bridge_url,
             "primary_resource": primary_res["name"],
             "primary_region": primary_res["region"],
             "discovered_models": model_names,
@@ -2463,8 +2676,29 @@ class AzureFoundryControlEngine:
             "newapi_channel_json": newapi_channel_payload,
         }
 
+    def _fetch_resource_static_key(self, res_dict: dict[str, Any]) -> str:
+        if not res_dict or int(res_dict.get("disable_local_auth") or 0) == 1 or self.mode == "twin":
+            return os.environ.get("AZURE_OPENAI_API_KEY", "")
+        arm_tok, arm_base = self._get_resource_arm_token(res_dict)
+        if not arm_tok:
+            return os.environ.get("AZURE_OPENAI_API_KEY", "")
+        keys_url = (
+            f"{arm_base}/subscriptions/{res_dict['subscription_id']}/resourceGroups/{res_dict['resource_group']}"
+            f"/providers/Microsoft.CognitiveServices/accounts/{res_dict['name']}/listKeys?api-version=2023-05-01"
+        )
+        try:
+            with build_resilient_http_client(headers={"Authorization": f"Bearer {arm_tok}"}) as http:
+                kr = http.post(keys_url)
+                if kr.status_code == 200:
+                    kb = kr.json()
+                    slot = "key2" if res_dict.get("active_key_slot") == "key2" else "key1"
+                    return str(kb.get(slot) or kb.get("key1") or "")
+        except Exception:
+            pass
+        return os.environ.get("AZURE_OPENAI_API_KEY", "")
+
     def sync_channels_to_gateway(self, node_id: str) -> dict[str, Any]:
-        """Pushes real discovered Foundry deployments into a live LiteLLM (/model/new) or NewAPI (/api/channel/) node."""
+        """Idempotently upserts discovered Foundry deployments into a live LiteLLM or NewAPI node (multi-account aware)."""
         with self.db.connect() as conn:
             node_row = conn.execute(
                 """
@@ -2491,19 +2725,37 @@ class AzureFoundryControlEngine:
         pushed = 0
         delivery_status = "skipped_no_admin_key"
         if admin_key:
-            bridge_vk = self.db.ensure_service_bridge_principal(alias_tag=node_id[:18]) if up_mode == "fg_bridge" else ""
-            local_port = os.environ.get("FG_PORT", "8787")
-            bridge_base = f"http://127.0.0.1:{local_port}/v1"
+            allowed_res_scope = [up_res_name] if up_res_name else ["*"]
+            bridge_vk = (
+                self.db.ensure_service_bridge_principal(alias_tag=node_id[:18], allowed_resources=allowed_res_scope)
+                if up_mode == "fg_bridge"
+                else ""
+            )
+            stored_bridge = str(node.get("fg_bridge_url") or "")
+            bridge_base = self._resolve_effective_bridge_url(str(node.get("target_type") or "local"), stored_bridge)
+            auth_headers = {"Authorization": f"Bearer {admin_key}", "Content-Type": "application/json"}
 
             try:
                 with build_resilient_http_client() as http:
                     if node["engine"] == "litellm":
-                        ad_tok = self.get_cognitive_bearer_token() or ""
+                        # 1. Inspect existing LiteLLM DB models so 36m refreshes remove stale entries instead of duplicating!
+                        existing_ids_by_name: dict[str, list[str]] = {}
+                        try:
+                            info_r = http.get(f"{endpoint}/model/info", headers=auth_headers)
+                            if info_r.status_code == 200:
+                                for m_item in info_r.json().get("data") or []:
+                                    m_nm = str(m_item.get("model_name") or "")
+                                    m_id = str((m_item.get("model_info") or {}).get("id") or "")
+                                    if m_nm and m_id:
+                                        existing_ids_by_name.setdefault(m_nm, []).append(m_id)
+                        except Exception:
+                            pass
+
                         for d_name in model_names:
                             dep_obj = next((x for x in scoped_deps if x["deployment_name"] == d_name), None)
                             r_obj = resources.get(dep_obj["resource_name"]) if dep_obj else None
                             if up_mode == "fg_bridge":
-                                l_params = {"model": f"openai/{d_name}", "api_base": bridge_base, "api_key": bridge_vk}
+                                l_params: dict[str, Any] = {"model": f"openai/{d_name}", "api_base": bridge_base, "api_key": bridge_vk}
                             else:
                                 ep = str((r_obj or {}).get("endpoint") or "https://foundry.cognitiveservices.azure.com").rstrip("/")
                                 l_params = {
@@ -2511,20 +2763,34 @@ class AzureFoundryControlEngine:
                                     "api_base": ep,
                                     "api_version": "2025-04-01-preview",
                                 }
-                                if ad_tok:
+                                ad_tok = (self.get_resource_cognitive_token(r_obj) if r_obj else self.get_cognitive_bearer_token()) or ""
+                                if ad_tok and int((r_obj or {}).get("disable_local_auth") or 1) == 1:
                                     l_params["azure_ad_token"] = ad_tok
+                                elif r_obj:
+                                    rk = self._fetch_resource_static_key(r_obj)
+                                    if rk:
+                                        l_params["api_key"] = rk
+
+                            for old_id in existing_ids_by_name.get(d_name, []):
+                                try:
+                                    http.post(f"{endpoint}/model/delete", headers=auth_headers, json={"id": old_id})
+                                except Exception:
+                                    pass
+
                             resp = http.post(
                                 f"{endpoint}/model/new",
-                                headers={"Authorization": f"Bearer {admin_key}", "Content-Type": "application/json"},
+                                headers=auth_headers,
                                 json={"model_name": d_name, "litellm_params": l_params},
                             )
                             if resp.status_code < 300:
                                 pushed += 1
                         delivery_status = f"pushed_{pushed}_models"
                     else:
+                        newapi_headers = {**auth_headers, "New-Api-User": "1"}
                         if up_mode == "fg_bridge":
-                            ch_body = {
-                                "name": "foundry-guard-entra-bridge",
+                            ch_name = f"foundry-guard-bridge-{up_res_name}" if up_res_name else "foundry-guard-entra-bridge"
+                            ch_body: dict[str, Any] = {
+                                "name": ch_name,
                                 "type": 1,
                                 "key": bridge_vk,
                                 "base_url": bridge_base.removesuffix("/v1"),
@@ -2532,26 +2798,36 @@ class AzureFoundryControlEngine:
                             }
                         else:
                             first_res = resources.get(up_res_name) or (next(iter(resources.values())) if resources else {})
+                            ch_name = f"foundry-{first_res.get('name', 'azure')}"
                             ch_body = {
-                                "name": f"foundry-{first_res.get('name', 'azure')}",
+                                "name": ch_name,
                                 "type": 3,
-                                "key": os.environ.get("AZURE_OPENAI_API_KEY", ""),
+                                "key": self._fetch_resource_static_key(first_res) if first_res else "",
                                 "base_url": str(first_res.get("endpoint") or "").rstrip("/"),
                                 "models": ",".join(model_names),
                                 "other": "2025-04-01-preview",
                             }
-                        resp = http.post(
-                            f"{endpoint}/api/channel/",
-                            headers={
-                                "Authorization": f"Bearer {admin_key}",
-                                "New-Api-User": "1",
-                                "Content-Type": "application/json",
-                            },
-                            json=ch_body,
-                        )
+
+                        existing_ch_id: int | None = None
+                        try:
+                            list_r = http.get(f"{endpoint}/api/channel/?p=0&page_size=100", headers=newapi_headers)
+                            if list_r.status_code == 200:
+                                ch_data = list_r.json().get("data")
+                                ch_items = ch_data.get("items", []) if isinstance(ch_data, dict) else (ch_data if isinstance(ch_data, list) else [])
+                                for ci in ch_items:
+                                    if isinstance(ci, dict) and ci.get("name") == ch_name and ci.get("id") is not None:
+                                        existing_ch_id = int(ci["id"])
+                                        break
+                        except Exception:
+                            existing_ch_id = None
+
+                        if existing_ch_id is not None:
+                            resp = http.put(f"{endpoint}/api/channel/", headers=newapi_headers, json={"id": existing_ch_id, **ch_body})
+                        else:
+                            resp = http.post(f"{endpoint}/api/channel/", headers=newapi_headers, json=ch_body)
                         if resp.status_code < 300:
                             pushed = len(model_names)
-                            delivery_status = f"channel_registered_{pushed}_models"
+                            delivery_status = f"channel_upserted_{pushed}_models"
                         else:
                             delivery_status = f"http_{resp.status_code}"
             except Exception as exc:
@@ -2563,7 +2839,14 @@ class AzureFoundryControlEngine:
                     "UPDATE gateway_nodes SET synced_models_count = ?, last_checked_at = ? WHERE id = ?",
                     (pushed, utc_now_iso(), node_id),
                 )
-        return {"node_id": node_id, "upstream_mode": up_mode, "pushed_models": pushed, "status": delivery_status, "models": model_names}
+        return {
+            "node_id": node_id,
+            "upstream_mode": up_mode,
+            "effective_bridge_url": bridge_base if up_mode == "fg_bridge" else "",
+            "pushed_models": pushed,
+            "status": delivery_status,
+            "models": model_names,
+        }
 
     def probe_gateway_health(self, node_id: str) -> dict[str, Any]:
         with self.db.connect() as conn:
@@ -2617,7 +2900,9 @@ class AzureFoundryControlEngine:
     def bootstrap_gateway_node(self, req: GatewayBootstrapRequest) -> dict[str, Any]:
         port = req.port or (4000 if req.engine == "litellm" else 3000)
         now_iso = utc_now_iso()
-        cb_url = f"{req.callback_base_url.rstrip('/')}/api/v1/telemetry/litellm-webhook" if req.callback_base_url.strip() else ""
+        cb_clean = validate_safe_outbound_url(req.callback_base_url, "回调地址") if req.callback_base_url.strip() else ""
+        cb_url = f"{cb_clean.rstrip('/')}/api/v1/telemetry/litellm-webhook" if cb_clean else ""
+        eff_bridge_url = self._resolve_effective_bridge_url(req.target_type, req.fg_bridge_url)
 
         with self.db.connect() as conn:
             resources = [dict(r) for r in conn.execute("SELECT * FROM foundry_resources ORDER BY created_at ASC").fetchall()]
@@ -2629,15 +2914,22 @@ class AzureFoundryControlEngine:
         )
         resolved_up_res = chosen_res["name"] if chosen_res else ""
         resolved_up_reg = chosen_res["region"] if chosen_res else "eastus2"
-        primary_model = deployments[0]["deployment_name"] if deployments else "gpt-5.4"
+        scoped_deps = [d for d in deployments if not req.upstream_resource_name or d["resource_name"] == req.upstream_resource_name] or deployments
+        primary_model = scoped_deps[0]["deployment_name"] if scoped_deps else "gpt-5.4"
+
+        generated_admin_key = ""
+        effective_admin_key = req.admin_key.strip()
+        if not effective_admin_key and req.target_type != "external_url":
+            generated_admin_key = f"sk-fg-{secrets.token_hex(16)}"
+            effective_admin_key = generated_admin_key
 
         if req.target_type == "external_url":
             if not req.external_endpoint:
                 raise ValueError("external_endpoint is required when target_type='external_url'")
-            parsed = urlparse(req.external_endpoint.strip())
+            endpoint_clean = validate_safe_outbound_url(req.external_endpoint.strip(), "外部网关地址").rstrip("/")
+            parsed = urlparse(endpoint_clean)
             host_label = parsed.hostname or "remote-gateway"
             port = parsed.port or port
-            endpoint_clean = req.external_endpoint.strip().rstrip("/")
             detected_ver = "remote-adopted"
             try:
                 with build_resilient_http_client() as http:
@@ -2665,17 +2957,33 @@ class AzureFoundryControlEngine:
                 "message": f"Registered external {req.engine} gateway ({endpoint_clean}) for automatic log polling.",
             }
         else:
-            install_dir = str(Path.cwd() / ".foundry-guard-data" / f"gateway-{req.engine}-{port}")
+            node_stub = f"gw-{req.engine}-{(req.ssh_host or 'localhost').replace('@', '-').replace('.', '-').replace(':', '-')}-{port}"
+            allowed_scope = [req.upstream_resource_name] if req.upstream_resource_name else ["*"]
             bridge_vk = (
-                self.db.ensure_service_bridge_principal(alias_tag=f"{req.engine}-{port}")
+                self.db.ensure_service_bridge_principal(alias_tag=node_stub[:18], allowed_resources=allowed_scope)
                 if (req.wire_foundry_channels and not req.dry_run and req.upstream_mode == "fg_bridge")
                 else ""
             )
             upstream_ep = (
-                req.fg_bridge_url.rstrip("/")
+                eff_bridge_url
                 if req.upstream_mode == "fg_bridge"
                 else (str(chosen_res["endpoint"]).rstrip("/") if chosen_res else "")
             )
+            if (
+                platform.system().lower() == "linux"
+                and req.target_type == "local"
+                and req.upstream_mode == "fg_bridge"
+                and "host.docker.internal" in eff_bridge_url
+                and os.environ.get("FG_HOST", "127.0.0.1").strip() in ("127.0.0.1", "localhost", "::1")
+                and not req.dry_run
+            ):
+                # Note for Linux operators if Foundry Guard wasn't installed via install-ubuntu.sh (--host 0.0.0.0)
+                linux_bridge_hint = (
+                    "Linux Docker 提示：容器内 host.docker.internal 指向 docker0 (172.17.0.1)，"
+                    "请确保 Foundry Guard 已通过 './service-ctl.sh install --host 0.0.0.0 --port 8787 --system' 监听。"
+                )
+            else:
+                linux_bridge_hint = ""
             cmd_args = [
                 "--engine",
                 req.engine,
@@ -2683,12 +2991,16 @@ class AzureFoundryControlEngine:
                 req.mode,
                 "--port",
                 str(port),
-                "--install-dir",
-                install_dir,
+                "--bind-host",
+                req.bind_host,
                 "--azure-model",
                 primary_model,
+                "--skip-inline-channel",
                 "--json-only",
             ]
+            local_install_dir = Path.cwd() / ".foundry-guard-data" / f"gateway-{req.engine}-{port}"
+            if req.target_type == "local":
+                cmd_args.extend(["--install-dir", str(local_install_dir)])
             if upstream_ep:
                 cmd_args.extend(["--azure-endpoint", upstream_ep])
             if req.image_registry.strip():
@@ -2700,10 +3012,18 @@ class AzureFoundryControlEngine:
 
             # Pass secrets via environment (NEVER CLI argv, preventing ps aux exposure!)
             sub_env = os.environ.copy()
-            if req.admin_key.strip():
-                sub_env["FG_BOOTSTRAP_ADMIN_KEY"] = req.admin_key.strip()
+            if effective_admin_key:
+                sub_env["FG_BOOTSTRAP_ADMIN_KEY"] = effective_admin_key
             if bridge_vk:
                 sub_env["FG_BOOTSTRAP_AZURE_API_KEY"] = bridge_vk
+            elif req.upstream_mode == "azure_direct" and chosen_res and not req.dry_run:
+                ad_t = self.get_resource_cognitive_token(chosen_res) or ""
+                if ad_t and int(chosen_res.get("disable_local_auth") or 0) == 1:
+                    sub_env["FG_BOOTSTRAP_AD_TOKEN"] = ad_t
+                else:
+                    rk = self._fetch_resource_static_key(chosen_res)
+                    if rk:
+                        sub_env["FG_BOOTSTRAP_AZURE_API_KEY"] = rk
 
             if req.target_type == "local":
                 cmd = ["bash", str(self.bootstrap_script), *cmd_args]
@@ -2711,25 +3031,28 @@ class AzureFoundryControlEngine:
             else:
                 if not req.ssh_host:
                     raise ValueError("ssh_host is required when target_type='ssh'")
-                ssh_cmd = ["bash", str(self.remote_script), "--host", req.ssh_host, "--ssh-port", str(req.ssh_port)]
-                if req.ssh_key_path:
-                    ssh_cmd.extend(["--ssh-key", req.ssh_key_path])
+                clean_ssh_host, clean_ssh_key = validate_ssh_target(req.ssh_host, req.ssh_key_path)
+                ssh_cmd = ["bash", str(self.remote_script), "--host", clean_ssh_host, "--ssh-port", str(req.ssh_port)]
+                if clean_ssh_key:
+                    ssh_cmd.extend(["--ssh-key", clean_ssh_key])
                 ssh_cmd.extend(["--", *cmd_args])
                 cmd = ssh_cmd
-                host_label = req.ssh_host
+                host_label = clean_ssh_host
 
-            proc = subprocess.run(cmd, env=sub_env, capture_output=True, text=True, timeout=60, check=False)
+            proc = subprocess.run(cmd, env=sub_env, capture_output=True, text=True, timeout=90, check=False)
             if proc.returncode != 0:
                 raise RuntimeError(f"Gateway bootstrap failed: {proc.stderr.strip() or proc.stdout.strip()}")
 
             report = json.loads(proc.stdout.strip())
+            if linux_bridge_hint:
+                report["message"] = f"{report.get('message', '')} ({linux_bridge_hint})".strip()
             if req.target_type == "ssh" and report.get("endpoint", "").startswith("http://127.0.0.1"):
                 ssh_hostname = host_label.split("@")[-1]
                 report["endpoint"] = f"http://{ssh_hostname}:{port}"
 
-            # Generate full multi-deployment litellm_config.yaml if local Litellm manifests were written
+            # Generate full multi-deployment litellm_config.yaml if local LiteLLM manifests were written
             if req.target_type == "local" and req.engine == "litellm" and req.wire_foundry_channels:
-                cfg_yaml_path = Path(install_dir) / "litellm_config.yaml"
+                cfg_yaml_path = local_install_dir / "litellm_config.yaml"
                 if cfg_yaml_path.parent.exists():
                     prev = self.preview_gateway_manifests(req)
                     cfg_yaml_path.write_text(prev["litellm_config_yaml"], encoding="utf-8")
@@ -2739,17 +3062,18 @@ class AzureFoundryControlEngine:
                         pass
 
         node_id = f"gw-{req.engine}-{host_label.replace('@', '-').replace('.', '-').replace(':', '-')}-{port}"
-        enc_admin_key = self.db.encrypt_secret(req.admin_key.strip()) if req.admin_key.strip() else ""
+        enc_admin_key = self.db.encrypt_secret(effective_admin_key) if effective_admin_key else ""
 
         with self.db.connect() as conn:
-            dep_count = len(deployments)
+            dep_count = len(scoped_deps)
             conn.execute(
                 """
                 INSERT INTO gateway_nodes (
                     id, name, engine, target_type, host, os_family, port, endpoint,
                     action, skipped_install, responses_api_ready, detected_version,
-                    synced_models_count, last_checked_at, upstream_mode, upstream_resource_name, upstream_region
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    synced_models_count, last_checked_at, upstream_mode, upstream_resource_name, upstream_region,
+                    fg_bridge_url, bind_host
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     endpoint = excluded.endpoint,
                     action = excluded.action,
@@ -2759,7 +3083,9 @@ class AzureFoundryControlEngine:
                     last_checked_at = excluded.last_checked_at,
                     upstream_mode = excluded.upstream_mode,
                     upstream_resource_name = excluded.upstream_resource_name,
-                    upstream_region = excluded.upstream_region
+                    upstream_region = excluded.upstream_region,
+                    fg_bridge_url = excluded.fg_bridge_url,
+                    bind_host = excluded.bind_host
                 """,
                 (
                     node_id,
@@ -2779,6 +3105,8 @@ class AzureFoundryControlEngine:
                     req.upstream_mode,
                     resolved_up_res,
                     resolved_up_reg,
+                    eff_bridge_url,
+                    req.bind_host,
                 ),
             )
             conn.execute(
@@ -2793,15 +3121,19 @@ class AzureFoundryControlEngine:
             )
 
         channel_sync_res: dict[str, Any] | None = None
-        if req.wire_foundry_channels and not req.dry_run and req.admin_key.strip():
+        if req.wire_foundry_channels and not req.dry_run and effective_admin_key:
             channel_sync_res = self.sync_channels_to_gateway(node_id)
 
         self.db.log_business_event("gateway_node_bootstrapped", entity_id=node_id, detail=f"{req.engine}:{req.upstream_mode}")
-        return {
+        out_res: dict[str, Any] = {
             "node_id": node_id,
             "upstream_mode": req.upstream_mode,
+            "effective_bridge_url": eff_bridge_url,
             "channel_sync": channel_sync_res,
             "synced_foundry_deployments": (channel_sync_res["pushed_models"] if channel_sync_res else (dep_count if req.wire_foundry_channels else 0)),
             "telemetry_collection_mode": "pull_and_webhook" if cb_url else "active_pull_poller",
             **report,
         }
+        if generated_admin_key:
+            out_res["generated_admin_key"] = generated_admin_key
+        return out_res

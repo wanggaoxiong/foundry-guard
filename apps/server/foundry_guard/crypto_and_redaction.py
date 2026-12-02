@@ -3,13 +3,54 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
+import logging
 import os
 import re
 import secrets
 import struct
 from pathlib import Path
+from urllib.parse import urlparse
+
+logger = logging.getLogger("foundry_guard.crypto")
 
 ENC_PREFIX = "enc:v1:"
+_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9._-]+(@[A-Za-z0-9._-]+)?$")
+
+
+def validate_ssh_target(ssh_host: str, ssh_key_path: str | None = None) -> tuple[str, str | None]:
+    """Blocks SSH option injection (e.g. -oProxyCommand=...) and path abuse."""
+    clean_host = (ssh_host or "").strip()
+    if not clean_host or clean_host.startswith("-") or not _SSH_HOST_RE.match(clean_host):
+        raise ValueError(f"非法 SSH 目标格式（已拦截潜在参数注入）：{clean_host}")
+    clean_key: str | None = None
+    if ssh_key_path and ssh_key_path.strip():
+        kp = ssh_key_path.strip()
+        if kp.startswith("-") or "\x00" in kp:
+            raise ValueError("非法 SSH 私钥路径参数")
+        clean_key = kp
+    return clean_host, clean_key
+
+
+def validate_safe_outbound_url(raw_url: str, label: str = "URL") -> str:
+    """Blocks SSRF against cloud instance metadata (169.254.169.254 / link-local) and non-HTTP(S) schemes."""
+    clean = (raw_url or "").strip()
+    if not clean:
+        return ""
+    parsed = urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"{label} 仅允许 http:// 或 https:// 协议")
+    host_low = parsed.hostname.lower()
+    if host_low in ("metadata.google.internal", "100.100.100.200", "169.254.169.254"):
+        raise ValueError(f"安全策略已拦截指向云主机元数据服务 (IMDS) 的 SSRF 地址：{host_low}")
+    try:
+        ip_obj = ipaddress.ip_address(host_low)
+        if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+            raise ValueError(f"安全策略已拦截链路本地/未指定网段地址：{host_low}")
+    except ValueError as exc:
+        if "安全策略已拦截" in str(exc):
+            raise
+    return clean
 
 _REDACT_PATTERNS = [
     (re.compile(r"(Bearer\s+)[A-Za-z0-9\-_\.~+/]+=*", re.IGNORECASE), r"\1[REDACTED_TOKEN]"),
@@ -117,8 +158,10 @@ class EnvelopeCipher:
             enc_key, mac_key = self._derive_subkeys(nonce)
             expected_mac = hmac.new(mac_key, b"v1" + nonce + ct, hashlib.sha256).digest()
             if not hmac.compare_digest(mac, expected_mac):
+                logger.warning("EnvelopeCipher HMAC verification failed (check if .master.key or FG_MASTER_KEY changed)")
                 return ""
             pt = self._xor_keystream(ct, enc_key, nonce)
             return pt.decode("utf-8")
-        except Exception:
+        except Exception as exc:
+            logger.warning("EnvelopeCipher decrypt failed: %s", exc.__class__.__name__)
             return ""

@@ -27,6 +27,8 @@ type LedgerDim = "stream" | "keys" | "models" | "time" | "org" | "copilot";
 
 export const UnifiedLedgerHubView: React.FC<{
   principals: Principal[];
+  scopeKey?: string;
+  availableRegions?: string[];
   availableSubscriptions?: Array<{ subscription_id: string; subscription_name: string }>;
   initialDim?: LedgerDim;
   viewScope?: "foundry" | "copilot";
@@ -34,6 +36,8 @@ export const UnifiedLedgerHubView: React.FC<{
   onRefreshGlobal: () => Promise<void>;
 }> = ({
   principals,
+  scopeKey = "all",
+  availableRegions = [],
   availableSubscriptions = [],
   initialDim,
   viewScope = "foundry",
@@ -77,13 +81,20 @@ export const UnifiedLedgerHubView: React.FC<{
   const [ghSeatsOverride, setGhSeatsOverride] = useState(0);
   const [ghAcrSubId, setGhAcrSubId] = useState("");
 
-  const loadAnalytics = useCallback(async () => {
+  const buildAnalyticsQuery = useCallback(() => {
     const sp = new URLSearchParams({
       window_hours: String(windowHours),
       include_simulated: String(includeSimulated),
+      utc_offset_minutes: String(-new Date().getTimezoneOffset()),
     });
     if (filterRegion) sp.set("region", filterRegion);
-    const res = await apiFetch<UnifiedLedgerAnalytics>(`/api/v1/ledger/analytics?${sp.toString()}`);
+    if (scopeKey.startsWith("acct:")) sp.set("account_id", scopeKey.slice(5));
+    if (scopeKey.startsWith("sub:")) sp.set("subscription_id", scopeKey.slice(4));
+    return sp.toString();
+  }, [filterRegion, includeSimulated, scopeKey, windowHours]);
+
+  const loadAnalytics = useCallback(async () => {
+    const res = await apiFetch<UnifiedLedgerAnalytics>(`/api/v1/ledger/analytics?${buildAnalyticsQuery()}`);
     setData(res);
     const cfg = res.github_copilot?.config || {};
     setGhEnabled(Boolean(res.github_copilot?.enabled));
@@ -94,11 +105,15 @@ export const UnifiedLedgerHubView: React.FC<{
     setGhPlan((cfg.plan_tier as "business" | "enterprise") || "enterprise");
     setGhSeatsOverride(Number(cfg.assigned_seats_override || 0));
     setGhAcrSubId(String(cfg.azure_acr_subscription_id || ""));
-  }, [filterRegion, includeSimulated, windowHours]);
+  }, [buildAnalyticsQuery]);
 
   useEffect(() => {
     void loadAnalytics();
   }, [loadAnalytics]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [scopeKey, windowHours, filterRegion, includeSimulated, filterChannel, onlyLongContext]);
 
   const cleanupSimulatedDrills = async () => {
     await apiFetch("/api/v1/ledger/cleanup-simulated", { method: "POST" });
@@ -113,39 +128,13 @@ export const UnifiedLedgerHubView: React.FC<{
     await onRefreshGlobal();
   };
 
-  const exportCsv = () => {
-    if (!data) return;
-    const headers = [
-      "Timestamp",
-      "Channel",
-      "Identity_or_Resource",
-      "Region",
-      "Model",
-      "Calls",
-      "Uncached_Input_Tokens",
-      "Cache_Read_Tokens",
-      "Cache_Write_Tokens",
-      "Output_Tokens",
-      "Cost_USD",
-      "Cache_Savings_USD",
-    ];
-    const lines = data.unified_stream.map((r) =>
-      [
-        r.timestamp,
-        r.channel,
-        `"${r.actor_label}"`,
-        r.region,
-        r.model_name,
-        r.calls,
-        r.uncached_input_tokens,
-        r.cache_read_tokens,
-        r.cache_write_tokens,
-        r.output_tokens,
-        r.cost_usd,
-        r.cache_savings_usd,
-      ].join(",")
-    );
-    const blob = new Blob([[headers.join(","), ...lines].join("\n")], { type: "text/csv;charset=utf-8;" });
+  const exportCsv = async () => {
+    const tok = window.sessionStorage.getItem("fg_console_session") || "";
+    const resp = await fetch(`/api/v1/ledger/export.csv?${buildAnalyticsQuery()}`, {
+      headers: tok ? { "X-FG-Session": tok } : {},
+    });
+    if (!resp.ok) return;
+    const blob = await resp.blob();
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -369,15 +358,28 @@ export const UnifiedLedgerHubView: React.FC<{
             className="rounded-full border border-black/10 bg-[#F5F5F7] px-3 py-1 text-[11px]"
           >
             <option value="">全部区域</option>
-            <option value="eastus">eastus</option>
-            <option value="eastus2">eastus2</option>
-            <option value="swedencentral">swedencentral</option>
-            <option value="westus3">westus3</option>
+            {Array.from(
+              new Set([
+                "eastus",
+                "eastus2",
+                "swedencentral",
+                "westus3",
+                ...availableRegions,
+                ...(data?.unified_stream || []).map((r) => r.region),
+              ])
+            )
+              .filter(Boolean)
+              .sort()
+              .map((reg) => (
+                <option key={reg} value={reg}>
+                  {reg}
+                </option>
+              ))}
           </select>
 
           <button
             type="button"
-            onClick={exportCsv}
+            onClick={() => void exportCsv()}
             className="inline-flex items-center gap-1 rounded-full border border-black/12 bg-white px-3 py-1 text-[11px] font-medium text-[#1D1D1F] hover:bg-[#F5F5F7]"
           >
             <Download className="h-3 w-3" /> 导出 CSV

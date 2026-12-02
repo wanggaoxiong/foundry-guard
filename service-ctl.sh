@@ -13,6 +13,7 @@ DATA_DIR="${REPO_DIR}/.foundry-guard-data"
 LOG_DIR="${DATA_DIR}/logs"
 LOG_FILE="${LOG_DIR}/server.log"
 PID_FILE="${DATA_DIR}/server.pid"
+ENV_FILE="${DATA_DIR}/foundry-guard.env"
 
 ACTION="${1:-status}"
 shift || true
@@ -63,6 +64,64 @@ EOF
 done
 
 mkdir -p "$DATA_DIR" "$LOG_DIR"
+chmod 700 "$DATA_DIR" 2>/dev/null || true
+
+gen_rand_token() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 12
+  else
+    date +%s%N | shasum -a 256 | cut -c1-24
+  fi
+}
+
+ensure_runtime_env_file() {
+  if [[ -f "$ENV_FILE" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "$ENV_FILE"
+    set +a
+  fi
+
+  local updated="false"
+  if [[ "$HOST" != "127.0.0.1" && "$HOST" != "localhost" && "$HOST" != "::1" ]]; then
+    if [[ -z "${FG_ADMIN_PASSCODE:-}" && -z "${FG_ADMIN_TOKEN:-}" ]]; then
+      FG_ADMIN_PASSCODE="fgadm-$(gen_rand_token)"
+      export FG_ADMIN_PASSCODE
+      updated="true"
+      echo "========================================================================"
+      echo "[foundry-guard] Generated initial Console Admin Passcode for ${HOST}:${PORT}:"
+      echo "  FG_ADMIN_PASSCODE=${FG_ADMIN_PASSCODE}"
+      echo "  (Saved securely with mode 0600 in ${ENV_FILE})"
+      echo "========================================================================"
+    fi
+    if [[ -z "${FG_WEBHOOK_SECRET:-}" ]]; then
+      FG_WEBHOOK_SECRET="fgwh-$(gen_rand_token)"
+      export FG_WEBHOOK_SECRET
+      updated="true"
+    fi
+  fi
+
+  if [[ "$updated" == "true" || ! -f "$ENV_FILE" ]]; then
+    cat > "$ENV_FILE" <<EOF
+FG_HOST=${HOST}
+FG_PORT=${PORT}
+FG_ADMIN_PASSCODE=${FG_ADMIN_PASSCODE:-}
+FG_WEBHOOK_SECRET=${FG_WEBHOOK_SECRET:-}
+FG_TRUSTED_PROXIES=${FG_TRUSTED_PROXIES:-127.0.0.1/32,::1/128,172.16.0.0/12}
+EOF
+    chmod 600 "$ENV_FILE" 2>/dev/null || true
+  fi
+}
+
+find_listening_pid() {
+  local p=""
+  if command -v lsof >/dev/null 2>&1; then
+    p="$(lsof -tiTCP:"${PORT}" -sTCP:LISTEN 2>/dev/null | head -n 1 || true)"
+  elif command -v ss >/dev/null 2>&1; then
+    p="$(ss -tlnp "sport = :${PORT}" 2>/dev/null | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -n 1 || true)"
+  fi
+  printf '%s' "$p"
+}
 
 rotate_logs_if_needed() {
   if [[ -f "$LOG_FILE" ]]; then
@@ -92,6 +151,11 @@ ensure_built() {
     echo "[foundry-guard] Installing Foundry Guard server in .venv..."
     "${REPO_DIR}/.venv/bin/pip" install --quiet --no-build-isolation -e "${REPO_DIR}/apps/server[dev]" || \
       "${REPO_DIR}/.venv/bin/pip" install --quiet -e "${REPO_DIR}/apps/server[dev]"
+  fi
+  if [[ "$(id -u)" -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+    local su_grp
+    su_grp="$(id -gn "${SUDO_USER}" 2>/dev/null || echo "${SUDO_USER}")"
+    chown -R "${SUDO_USER}:${su_grp}" "$DATA_DIR" "${REPO_DIR}/.venv" "${REPO_DIR}/apps/web/dist" "${REPO_DIR}/apps/web/node_modules" "${REPO_DIR}/apps/server/foundry_guard.egg-info" 2>/dev/null || true
   fi
 }
 
@@ -128,9 +192,9 @@ is_pid_running() {
 }
 
 check_port_conflict() {
-  if command -v lsof >/dev/null 2>&1; then
-    local port_pid
-    port_pid="$(lsof -tiTCP:"${PORT}" -sTCP:LISTEN 2>/dev/null | head -n 1 || true)"
+  local port_pid
+  port_pid="$(find_listening_pid)"
+  if [[ -n "$port_pid" ]]; then
     local managed_pid=""
     managed_pid="$(is_pid_running || true)"
     if [[ -n "$port_pid" && "$port_pid" != "$managed_pid" ]]; then
@@ -149,6 +213,7 @@ check_port_conflict() {
 
 start_detached_pid() {
   ensure_built
+  ensure_runtime_env_file
   rotate_logs_if_needed
   local existing_pid
   if existing_pid="$(is_pid_running)"; then
@@ -162,6 +227,9 @@ start_detached_pid() {
     FG_DB_PATH="${DATA_DIR}/foundry_guard_live.db" \
     FG_HOST="${HOST}" \
     FG_PORT="${PORT}" \
+    FG_ADMIN_PASSCODE="${FG_ADMIN_PASSCODE:-}" \
+    FG_WEBHOOK_SECRET="${FG_WEBHOOK_SECRET:-}" \
+    FG_TRUSTED_PROXIES="${FG_TRUSTED_PROXIES:-127.0.0.1/32,::1/128,172.16.0.0/12}" \
     FG_SUPERVISOR_MODE="background_daemon" \
     "${REPO_DIR}/.venv/bin/uvicorn" foundry_guard.main:app --host "${HOST}" --port "${PORT}" \
     >> "${LOG_FILE}" 2>&1 &
@@ -197,6 +265,7 @@ stop_detached_pid() {
 case "$ACTION" in
   install)
     ensure_built
+    ensure_runtime_env_file
     rotate_logs_if_needed
     if [[ "$OS_KERNEL" == "Darwin" ]]; then
       stop_detached_pid >/dev/null 2>&1 || true
@@ -229,6 +298,10 @@ case "$ACTION" in
     <string>${HOST}</string>
     <key>FG_PORT</key>
     <string>${PORT}</string>
+    <key>FG_ADMIN_PASSCODE</key>
+    <string>${FG_ADMIN_PASSCODE:-}</string>
+    <key>FG_WEBHOOK_SECRET</key>
+    <string>${FG_WEBHOOK_SECRET:-}</string>
     <key>FG_SUPERVISOR_MODE</key>
     <string>macos_launchd_service</string>
   </dict>
@@ -252,6 +325,17 @@ EOF
       echo "[foundry-guard] Logs:  ${LOG_FILE}"
     elif [[ "$OS_KERNEL" == "Linux" ]] && command -v systemctl >/dev/null 2>&1; then
       stop_detached_pid >/dev/null 2>&1 || true
+      RUN_USER="${SUDO_USER:-$(id -un)}"
+      RUN_HOME="$(getent passwd "$RUN_USER" 2>/dev/null | cut -d: -f6 || eval echo "~${RUN_USER}")"
+      if [[ -f "$LINUX_SYS_UNIT" ]]; then
+        SYSTEM_WIDE="true"
+      fi
+      USER_LINE=""
+      if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then
+        SU_GRP="$(id -gn "$RUN_USER" 2>/dev/null || echo "$RUN_USER")"
+        chown -R "${RUN_USER}:${SU_GRP}" "$DATA_DIR" 2>/dev/null || sudo chown -R "${RUN_USER}:${SU_GRP}" "$DATA_DIR" 2>/dev/null || true
+        USER_LINE="User=${RUN_USER}"
+      fi
       UNIT_CONTENT="[Unit]
 Description=Foundry Guard Control Plane & Governed AI Proxy
 After=network-online.target
@@ -259,12 +343,15 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+${USER_LINE}
 WorkingDirectory=${REPO_DIR}
+Environment=\"HOME=${RUN_HOME}\"
 Environment=\"PATH=/usr/local/bin:/usr/bin:/bin\"
 Environment=\"FG_DB_PATH=${DATA_DIR}/foundry_guard_live.db\"
 Environment=\"FG_HOST=${HOST}\"
 Environment=\"FG_PORT=${PORT}\"
 Environment=\"FG_SUPERVISOR_MODE=linux_systemd_service\"
+EnvironmentFile=-${ENV_FILE}
 ExecStart=${REPO_DIR}/.venv/bin/uvicorn foundry_guard.main:app --host ${HOST} --port ${PORT}
 Restart=always
 RestartSec=3
@@ -275,17 +362,24 @@ StandardError=append:${LOG_FILE}
 WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo multi-user.target; else echo default.target; fi)
 "
       if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then
+        systemctl --user disable --now foundry-guard.service >/dev/null 2>&1 || true
         printf '%s' "$UNIT_CONTENT" | sudo tee "$LINUX_SYS_UNIT" >/dev/null
         sudo systemctl daemon-reload
         sudo systemctl enable --now foundry-guard.service
-        echo "[foundry-guard] Installed & started system-wide Linux systemd service -> http://${HOST}:${PORT}"
-      else
+        sudo systemctl restart foundry-guard.service
+        wait_for_health "$HOST" || true
+        echo "[foundry-guard] Installed & started system-wide Linux systemd service (User=${RUN_USER}) -> http://${HOST}:${PORT}"
+      elif systemctl --user daemon-reload >/dev/null 2>&1; then
         mkdir -p "$(dirname "$LINUX_USER_UNIT")"
         printf '%s' "$UNIT_CONTENT" > "$LINUX_USER_UNIT"
         systemctl --user daemon-reload
         systemctl --user enable --now foundry-guard.service
+        systemctl --user restart foundry-guard.service
         command -v loginctl >/dev/null 2>&1 && loginctl enable-linger "$(whoami)" >/dev/null 2>&1 || true
+        wait_for_health "$HOST" || true
         echo "[foundry-guard] Installed & started user-level Linux systemd service -> http://${HOST}:${PORT}"
+      else
+        start_detached_pid
       fi
     else
       start_detached_pid
@@ -369,7 +463,10 @@ WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo mult
     QUARANTINE_SHAS="${DATA_DIR}/quarantine-shas.txt"
     touch "$QUARANTINE_SHAS"
     PREV_SHA="$(git -C "$REPO_DIR" rev-parse HEAD)"
-    echo "[foundry-guard] Recording rollback checkpoint SHA ${PREV_SHA} & atomic SQLite backup..."
+    echo "[foundry-guard] Recording rollback checkpoint SHA ${PREV_SHA} & atomic SQLite + Vault Key backup..."
+    if [[ -f "${DATA_DIR}/.master.key" ]]; then
+      cp -p "${DATA_DIR}/.master.key" "${DATA_DIR}/.master.key.pre-upgrade" || true
+    fi
     if [[ -f "${DATA_DIR}/foundry_guard_live.db" ]] && [[ -x "${REPO_DIR}/.venv/bin/python" ]]; then
       "${REPO_DIR}/.venv/bin/python" -c "import sqlite3; s=sqlite3.connect('${DATA_DIR}/foundry_guard_live.db'); d=sqlite3.connect('${DATA_DIR}/foundry_guard_live.db.pre-upgrade'); s.backup(d); d.close(); s.close()" || true
     fi
@@ -384,10 +481,17 @@ WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo mult
     if ! ensure_built || ! "$0" restart --host "$HOST" --port "$PORT"; then
       echo "[foundry-guard] CRITICAL: Upgrade to ${NEW_SHA} failed build or 3-point health probe! Auto-rolling back to ${PREV_SHA}..." >&2
       [[ "$NEW_SHA" != "$PREV_SHA" ]] && echo "$NEW_SHA" >> "$QUARANTINE_SHAS"
+      "$0" stop --host "$HOST" --port "$PORT" >/dev/null 2>&1 || true
       git -C "$REPO_DIR" reset --hard "$PREV_SHA"
-      [[ -f "${DATA_DIR}/foundry_guard_live.db.pre-upgrade" ]] && cp -p "${DATA_DIR}/foundry_guard_live.db.pre-upgrade" "${DATA_DIR}/foundry_guard_live.db" || true
+      if [[ -f "${DATA_DIR}/foundry_guard_live.db.pre-upgrade" ]]; then
+        rm -f "${DATA_DIR}/foundry_guard_live.db-wal" "${DATA_DIR}/foundry_guard_live.db-shm"
+        cp -p "${DATA_DIR}/foundry_guard_live.db.pre-upgrade" "${DATA_DIR}/foundry_guard_live.db" || true
+      fi
+      if [[ -f "${DATA_DIR}/.master.key.pre-upgrade" ]]; then
+        cp -p "${DATA_DIR}/.master.key.pre-upgrade" "${DATA_DIR}/.master.key" || true
+      fi
       ensure_built
-      "$0" restart --host "$HOST" --port "$PORT"
+      "$0" start --host "$HOST" --port "$PORT" --force
       echo "[foundry-guard] Auto-rollback to healthy ${PREV_SHA} succeeded." >&2
       exit 1
     fi

@@ -131,22 +131,26 @@ export const CapabilityCompassStrip: React.FC<{
 export const LiveTopologyDiagram: React.FC<{
   pulse?: PulseSummary;
   windowHours: number;
+  scopeKey?: string;
   activePathFilter: PathFilter;
   onSelectPath: (pf: PathFilter) => void;
   onNavigateTab: (tab: TabId) => void;
-}> = ({ pulse, windowHours, activePathFilter, onSelectPath, onNavigateTab }) => {
+}> = ({ pulse, windowHours, scopeKey = "all", activePathFilter, onSelectPath, onNavigateTab }) => {
   const [topo, setTopo] = useState<LiveTopologyData | null>(null);
   const [expandedDiagram, setExpandedDiagram] = useState<boolean>(true);
   const [showFoldedClassic, setShowFoldedClassic] = useState<boolean>(false);
   const [selectedInfo, setSelectedInfo] = useState<{ title: string; body: string; actionTab?: TabId } | null>(null);
 
-  const liveRefreshSig = `${windowHours}:${pulse?.window_24h.total_requests ?? 0}:${pulse?.window_24h.total_tokens ?? 0}:${pulse?.cache_meta?.last_synced_at ?? ""}`;
+  const liveRefreshSig = `${windowHours}:${scopeKey}:${pulse?.window_24h.total_requests ?? 0}:${pulse?.window_24h.total_tokens ?? 0}:${pulse?.cache_meta?.last_synced_at ?? ""}`;
 
   useEffect(() => {
-    void apiFetch<LiveTopologyData>(`/api/v1/topology/live?window_hours=${windowHours}`)
+    const sp = new URLSearchParams({ window_hours: String(windowHours) });
+    if (scopeKey.startsWith("acct:")) sp.set("account_id", scopeKey.slice(5));
+    if (scopeKey.startsWith("sub:")) sp.set("subscription_id", scopeKey.slice(4));
+    void apiFetch<LiveTopologyData>(`/api/v1/topology/live?${sp.toString()}`)
       .then(setTopo)
       .catch(() => null);
-  }, [windowHours, liveRefreshSig]);
+  }, [windowHours, scopeKey, liveRefreshSig]);
 
   if (!topo) return null;
 

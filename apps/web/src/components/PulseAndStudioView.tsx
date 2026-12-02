@@ -36,6 +36,7 @@ export const PulseView: React.FC<{
   pulse: PulseSummary;
   pathFilter: PathFilter;
   windowHours: TimeWindowHours;
+  scopeKey?: string;
   gatewaysCount?: number;
   isRevalidating?: boolean;
   onChangePathFilter: (pf: PathFilter) => void;
@@ -47,6 +48,7 @@ export const PulseView: React.FC<{
   pulse,
   pathFilter,
   windowHours,
+  scopeKey = "all",
   isRevalidating = false,
   onChangePathFilter,
   onChangeWindowHours,
@@ -333,6 +335,7 @@ export const PulseView: React.FC<{
           <LiveTopologyDiagram
             pulse={pulse}
             windowHours={windowHours}
+            scopeKey={scopeKey}
             activePathFilter={pathFilter}
             onSelectPath={onChangePathFilter}
             onNavigateTab={onNavigateTab}

@@ -200,7 +200,7 @@ class LocalRadarAndConfigVault:
 
     def _probe_process_listening_ports(self) -> list[tuple[int, str, str, str]]:
         found: list[tuple[int, str, str, str]] = []
-        if not shutil.which("lsof") and platform.system() != "Linux":
+        if not shutil.which("lsof") and not shutil.which("ss"):
             return found
         try:
             if shutil.which("lsof"):
@@ -227,6 +227,33 @@ class LocalRadarAndConfigVault:
                             label = "Microsoft Foundry Local (Dynamic Port)" if "foundry" in cmd_name else f"Local {cmd_name}"
                             if not any(x[0] == p_num for x in found):
                                 found.append((p_num, cmd_name, label, bind_addr))
+            elif shutil.which("ss"):
+                proc = subprocess.run(
+                    ["ss", "-tlnp"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.5,
+                    check=False,
+                )
+                for line in proc.stdout.splitlines()[1:]:
+                    low_line = line.lower()
+                    if not any(k in low_line for k in ("foundry", "ollama", "vllm", "litellm", "new-api", "llama")):
+                        continue
+                    parts = line.split()
+                    if len(parts) < 4:
+                        continue
+                    addr_port = parts[3]
+                    m = re.search(r"([^\s:]+):(\d+)$", addr_port)
+                    pm = re.search(r'users:\(\("([^"]+)"', low_line)
+                    if m:
+                        bind_addr, p_str = m.group(1), m.group(2)
+                        p_num = int(p_str)
+                        if p_num == 8787:
+                            continue
+                        cmd_name = pm.group(1) if pm else "local-ai"
+                        label = "Microsoft Foundry Local (Dynamic Port)" if "foundry" in cmd_name else f"Local {cmd_name}"
+                        if not any(x[0] == p_num for x in found):
+                            found.append((p_num, cmd_name, label, bind_addr))
         except Exception:
             pass
         return found

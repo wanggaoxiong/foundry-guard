@@ -1,3 +1,3 @@
 """Foundry Guard Control Plane & Data Plane Governance Server."""
 
-__version__ = "5.0.2"
+__version__ = "5.1.0"

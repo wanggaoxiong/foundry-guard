@@ -588,7 +588,8 @@ class TelemetryEngine:
         dep_default_res = {d["deployment_name"]: (d["resource_name"], d["region"]) for d in dep_rows_all}
 
         # Filter by Account / Subscription scope & normalize external gateway upstream resource mapping
-        ledger_rows: list[dict[str, Any]] = []
+        raw_normalized: list[dict[str, Any]] = []
+        ext_bridge_credits: dict[tuple[str, str], int] = {}
         for r in raw_ledger:
             r = dict(r)
             if str(r["resource_name"]).startswith("newapi:"):
@@ -600,11 +601,31 @@ class TelemetryEngine:
                         r["region"] = gn["upstream_region"]
                 elif r["deployment_name"] in dep_default_res:
                     r["resource_name"], r["region"] = dep_default_res[r["deployment_name"]]
+            elif r["client_tool"] == "litellm-proxy" and r["resource_name"] not in res_by_name and r["deployment_name"] in dep_default_res:
+                r["resource_name"], r["region"] = dep_default_res[r["deployment_name"]]
             elif r["resource_name"] == "litellm-external" and r["deployment_name"] in dep_default_res:
                 r["resource_name"], r["region"] = dep_default_res[r["deployment_name"]]
 
             if scoped and r["resource_name"] not in res_by_name:
                 continue
+            if (
+                r["client_tool"] in ("litellm-proxy", "newapi-gateway")
+                and not str(r["principal_email"]).endswith("@gateway-bridge.local")
+                and int(r["status_code"]) < 400
+            ):
+                bk = (str(r["model_name"]), str(r["timestamp"])[:13])
+                ext_bridge_credits[bk] = ext_bridge_credits.get(bk, 0) + 1
+            raw_normalized.append(r)
+
+        # Eliminate 200% Double-Counting when LiteLLM/NewAPI routes via `:8787/v1` (`@gateway-bridge.local`):
+        # once the external gateway's end-user log is ingested, suppress the matching internal `@gateway-bridge.local` hop!
+        ledger_rows: list[dict[str, Any]] = []
+        for r in raw_normalized:
+            if str(r["principal_email"]).endswith("@gateway-bridge.local") and int(r["status_code"]) < 400:
+                bk = (str(r["model_name"]), str(r["timestamp"])[:13])
+                if ext_bridge_credits.get(bk, 0) > 0:
+                    ext_bridge_credits[bk] -= 1
+                    continue
             resolved_sku = dep_sku_map.get((r["resource_name"], r["deployment_name"]), "GlobalStandard")
             if int(r["status_code"]) < 400:
                 c_live = self.calculate_cost(

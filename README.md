@@ -1,6 +1,6 @@
 # Foundry Guard
 
-**Apple × Figma 极简风格 · 事务级云端鉴权自动改造与失败无损回滚、Foundry vs 经典 OpenAI 智能分流、Evaluate 分轨沙盘与四维时序精算平台 (v5.0.2)**
+**Apple × Figma 极简风格 · Ubuntu/Azure VM 一键托管身份部署、多 Azure 账号防串流治理、LiteLLM/NewAPI 幂等网关舱与四维精算平台 (v5.1.0)**
 
 Foundry Guard 为企业安全、可观测、零摩擦地使用 **Microsoft Azure Foundry**（并支持可选协同纳管企业 **GitHub Copilot Business/Enterprise 席位与超额 Azure ACR 账单**）提供一站式闭环控制舱，彻底解决 API Key 共享泄露、Token 被盗刷、跨 Region 盲试配额失败、瀑布流界面难理解、以及多网关/Codex 终端配置割裂等痛点。
 
@@ -61,7 +61,25 @@ chmod +x ./start-mac.sh ./service-ctl.sh
 
 浏览器打开 `http://127.0.0.1:8787` 即可体验完整控制台与顶部语音指令舱（快捷键 `⌘K`）。
 
-### 方式二：手动分步启动
+### 方式二：Ubuntu 22.04 / 24.04 LTS & Azure Linux VM 一键生产部署（推荐实测）
+
+针对干净的 Ubuntu / Debian 云主机，内置了全自动幂等安装器（自动补齐 `python3-venv`、按需安装 `Docker Compose v2`、生成 `0600` 管理员口令并以非 root 用户注册 `systemd` 常驻自愈服务）：
+
+```bash
+git clone https://github.com/wanggaoxiong/foundry-guard.git
+cd foundry-guard
+
+# 一键部署 Foundry Guard 常驻服务 + Docker 引擎（便于同机一键拉起 LiteLLM / NewAPI）
+./deploy/install-ubuntu.sh --host 0.0.0.0 --port 8787 --with-docker
+
+# 查看自动生成的控制台安全登录口令（FG_ADMIN_PASSCODE）
+cat .foundry-guard-data/foundry-guard.env
+```
+
+- **Azure VM 免密最佳实践**：在 Azure Portal 为该 VM 开启 **System-Assigned Managed Identity（系统分配的托管标识）**，授予目标订阅或 Foundry 资源的 `Reader` + `Cognitive Services OpenAI User` 角色；进入控制台 **「云账号、订阅与语音」→ 选择「VM 托管身份」**，无需安装 `az` CLI、无需保存任何密钥即可免密纳管。
+- **多 Azure 账号并存隔离**：在 **「云账号、订阅与语音 → 多租户连接池」** 可同时挂载公司内部租户、客户测试租户或世纪互联账号（支持 `Service Principal`、独立 `AZURE_CONFIG_DIR` 沙箱或 `Managed Identity`）；在 **「权限与密钥轮换 → 第 2 层子密钥」** 点击 `锁此资源` 可将员工/客户子密钥物理隔离在指定 Azure 账号资源内，严防跨租户串账。
+
+### 方式三：手动分步启动
 
 ```bash
 # 1. 构建前端极简控制台

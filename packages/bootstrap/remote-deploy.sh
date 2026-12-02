@@ -32,8 +32,22 @@ if [[ -z "$TARGET_HOST" ]]; then
   exit 1
 fi
 
-SSH_OPTS=(-p "$SSH_PORT" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10)
+if [[ ! "$TARGET_HOST" =~ ^[A-Za-z0-9._-]+(@[A-Za-z0-9._-]+)?$ ]] || [[ "$TARGET_HOST" == -* ]]; then
+  echo "Invalid --host format (refusing potential SSH option injection): $TARGET_HOST" >&2
+  exit 1
+fi
+
+if [[ ! "$SSH_PORT" =~ ^[0-9]+$ ]]; then
+  echo "Invalid --ssh-port: $SSH_PORT" >&2
+  exit 1
+fi
+
+SSH_OPTS=(-p "$SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10)
 if [[ -n "$SSH_KEY" ]]; then
+  if [[ "$SSH_KEY" == -* ]]; then
+    echo "Invalid --ssh-key path" >&2
+    exit 1
+  fi
   SSH_OPTS+=(-i "$SSH_KEY")
 fi
 
@@ -46,5 +60,6 @@ done
 {
   printf 'export FG_BOOTSTRAP_ADMIN_KEY=%q\n' "${FG_BOOTSTRAP_ADMIN_KEY:-}"
   printf 'export FG_BOOTSTRAP_AZURE_API_KEY=%q\n' "${FG_BOOTSTRAP_AZURE_API_KEY:-}"
+  printf 'export FG_BOOTSTRAP_AD_TOKEN=%q\n' "${FG_BOOTSTRAP_AD_TOKEN:-}"
   cat "${SCRIPT_DIR}/bootstrap-gateway.sh"
-} | ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "bash -s --${SAFE_ARGS_STR}"
+} | ssh "${SSH_OPTS[@]}" -- "$TARGET_HOST" "bash -s --${SAFE_ARGS_STR}"

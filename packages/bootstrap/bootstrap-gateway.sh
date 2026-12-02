@@ -9,9 +9,11 @@ ENGINE="litellm"            # litellm | newapi
 MODE="auto"                 # auto | check-only | adopt-only | provision
 PORT=""
 PORT_EXPLICIT="false"
+BIND_HOST="127.0.0.1"       # Default loopback to prevent bypassing UFW on public VMs; pass 0.0.0.0 for LAN/WAN
 INSTALL_DIR="${HOME}/.foundry-guard/gateway"
 AZURE_ENDPOINT=""
 AZURE_API_KEY="${FG_BOOTSTRAP_AZURE_API_KEY:-}"
+AZURE_AD_TOKEN="${FG_BOOTSTRAP_AD_TOKEN:-}"
 AZURE_MODEL="gpt-5.4"
 AZURE_API_VERSION="2025-04-01-preview"
 CALLBACK_URL=""
@@ -19,6 +21,7 @@ ADMIN_KEY="${FG_BOOTSTRAP_ADMIN_KEY:-}"
 IMAGE_REGISTRY=""
 DRY_RUN="false"
 JSON_ONLY="false"
+SKIP_INLINE_CHANNEL="false"
 
 usage() {
   cat <<'EOF'
@@ -53,6 +56,7 @@ while [[ $# -gt 0 ]]; do
     --engine) ENGINE="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
     --port) PORT="$2"; PORT_EXPLICIT="true"; shift 2 ;;
+    --bind-host) BIND_HOST="$2"; shift 2 ;;
     --install-dir) INSTALL_DIR="$2"; shift 2 ;;
     --azure-endpoint) AZURE_ENDPOINT="$2"; shift 2 ;;
     --azure-api-key) AZURE_API_KEY="$2"; shift 2 ;;
@@ -60,6 +64,7 @@ while [[ $# -gt 0 ]]; do
     --callback-url) CALLBACK_URL="$2"; shift 2 ;;
     --admin-key) ADMIN_KEY="$2"; shift 2 ;;
     --image-registry) IMAGE_REGISTRY="${2%/}/"; shift 2 ;;
+    --skip-inline-channel) SKIP_INLINE_CHANNEL="true"; shift ;;
     --dry-run) DRY_RUN="true"; shift ;;
     --json-only) JSON_ONLY="true"; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -100,12 +105,25 @@ fi
 
 DOCKER_AVAILABLE="false"
 DOCKER_RUNNING="false"
+DOCKER_PREFIX=()
 if command -v docker >/dev/null 2>&1; then
   DOCKER_AVAILABLE="true"
   if docker info >/dev/null 2>&1; then
     DOCKER_RUNNING="true"
+    DOCKER_PREFIX=(docker)
+  elif [[ "$OS_FAMILY" == "linux" ]] && sudo -n docker info >/dev/null 2>&1; then
+    DOCKER_RUNNING="true"
+    DOCKER_PREFIX=(sudo -n docker)
   fi
 fi
+
+run_docker() {
+  if [[ "${#DOCKER_PREFIX[@]}" -gt 0 ]]; then
+    "${DOCKER_PREFIX[@]}" "$@"
+  else
+    docker "$@"
+  fi
+}
 
 UV_AVAILABLE="false"
 if command -v uv >/dev/null 2>&1; then
@@ -144,9 +162,9 @@ fi
 # 2b. Check running Docker containers when probing default port
 if [[ "$EXISTING_DETECTED" == "false" && "$PORT_EXPLICIT" == "false" && "$DOCKER_RUNNING" == "true" ]]; then
   if [[ "$ENGINE" == "litellm" ]]; then
-    MATCHED_CONTAINER="$(docker ps --format '{{.Names}}|{{.Image}}' | grep -Ei 'litellm' | head -n 1 || true)"
+    MATCHED_CONTAINER="$(run_docker ps --format '{{.Names}}|{{.Image}}' | grep -Ei 'litellm' | head -n 1 || true)"
   else
-    MATCHED_CONTAINER="$(docker ps --format '{{.Names}}|{{.Image}}' | grep -Ei 'new-api|newapi|one-api' | head -n 1 || true)"
+    MATCHED_CONTAINER="$(run_docker ps --format '{{.Names}}|{{.Image}}' | grep -Ei 'new-api|newapi|one-api' | head -n 1 || true)"
   fi
   if [[ -n "$MATCHED_CONTAINER" ]]; then
     EXISTING_DETECTED="true"
@@ -314,7 +332,7 @@ services:
     image: ${IMAGE_REGISTRY}ghcr.io/berriai/litellm:main-v1.63.11-stable
     restart: unless-stopped
     ports:
-      - "${PORT}:4000"
+      - "$(if [[ "$BIND_HOST" == "0.0.0.0" ]]; then printf '%s:4000' "$PORT"; else printf '%s:%s:4000' "$BIND_HOST" "$PORT"; fi)"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
@@ -322,7 +340,9 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: "6379"
       LITELLM_MASTER_KEY: "${ADMIN_KEY}"
+      FG_BRIDGE_VIRTUAL_KEY: "${AZURE_API_KEY}"
       AZURE_API_KEY: "${AZURE_API_KEY}"
+      AZURE_AD_TOKEN: "${AZURE_AD_TOKEN}"
       WEBHOOK_URL: "${CALLBACK_URL}"
     volumes:
       - ./litellm_config.yaml:/app/config.yaml:ro
@@ -364,7 +384,7 @@ services:
     image: ${IMAGE_REGISTRY}calciumion/new-api:v0.11.4
     restart: unless-stopped
     ports:
-      - "${PORT}:3000"
+      - "$(if [[ "$BIND_HOST" == "0.0.0.0" ]]; then printf '%s:3000' "$PORT"; else printf '%s:%s:3000' "$BIND_HOST" "$PORT"; fi)"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
@@ -409,30 +429,38 @@ if [[ "$DOCKER_RUNNING" != "true" && "$OS_FAMILY" == "linux" ]]; then
   fi
   if command -v apt-get >/dev/null 2>&1; then
     log_step "Step 4/5 Installing Docker Engine on Ubuntu/Debian..."
-    sudo -n apt-get update -qq
-    sudo -n apt-get install -y -qq ca-certificates curl docker.io docker-compose-v2
-    sudo -n systemctl enable --now docker
+    sudo -n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -qq </dev/null
+    sudo -n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq ca-certificates curl docker.io docker-compose-v2 </dev/null
+    sudo -n systemctl enable --now docker </dev/null
+    sudo -n usermod -aG docker "${SUDO_USER:-$(id -un)}" </dev/null 2>/dev/null || true
     DOCKER_RUNNING="true"
   elif command -v dnf >/dev/null 2>&1; then
     log_step "Step 4/5 Installing Docker Engine on CentOS/RHEL/Rocky via dnf..."
-    sudo -n dnf -y install dnf-plugins-core ca-certificates curl
-    sudo -n dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo || true
-    sudo -n dnf -y install docker-ce docker-ce-cli containerd.io docker-compose-plugin
-    sudo -n systemctl enable --now docker
+    sudo -n dnf -y install dnf-plugins-core ca-certificates curl </dev/null
+    sudo -n dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo </dev/null || true
+    sudo -n dnf -y install docker-ce docker-ce-cli containerd.io docker-compose-plugin </dev/null
+    sudo -n systemctl enable --now docker </dev/null
+    sudo -n usermod -aG docker "${SUDO_USER:-$(id -un)}" </dev/null 2>/dev/null || true
     DOCKER_RUNNING="true"
   elif command -v yum >/dev/null 2>&1; then
     log_step "Step 4/5 Installing Docker Engine on CentOS/RHEL via yum..."
-    sudo -n yum install -y yum-utils ca-certificates curl
-    sudo -n yum-config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo || true
-    sudo -n yum install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
-    sudo -n systemctl enable --now docker
+    sudo -n yum install -y yum-utils ca-certificates curl </dev/null
+    sudo -n yum-config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo </dev/null || true
+    sudo -n yum install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin </dev/null
+    sudo -n systemctl enable --now docker </dev/null
+    sudo -n usermod -aG docker "${SUDO_USER:-$(id -un)}" </dev/null 2>/dev/null || true
     DOCKER_RUNNING="true"
+  fi
+  if docker info >/dev/null 2>&1; then
+    DOCKER_PREFIX=(docker)
+  else
+    DOCKER_PREFIX=(sudo -n docker)
   fi
 fi
 
 if [[ "$DOCKER_RUNNING" == "true" ]]; then
   log_step "Step 4/5 Starting ${ENGINE} stack via Docker Compose..."
-  (cd "$INSTALL_DIR" && docker compose up -d)
+  (cd "$INSTALL_DIR" && run_docker compose up -d </dev/null)
   log_step "Step 5/5 Verifying ${ENGINE} readiness on port ${PORT}..."
   HEALTH_PATH="/health/liveliness"
   [[ "$ENGINE" == "newapi" ]] && HEALTH_PATH="/api/status"
@@ -442,7 +470,7 @@ if [[ "$DOCKER_RUNNING" == "true" ]]; then
     fi
     sleep 1
   done
-  if [[ "$ENGINE" == "newapi" && -n "$AZURE_ENDPOINT" && -n "$AZURE_API_KEY" ]]; then
+  if [[ "$SKIP_INLINE_CHANNEL" != "true" && "$ENGINE" == "newapi" && -n "$AZURE_ENDPOINT" && -n "$AZURE_API_KEY" ]]; then
     curl -s -X POST "http://127.0.0.1:${PORT}/api/channel/" \
       -H "Authorization: Bearer ${ADMIN_KEY}" \
       -H "New-Api-User: 1" \

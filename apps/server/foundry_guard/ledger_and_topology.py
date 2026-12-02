@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -77,6 +78,10 @@ class UnifiedLedgerAndTopologyEngine:
         include_simulated: bool = True,
         region_filter: str = "",
         model_filter: str = "",
+        account_id: str | None = None,
+        subscription_id: str | None = None,
+        utc_offset_minutes: int | None = None,
+        stream_limit: int = 200,
         workspace_mode: str = "azure_live",
     ) -> dict[str, Any]:
         win_h = max(1, min(720, int(window_hours)))
@@ -84,11 +89,17 @@ class UnifiedLedgerAndTopologyEngine:
         cutoff_iso = (now_dt - timedelta(hours=win_h)).isoformat()
         utc_today = now_dt.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
         utc_month = now_dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
+        viewer_tz = (
+            timezone(timedelta(minutes=max(-840, min(840, int(utc_offset_minutes)))))
+            if utc_offset_minutes is not None
+            else None
+        )
 
         with self.db.connect() as conn:
             principals = [dict(r) for r in conn.execute("SELECT * FROM principals ORDER BY created_at ASC").fetchall()]
-            resources = {r["name"]: dict(r) for r in conn.execute("SELECT * FROM foundry_resources").fetchall()}
+            all_resources = {r["name"]: dict(r) for r in conn.execute("SELECT * FROM foundry_resources").fetchall()}
             sub_map = {r["subscription_id"]: dict(r) for r in conn.execute("SELECT * FROM subscription_registry").fetchall()}
+            accts_map = {r["id"]: r["alias"] for r in conn.execute("SELECT id, alias FROM cloud_accounts").fetchall()}
             gw_nodes = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM gateway_nodes").fetchall()}
             dep_rows = [dict(r) for r in conn.execute("SELECT * FROM foundry_deployments").fetchall()]
             raw_ledger = [
@@ -132,11 +143,27 @@ class UnifiedLedgerAndTopologyEngine:
                 for r in conn.execute("SELECT bucket_id, service_tier, max_prompt_tokens FROM cloud_direct_bucket_tiers").fetchall()
             }
 
+        scoped = bool(account_id or subscription_id)
+        resources: dict[str, dict[str, Any]] = {}
+        for rn, r_obj in all_resources.items():
+            s_meta = sub_map.get(r_obj["subscription_id"], {})
+            r_acct_id = s_meta.get("account_id", "acct-host-default")
+            if account_id and r_acct_id != account_id:
+                continue
+            if subscription_id and r_obj["subscription_id"] != subscription_id:
+                continue
+            resources[rn] = r_obj
+
         dep_sku_map = {(d["resource_name"], d["deployment_name"]): str(d.get("sku") or "GlobalStandard") for d in dep_rows}
-        dep_res_fallback = {d["deployment_name"]: (d["resource_name"], d["region"]) for d in dep_rows}
+        dep_res_fallback = {
+            d["deployment_name"]: (d["resource_name"], d["region"])
+            for d in dep_rows
+            if (not scoped or d["resource_name"] in resources)
+        }
 
         simulated_count = sum(1 for r in raw_ledger if is_simulated_row(r))
-        filtered_ledger: list[dict[str, Any]] = []
+        pre_ledger: list[dict[str, Any]] = []
+        ext_bridge_credits: dict[tuple[str, str], int] = {}
         for r in raw_ledger:
             is_sim = is_simulated_row(r)
             if not include_simulated and is_sim:
@@ -152,10 +179,30 @@ class UnifiedLedgerAndTopologyEngine:
                         r["region"] = gn["upstream_region"]
                 elif r["deployment_name"] in dep_res_fallback:
                     r["resource_name"], r["region"] = dep_res_fallback[r["deployment_name"]]
+            elif r["client_tool"] == "litellm-proxy" and r["resource_name"] not in all_resources and r["deployment_name"] in dep_res_fallback:
+                r["resource_name"], r["region"] = dep_res_fallback[r["deployment_name"]]
+            if scoped and r["resource_name"] not in resources:
+                continue
             if region_filter and r["region"] != region_filter:
                 continue
             if model_filter and r["model_name"] != model_filter and r["deployment_name"] != model_filter:
                 continue
+            if (
+                r["client_tool"] in ("litellm-proxy", "newapi-gateway")
+                and not str(r["principal_email"]).endswith("@gateway-bridge.local")
+                and int(r["status_code"]) < 400
+            ):
+                bk = (str(r["model_name"]), str(r["timestamp"])[:13])
+                ext_bridge_credits[bk] = ext_bridge_credits.get(bk, 0) + 1
+            pre_ledger.append(r)
+
+        filtered_ledger: list[dict[str, Any]] = []
+        for r in pre_ledger:
+            if str(r["principal_email"]).endswith("@gateway-bridge.local") and int(r["status_code"]) < 400:
+                bk = (str(r["model_name"]), str(r["timestamp"])[:13])
+                if ext_bridge_credits.get(bk, 0) > 0:
+                    ext_bridge_credits[bk] -= 1
+                    continue
 
             sku = dep_sku_map.get((r["resource_name"], r["deployment_name"]), "GlobalStandard")
             if int(r["status_code"]) < 400:
@@ -204,6 +251,8 @@ class UnifiedLedgerAndTopologyEngine:
 
         net_direct: list[dict[str, Any]] = []
         for d in raw_direct:
+            if scoped and d["resource_name"] not in resources:
+                continue
             if region_filter and d["region"] != region_filter:
                 continue
             if model_filter and d["model_name"] != model_filter and d["deployment_name"] != model_filter:
@@ -366,7 +415,8 @@ class UnifiedLedgerAndTopologyEngine:
                 },
             )
             slot["calls"] += row["calls"]
-            dt_call = TelemetryEngine._parse_iso_utc(row["timestamp"]).astimezone()
+            parsed_dt = TelemetryEngine._parse_iso_utc(row["timestamp"])
+            dt_call = parsed_dt.astimezone(viewer_tz) if viewer_tz is not None else parsed_dt.astimezone()
             if dt_call.hour < 8 or dt_call.hour >= 21:
                 slot["off_hours_calls"] += row["calls"]
             slot["uncached_input_tokens"] += row["uncached_input_tokens"]
@@ -383,8 +433,15 @@ class UnifiedLedgerAndTopologyEngine:
 
         by_key_lifecycle: list[dict[str, Any]] = []
         seen_principals: set[str] = set()
+        scoped_res_names = set(resources.keys())
         for p in principals:
             email = p["email"]
+            if email.endswith("@gateway-bridge.local") and email not in window_by_actor:
+                continue
+            if scoped and email not in window_by_actor:
+                p_allowed_res = json.loads(p.get("allowed_resources_json") or '["*"]')
+                if "*" in p_allowed_res or not any(rn in scoped_res_names for rn in p_allowed_res):
+                    continue
             seen_principals.add(email)
             lt = all_time_key_stats.get(email, {})
             ws = window_by_actor.get(email, {})
@@ -581,7 +638,8 @@ class UnifiedLedgerAndTopologyEngine:
         bucket_fmt = "%Y-%m-%d" if win_h > 48 else "%m-%d %H:00"
 
         for row in unified_stream:
-            dt_loc = TelemetryEngine._parse_iso_utc(row["timestamp"]).astimezone()
+            parsed_loc = TelemetryEngine._parse_iso_utc(row["timestamp"])
+            dt_loc = parsed_loc.astimezone(viewer_tz) if viewer_tz is not None else parsed_loc.astimezone()
             is_off = dt_loc.hour < 8 or dt_loc.hour >= 21
             if is_off:
                 off_hours_cost += row["cost_usd"]
@@ -623,10 +681,13 @@ class UnifiedLedgerAndTopologyEngine:
         # --- Dimension 5: Subscription / Resource / Team Chargeback (`by_org_sub`) ---
         org_slots: dict[str, dict[str, Any]] = {}
         for row in unified_stream:
-            res_meta = resources.get(row["resource_name"], {})
+            res_meta = all_resources.get(row["resource_name"], {})
             sub_id = res_meta.get("subscription_id", "")
-            sub_name = sub_map.get(sub_id, {}).get("subscription_name") or (sub_id[:12] if sub_id else "未映射订阅")
-            key_org = f"{sub_name} · {row['resource_name']} ({row['region']})"
+            s_entry = sub_map.get(sub_id, {})
+            sub_name = s_entry.get("subscription_name") or (sub_id[:12] if sub_id else "未映射订阅")
+            acct_alias = accts_map.get(s_entry.get("account_id", ""), "") or s_entry.get("account_alias", "")
+            prefix_lbl = f"{acct_alias[:16]} · {sub_name}" if acct_alias and len(accts_map) > 1 else sub_name
+            key_org = f"{prefix_lbl} · {row['resource_name']} ({row['region']})"
             oslot = org_slots.setdefault(
                 key_org,
                 {
@@ -694,7 +755,7 @@ class UnifiedLedgerAndTopologyEngine:
             "by_model_4d": by_model_4d,
             "by_time_shift": by_time_shift,
             "by_org_sub": by_org_sub,
-            "unified_stream": unified_stream[:200],
+            "unified_stream": unified_stream[: max(1, min(10000, int(stream_limit)))],
             "github_copilot": gh_summary,
         }
 
@@ -712,7 +773,11 @@ class UnifiedLedgerAndTopologyEngine:
             subscription_id=subscription_id,
             window_hours=window_hours,
         )
-        inv = self.azure_ctl.sync_azure_inventory(force_refresh=False)
+        inv = self.azure_ctl.sync_azure_inventory(
+            force_refresh=False,
+            account_id=account_id,
+            subscription_id=subscription_id,
+        )
         gh = self.gh_copilot.get_summary(workspace_mode=workspace_mode)
         win_h = max(1, min(720, int(window_hours)))
         cutoff_iso = (datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=win_h)).isoformat()
@@ -734,21 +799,35 @@ class UnifiedLedgerAndTopologyEngine:
                 r["bucket_id"]: (str(r["service_tier"] or "default"), int(r["max_prompt_tokens"] or 0))
                 for r in conn.execute("SELECT bucket_id, service_tier, max_prompt_tokens FROM cloud_direct_bucket_tiers").fetchall()
             }
-            for lr in conn.execute(
-                "SELECT resource_name, deployment_name, model_name, client_tool, total_tokens, cost_usd, status_code, prompt_preview FROM request_ledger WHERE timestamp >= ?",
-                (cutoff_iso,),
-            ).fetchall():
-                if int(lr["status_code"]) >= 400:
-                    continue
+            raw_topo_ledger = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT principal_email, timestamp, resource_name, deployment_name, model_name, client_tool, total_tokens, cost_usd, status_code, prompt_preview FROM request_ledger WHERE timestamp >= ?",
+                    (cutoff_iso,),
+                ).fetchall()
+                if int(r["status_code"]) < 400
+            ]
+            topo_ext_credits: dict[tuple[str, str], int] = {}
+            for lr in raw_topo_ledger:
+                if lr["client_tool"] in ("litellm-proxy", "newapi-gateway") and not str(lr["principal_email"]).endswith("@gateway-bridge.local"):
+                    bk = (str(lr["model_name"]), str(lr["timestamp"])[:13])
+                    topo_ext_credits[bk] = topo_ext_credits.get(bk, 0) + 1
+
+            for lr in raw_topo_ledger:
+                if str(lr["principal_email"]).endswith("@gateway-bridge.local"):
+                    bk = (str(lr["model_name"]), str(lr["timestamp"])[:13])
+                    if topo_ext_credits.get(bk, 0) > 0:
+                        topo_ext_credits[bk] -= 1
+                        continue
                 r_name = str(lr["resource_name"])
                 if r_name.startswith("newapi:"):
                     nid = r_name.split("newapi:", 1)[1]
                     r_name = gw_map.get(nid, {}).get("upstream_resource_name") or dep_res_map.get(lr["deployment_name"], r_name)
                 elif r_name == "litellm-external":
                     r_name = dep_res_map.get(lr["deployment_name"], r_name)
-                if lr["client_tool"] == "litellm-proxy":
+                if lr["client_tool"] == "litellm-proxy" and not str(lr["principal_email"]).endswith("@gateway-bridge.local"):
                     p_kind = "litellm"
-                elif lr["client_tool"] == "newapi-gateway":
+                elif lr["client_tool"] == "newapi-gateway" and not str(lr["principal_email"]).endswith("@gateway-bridge.local"):
                     p_kind = "newapi"
                 else:
                     p_kind = "builtin"

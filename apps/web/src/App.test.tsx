@@ -93,6 +93,8 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
 
     const settingsView = RAW_TSX_MODULES["./components/LocalAndSettingsView.tsx"] || "";
     expect(settingsView).toContain("唤起本机浏览器登录");
+    expect(settingsView).toContain("managed_identity");
+    expect(settingsView).toContain("pkce_login_cli");
 
     const benchSource = RAW_TSX_MODULES["./components/BenchmarkArenaView.tsx"] || "";
     expect(benchSource).toContain("resolvePresetCachePct");
@@ -109,5 +111,11 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
     expect(accessSource).toContain("经典 Azure OpenAI");
     expect(accessSource).toContain("Microsoft Foundry");
     expect(accessSource).toContain("is_classic_empty_openai");
+    expect(accessSource).toContain("host.docker.internal:8787/v1");
+    expect(accessSource).toContain("togglePrincipalResourceIsolation");
+    expect(accessSource).toContain("generated_admin_key");
+
+    expect(ledgerHub).toContain("/api/v1/ledger/export.csv");
+    expect(ledgerHub).toContain("utc_offset_minutes");
   });
 });

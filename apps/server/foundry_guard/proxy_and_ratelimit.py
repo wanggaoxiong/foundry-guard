@@ -161,11 +161,15 @@ class GovernedInferenceProxy:
     @staticmethod
     def _extract_client_ip(request: Request) -> str:
         peer = request.client.host if request.client else "127.0.0.1"
-        # Only trust X-Forwarded-For when direct peer is loopback/private reverse proxy OR in explicit testclient
-        if peer in ("127.0.0.1", "::1", "testclient") or peer.startswith(("10.", "172.", "192.168.")):
+        trusted_raw = os.environ.get("FG_TRUSTED_PROXIES", "127.0.0.1/32,::1/128,172.16.0.0/12")
+        trusted_cidrs = [c.strip() for c in trusted_raw.split(",") if c.strip()]
+        if peer in ("127.0.0.1", "::1", "testclient") or _ip_permitted(peer, trusted_cidrs):
             xff = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
             if xff:
                 return xff
+            xri = request.headers.get("X-Real-IP", "").strip()
+            if xri:
+                return xri
         return peer
 
     def _is_demo_sandbox_mode(self) -> bool:
@@ -180,11 +184,18 @@ class GovernedInferenceProxy:
             bearer = self.azure_ctl.get_resource_cognitive_token(resource_row)
         if not bearer:
             bearer = self.token_provider()
+        if bearer and int(resource_row.get("disable_local_auth") or 0) == 1:
+            return {"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"}
+        if not int(resource_row.get("disable_local_auth") or 0):
+            if self.azure_ctl is not None and hasattr(self.azure_ctl, "_fetch_resource_static_key"):
+                rk = self.azure_ctl._fetch_resource_static_key(resource_row)
+                if rk:
+                    return {"api-key": rk, "Content-Type": "application/json"}
+            env_key = os.environ.get("AZURE_OPENAI_API_KEY", "").strip()
+            if env_key:
+                return {"api-key": env_key, "Content-Type": "application/json"}
         if bearer:
             return {"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"}
-        env_key = os.environ.get("AZURE_OPENAI_API_KEY", "").strip()
-        if env_key and not int(resource_row.get("disable_local_auth") or 0):
-            return {"api-key": env_key, "Content-Type": "application/json"}
         return None
 
     def _build_upstream_target(self, resource_row: dict[str, Any], deployment_name: str, wire_api: str) -> tuple[str, dict[str, str]] | None:
@@ -219,12 +230,18 @@ class GovernedInferenceProxy:
             )
         allowed_models = json.loads(principal["allowed_models_json"])
         allowed_regions = set(json.loads(principal["allowed_regions_json"]))
+        allowed_resources = json.loads(principal.get("allowed_resources_json") or '["*"]')
         with self.db.connect() as conn:
-            deps = [dict(r) for r in conn.execute("SELECT DISTINCT deployment_name, model_name, region, created_at FROM foundry_deployments").fetchall()]
+            deps = [
+                dict(r)
+                for r in conn.execute("SELECT DISTINCT deployment_name, model_name, resource_name, region, created_at FROM foundry_deployments").fetchall()
+            ]
         visible = []
         seen: set[str] = set()
         for d in deps:
             if allowed_regions and d["region"] not in allowed_regions:
+                continue
+            if "*" not in allowed_resources and d["resource_name"] not in allowed_resources:
                 continue
             if "*" not in allowed_models and d["deployment_name"] not in allowed_models and d["model_name"] not in allowed_models:
                 continue
@@ -236,7 +253,7 @@ class GovernedInferenceProxy:
                     "id": d["deployment_name"],
                     "object": "model",
                     "created": 1760000000,
-                    "owned_by": f"azure-foundry:{d['region']}",
+                    "owned_by": f"azure-foundry:{d['resource_name']}:{d['region']}",
                 }
             )
         return JSONResponse(content={"object": "list", "data": visible})
@@ -251,7 +268,19 @@ class GovernedInferenceProxy:
             body = await request.json()
         except Exception:
             body = {}
-        requested_model = str(body.get("model", "text-embedding-3-small" if wire_api == "embeddings" else "gpt-5.4"))
+        raw_model_field = str(body.get("model", "text-embedding-3-small" if wire_api == "embeddings" else "gpt-5.4")).strip()
+        explicit_resource = request.headers.get("X-Foundry-Resource", "").strip()
+        if raw_model_field.startswith(("openai/", "azure/", "anthropic/")):
+            raw_model_field = raw_model_field.split("/", 1)[1]
+        elif "/" in raw_model_field:
+            cand_prefix, cand_rest = raw_model_field.split("/", 1)
+            with self.db.connect() as conn:
+                has_pref_res = conn.execute("SELECT 1 FROM foundry_resources WHERE name = ?", (cand_prefix,)).fetchone()
+            if has_pref_res:
+                explicit_resource = cand_prefix
+                raw_model_field = cand_rest
+                body["model"] = raw_model_field
+        requested_model = raw_model_field
         is_stream = bool(body.get("stream", False)) and wire_api != "embeddings"
         target_region = request.headers.get("X-Foundry-Region")
 
@@ -334,7 +363,44 @@ class GovernedInferenceProxy:
 
         allowed_models = json.loads(principal["allowed_models_json"])
         allowed_regions = json.loads(principal["allowed_regions_json"])
-        if "*" not in allowed_models and requested_model not in allowed_models:
+        allowed_resources = json.loads(principal.get("allowed_resources_json") or '["*"]')
+
+        if explicit_resource and "*" not in allowed_resources and explicit_resource not in allowed_resources:
+            inv = self.telemetry.record_invocation(
+                principal_email=principal["email"],
+                team=principal["team"],
+                client_ip=client_ip,
+                geo_location=None,
+                user_agent=user_agent,
+                auth_mode=principal["auth_mode"],
+                region=target_region or (allowed_regions[0] if allowed_regions else "eastus2"),
+                resource_name="resource-isolation-guard",
+                deployment_name=requested_model,
+                model_name=requested_model,
+                wire_api=wire_api,
+                status_code=403,
+                ttft_ms=4,
+                latency_ms=7,
+                usage={},
+                prompt_preview=f"[Blocked: Resource {explicit_resource} outside allowed_resources for {principal['email']}]",
+            )
+            self.alerts.evaluate_post_invocation(inv)
+            return JSONResponse(
+                status_code=403,
+                content={"error": {"message": f"Tenant/Resource isolation blocks {principal['email']} from accessing Foundry resource '{explicit_resource}'.", "code": "resource_not_permitted"}},
+            )
+
+        model_permitted = "*" in allowed_models or requested_model in allowed_models
+        if not model_permitted:
+            with self.db.connect() as conn:
+                dep_alias_match = conn.execute(
+                    "SELECT model_name, deployment_name FROM foundry_deployments WHERE deployment_name = ? OR model_name = ? LIMIT 1",
+                    (requested_model, requested_model),
+                ).fetchone()
+            if dep_alias_match and (dep_alias_match["model_name"] in allowed_models or dep_alias_match["deployment_name"] in allowed_models):
+                model_permitted = True
+
+        if not model_permitted:
             inv = self.telemetry.record_invocation(
                 principal_email=principal["email"],
                 team=principal["team"],
@@ -456,40 +522,45 @@ class GovernedInferenceProxy:
                     content={"error": {"message": f"Rate limit exceeded ({rate_meta['reason']}: limit={rate_meta['limit']})", "code": "rate_limit_exceeded"}},
                 )
 
-            # Resolve Candidate Deployments Strictly Within Permitted Regions (GDPR-Safe + Cross-Region Auto-Failover!)
+            # Resolve Candidate Deployments Strictly Within Permitted Regions AND Permitted Resources (Zero Cross-Tenant Bleed!)
             with self.db.connect() as conn:
-                if allowed_regions:
-                    placeholders = ",".join("?" for _ in allowed_regions)
-                    cand_deps = [
-                        dict(r)
-                        for r in conn.execute(
-                            f"SELECT * FROM foundry_deployments WHERE (deployment_name = ? OR model_name = ?) AND region IN ({placeholders}) ORDER BY capacity_tpm_k DESC",
-                            [requested_model, requested_model, *allowed_regions],
-                        ).fetchall()
-                    ]
-                    if not cand_deps:
-                        any_other_reg = conn.execute(
-                            "SELECT region FROM foundry_deployments WHERE deployment_name = ? OR model_name = ? LIMIT 1",
-                            (requested_model, requested_model),
-                        ).fetchone()
-                        if any_other_reg:
-                            return JSONResponse(
-                                status_code=403,
-                                content={
-                                    "error": {
-                                        "message": f"Model '{requested_model}' is only deployed in '{any_other_reg['region']}', outside permitted regions {allowed_regions}.",
-                                        "code": "region_not_permitted",
-                                    }
-                                },
-                            )
-                else:
-                    cand_deps = [
-                        dict(r)
-                        for r in conn.execute(
-                            "SELECT * FROM foundry_deployments WHERE deployment_name = ? OR model_name = ? ORDER BY capacity_tpm_k DESC",
-                            (requested_model, requested_model),
-                        ).fetchall()
-                    ]
+                all_matching_deps = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM foundry_deployments WHERE deployment_name = ? OR model_name = ? ORDER BY capacity_tpm_k DESC",
+                        (requested_model, requested_model),
+                    ).fetchall()
+                ]
+                region_filtered = [
+                    d for d in all_matching_deps if (not allowed_regions or d["region"] in allowed_regions)
+                ]
+                if not region_filtered and all_matching_deps and allowed_regions:
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "error": {
+                                "message": f"Model '{requested_model}' is only deployed in '{all_matching_deps[0]['region']}', outside permitted regions {allowed_regions}.",
+                                "code": "region_not_permitted",
+                            }
+                        },
+                    )
+
+                cand_deps = [
+                    d
+                    for d in region_filtered
+                    if ("*" in allowed_resources or d["resource_name"] in allowed_resources)
+                    and (not explicit_resource or d["resource_name"] == explicit_resource)
+                ]
+                if not cand_deps and region_filtered and "*" not in allowed_resources:
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "error": {
+                                "message": f"Tenant/Resource boundary blocks {principal['email']} from invoking '{requested_model}' on unpermitted Azure resource '{region_filtered[0]['resource_name']}'. Allowed resources: {allowed_resources}",
+                                "code": "resource_not_permitted",
+                            }
+                        },
+                    )
 
                 if target_region and cand_deps:
                     cand_deps.sort(key=lambda d: 0 if d["region"] == target_region else 1)

@@ -8,7 +8,7 @@ SecurityMode = Literal["entra_rbac", "key_vault", "auto_rotation"]
 GatewayEngine = Literal["litellm", "newapi"]
 RiskTier = Literal["L0_READ", "L1_MUTATE", "L2_CRITICAL"]
 WorkspaceMode = Literal["azure_live", "demo_sandbox"]
-AzureAuthMethod = Literal["az_cli", "service_principal", "bearer_token"]
+AzureAuthMethod = Literal["az_cli", "managed_identity", "service_principal", "bearer_token"]
 
 
 class AuthLoginRequest(BaseModel):
@@ -30,6 +30,7 @@ class ConnectionSettingsUpdate(BaseModel):
     brain_deployment: str = ""
     realtime_resource_name: str = ""
     realtime_deployment: str = ""
+    voice_recognition_mode: Literal["local_first", "cloud_hybrid"] = "local_first"
 
 
 class AzCliInstallRequest(BaseModel):
@@ -106,6 +107,7 @@ class PrincipalCreateRequest(BaseModel):
     auth_mode: SecurityMode = "entra_rbac"
     allowed_regions: list[str] = Field(default_factory=lambda: ["eastus", "eastus2", "swedencentral"])
     allowed_models: list[str] = Field(default_factory=lambda: ["gpt-5.4", "gpt-6.2-sol", "gpt-4.1-mini"])
+    allowed_resources: list[str] = Field(default_factory=lambda: ["*"])
     rpm_limit: int = Field(default=60, ge=1, le=50000)
     tpm_limit: int = Field(default=120000, ge=1000, le=100000000)
     daily_budget_usd: float = Field(default=25.0, ge=0.5, le=100000.0)
@@ -116,11 +118,12 @@ class PrincipalCreateRequest(BaseModel):
 class PrincipalPatchRequest(BaseModel):
     allowed_regions: list[str] | None = None
     allowed_models: list[str] | None = None
+    allowed_resources: list[str] | None = None
     allowed_ips: list[str] | None = None
     rpm_limit: int | None = Field(default=None, ge=1, le=50000)
     tpm_limit: int | None = Field(default=None, ge=1000, le=100000000)
     daily_budget_usd: int | float | None = Field(default=None, ge=0.5, le=100000.0)
-    monthly_budget_usd: int | float | None = Field(default=None, ge=1.0, le=1000000.0)
+    monthly_budget_usd: int | float | None = Field(default=None, ge=1.0, le=10000000.0)
     status: Literal["active", "frozen"] | None = None
     auth_mode: SecurityMode | None = None
 
@@ -155,6 +158,7 @@ class GatewayBootstrapRequest(BaseModel):
     engine: GatewayEngine = "litellm"
     mode: Literal["auto", "check-only", "adopt-only", "provision"] = "auto"
     port: int | None = None
+    bind_host: Literal["127.0.0.1", "0.0.0.0"] = "127.0.0.1"
     dry_run: bool = True
     wire_foundry_channels: bool = True
     upstream_mode: Literal["fg_bridge", "azure_direct"] = "fg_bridge"
@@ -249,7 +253,7 @@ class CostSimulationRequest(BaseModel):
 
 
 CloudEnvironment = Literal["AzureCloud", "AzureChinaCloud"]
-AccountAuthType = Literal["host_az_cli", "isolated_az_profile", "service_principal", "bearer_token"]
+AccountAuthType = Literal["host_az_cli", "isolated_az_profile", "managed_identity", "service_principal", "bearer_token"]
 PathFilterType = Literal["all", "direct", "builtin", "litellm", "newapi", "external"]
 
 

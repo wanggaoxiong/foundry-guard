@@ -184,7 +184,30 @@ def create_app(db_path: str | None = None) -> FastAPI:
     require_console_auth = os.environ.get("FG_REQUIRE_CONSOLE_AUTH", "false").lower() == "true" or is_non_loopback
     admin_passcode = (os.environ.get("FG_ADMIN_PASSCODE") or os.environ.get("FG_ADMIN_TOKEN") or "").strip()
     webhook_secret = os.environ.get("FG_WEBHOOK_SECRET", "").strip()
+    if require_console_auth and not admin_passcode and os.environ.get("FG_AUTO_INIT_PASSCODE", "false").lower() == "true":
+        auto_env_file = Path(live_bundle.db.db_path).resolve().parent / "foundry-guard.env"
+        if auto_env_file.is_file():
+            for line in auto_env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("FG_ADMIN_PASSCODE="):
+                    admin_passcode = line.split("=", 1)[1].strip()
+                elif line.startswith("FG_WEBHOOK_SECRET=") and not webhook_secret:
+                    webhook_secret = line.split("=", 1)[1].strip()
+        if not admin_passcode:
+            admin_passcode = f"fgadm-{secrets.token_hex(12)}"
+            webhook_secret = webhook_secret or f"fgwh-{secrets.token_hex(12)}"
+            try:
+                auto_env_file.write_text(
+                    f"FG_ADMIN_PASSCODE={admin_passcode}\nFG_WEBHOOK_SECRET={webhook_secret}\n",
+                    encoding="utf-8",
+                )
+                os.chmod(auto_env_file, 0o600)
+                print(f"[foundry-guard] Auto-initialized FG_ADMIN_PASSCODE={admin_passcode} in {auto_env_file}", flush=True)
+            except OSError:
+                pass
     git_sha = os.environ.get("FG_GIT_SHA", "")[:12]
+
+    login_failures: dict[str, list[float]] = {}
+    login_lock = threading.Lock()
 
     @app.middleware("http")
     async def console_auth_and_trace_middleware(request: Request, call_next: Any) -> Any:
@@ -193,10 +216,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
         path = request.url.path
 
         if path == "/api/v1/telemetry/litellm-webhook":
-            if webhook_secret:
+            enforce_wh = bool(webhook_secret) or (is_non_loopback and os.environ.get("FG_ALLOW_UNAUTH_WEBHOOK", "false").lower() != "true")
+            if enforce_wh:
                 provided_wh = request.headers.get("X-Webhook-Secret", "") or request.headers.get("Authorization", "").replace("Bearer ", "")
-                if not hmac.compare_digest(provided_wh, webhook_secret):
-                    return JSONResponse(status_code=401, content={"detail": "Invalid X-Webhook-Secret"})
+                if not webhook_secret or not hmac.compare_digest(provided_wh, webhook_secret):
+                    return JSONResponse(status_code=401, content={"detail": "Valid X-Webhook-Secret required"})
             resp = await call_next(request)
             resp.headers["X-Trace-Id"] = trace_id
             return resp
@@ -215,8 +239,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 ).fetchone()
             if not sess or str(sess["expires_at"] or "") <= now_iso:
                 return JSONResponse(status_code=401, content={"detail": "Invalid or expired console session", "code": "session_expired"})
-            if request.method in ("POST", "PUT", "PATCH", "DELETE") and sess["role"] != "admin":
-                return JSONResponse(status_code=403, content={"detail": "Admin role required for mutating operations", "code": "forbidden_role"})
+            is_sensitive_get = (
+                path == "/api/v1/codex/profile"
+                and request.query_params.get("preview_only", "false").lower() != "true"
+            )
+            if (request.method in ("POST", "PUT", "PATCH", "DELETE") or is_sensitive_get) and sess["role"] != "admin":
+                return JSONResponse(status_code=403, content={"detail": "Admin role required for mutating or credential-export operations", "code": "forbidden_role"})
 
         resp = await call_next(request)
         resp.headers["X-Trace-Id"] = trace_id
@@ -273,14 +301,26 @@ def create_app(db_path: str | None = None) -> FastAPI:
         }
 
     @app.post("/api/v1/auth/login")
-    def login_console(req: AuthLoginRequest) -> dict[str, Any]:
+    def login_console(req: AuthLoginRequest, request: Request) -> dict[str, Any]:
+        peer_ip = request.client.host if request.client else "127.0.0.1"
+        now_m = time.monotonic()
+        with login_lock:
+            recent_fails = [ts for ts in login_failures.get(peer_ip, []) if now_m - ts < 300.0]
+            login_failures[peer_ip] = recent_fails
+            if len(recent_fails) >= 10:
+                raise HTTPException(status_code=429, detail="登录尝试过于频繁，请 5 分钟后再试。")
+
         if require_console_auth and not admin_passcode:
             raise HTTPException(
                 status_code=503,
                 detail="已启用控制台鉴权保护，但服务端尚未设置 FG_ADMIN_PASSCODE 环境变量，拒绝空口令登录。",
             )
         if admin_passcode and not hmac.compare_digest(req.passcode or "", admin_passcode):
+            with login_lock:
+                login_failures.setdefault(peer_ip, []).append(now_m)
             raise HTTPException(status_code=401, detail="管理员访问口令不正确")
+        with login_lock:
+            login_failures.pop(peer_ip, None)
         raw_session = f"fgs_{secrets.token_hex(16)}"
         exp = (datetime.now(timezone.utc) + timedelta(hours=12)).replace(microsecond=0).isoformat()
         with live_bundle.db.connect() as conn:
@@ -292,6 +332,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 (hash_virtual_key(raw_session), req.email, req.role, utc_now_iso(), exp),
             )
         return {"session_token": raw_session, "email": req.email, "role": req.role, "expires_at": exp}
+
+    @app.post("/api/v1/auth/logout")
+    def logout_console(request: Request) -> dict[str, Any]:
+        tok = request.headers.get("X-FG-Session", "") or request.headers.get("Authorization", "").replace("Bearer ", "")
+        if tok:
+            with live_bundle.db.connect() as conn:
+                conn.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (hash_virtual_key(tok),))
+        return {"status": "logged_out"}
 
     @app.get("/api/v1/settings/connection")
     def get_connection_settings() -> dict[str, Any]:
@@ -731,19 +779,81 @@ def create_app(db_path: str | None = None) -> FastAPI:
             direct_buckets.append({**dr, "uncached_input_tokens": u_in, "cache_write_tokens": 0, **c_calc})
         return {"items": items, "direct_buckets": direct_buckets, "pricing": pricing}
 
+    def _sanitize_csv_cell(val: Any) -> str:
+        s = str(val if val is not None else "").replace('"', '""')
+        if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+            s = f"'{s}"
+        return f'"{s}"'
+
     @app.get("/api/v1/ledger/analytics")
     def get_ledger_five_dim_analytics(
         window_hours: int = Query(default=168, ge=1, le=720),
         include_simulated: bool = True,
         region: str = "",
         model_name: str = "",
+        account_id: str | None = None,
+        subscription_id: str | None = None,
+        utc_offset_minutes: int | None = None,
     ) -> dict[str, Any]:
         return ctx().ledger_hub.get_unified_ledger_analytics(
             window_hours=window_hours,
             include_simulated=include_simulated,
             region_filter=region,
             model_filter=model_name,
+            account_id=account_id,
+            subscription_id=subscription_id,
+            utc_offset_minutes=utc_offset_minutes,
             workspace_mode=active_mode["mode"],
+        )
+
+    @app.get("/api/v1/ledger/export.csv")
+    def export_ledger_csv(
+        window_hours: int = Query(default=168, ge=1, le=720),
+        include_simulated: bool = True,
+        region: str = "",
+        model_name: str = "",
+        account_id: str | None = None,
+        subscription_id: str | None = None,
+        utc_offset_minutes: int | None = None,
+    ) -> StreamingResponse:
+        data = ctx().ledger_hub.get_unified_ledger_analytics(
+            window_hours=window_hours,
+            include_simulated=include_simulated,
+            region_filter=region,
+            model_filter=model_name,
+            account_id=account_id,
+            subscription_id=subscription_id,
+            utc_offset_minutes=utc_offset_minutes,
+            stream_limit=10000,
+            workspace_mode=active_mode["mode"],
+        )
+        headers_row = [
+            "timestamp",
+            "channel",
+            "actor_label",
+            "region",
+            "resource_name",
+            "model_name",
+            "calls",
+            "long_context_calls",
+            "uncached_input_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "output_tokens",
+            "total_tokens",
+            "cost_usd",
+            "cache_savings_usd",
+        ]
+
+        def _csv_gen() -> Any:
+            yield "\ufeff" + ",".join(headers_row) + "\r\n"
+            for r in data.get("unified_stream", []):
+                yield ",".join(_sanitize_csv_cell(r.get(col, "")) for col in headers_row) + "\r\n"
+
+        return StreamingResponse(
+            _csv_gen(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="foundry-guard-4d-ledger-{window_hours}h.csv"'},
         )
 
     @app.post("/api/v1/ledger/cleanup-simulated")
@@ -860,7 +970,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "workspace_mode": active_mode["mode"],
             "accounts": b.multi_acct.list_accounts(),
             **inv,
-            "quotas": b.azure_ctl.get_quota_matrix(),
+            "quotas": b.azure_ctl.get_quota_matrix(account_id=account_id, subscription_id=subscription_id),
             "recent_rotations": rotations,
             "recent_auth_migrations": b.azure_ctl.list_auth_migrations(limit=15),
         }
@@ -975,6 +1085,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 d["has_grace_key"] = bool(prev_h and prev_exp > now_iso)
                 d["allowed_regions"] = json.loads(d.pop("allowed_regions_json"))
                 d["allowed_models"] = json.loads(d.pop("allowed_models_json"))
+                d["allowed_resources"] = json.loads(d.pop("allowed_resources_json", '["*"]'))
                 d["allowed_ips"] = json.loads(d.pop("allowed_ips_json"))
                 d["spent_today_usd"] = round(spend_day_map.get(d["email"], 0.0), 4)
                 d["spent_month_usd"] = round(spend_month_map.get(d["email"], 0.0), 4)
@@ -997,9 +1108,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     """
                     INSERT INTO principals (
                         id, email, display_name, team, role, auth_mode, virtual_key, virtual_key_masked,
-                        allowed_regions_json, allowed_models_json, rpm_limit, tpm_limit, daily_budget_usd,
+                        allowed_regions_json, allowed_models_json, allowed_resources_json, rpm_limit, tpm_limit, daily_budget_usd,
                         allowed_ips_json, status, created_at, virtual_key_hash, monthly_budget_usd
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         pid,
@@ -1012,6 +1123,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                         masked_vk,
                         json.dumps(req.allowed_regions),
                         json.dumps(req.allowed_models),
+                        json.dumps(req.allowed_resources),
                         req.rpm_limit,
                         req.tpm_limit,
                         req.daily_budget_usd,
@@ -1039,6 +1151,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "virtual_key_masked": masked_vk,
             "allowed_regions": req.allowed_regions,
             "allowed_models": req.allowed_models,
+            "allowed_resources": req.allowed_resources,
             "status": "active",
         }
 
@@ -1062,6 +1175,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 raise HTTPException(status_code=404, detail="Principal not found")
             regions = json.dumps(req.allowed_regions) if req.allowed_regions is not None else row["allowed_regions_json"]
             models = json.dumps(req.allowed_models) if req.allowed_models is not None else row["allowed_models_json"]
+            resources_j = (
+                json.dumps(req.allowed_resources)
+                if req.allowed_resources is not None
+                else (row["allowed_resources_json"] if "allowed_resources_json" in row.keys() else '["*"]')
+            )
             ips = json.dumps(req.allowed_ips) if req.allowed_ips is not None else row["allowed_ips_json"]
             rpm = req.rpm_limit if req.rpm_limit is not None else row["rpm_limit"]
             tpm = req.tpm_limit if req.tpm_limit is not None else row["tpm_limit"]
@@ -1073,12 +1191,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
             conn.execute(
                 """
                 UPDATE principals
-                SET allowed_regions_json = ?, allowed_models_json = ?, allowed_ips_json = ?,
+                SET allowed_regions_json = ?, allowed_models_json = ?, allowed_resources_json = ?, allowed_ips_json = ?,
                     rpm_limit = ?, tpm_limit = ?, daily_budget_usd = ?, monthly_budget_usd = ?,
                     status = ?, auth_mode = ?, budget_exceeded_until = ?
                 WHERE id = ?
                 """,
-                (regions, models, ips, rpm, tpm, budget, m_budget, status, auth_mode, exceeded_until, principal_id),
+                (regions, models, resources_j, ips, rpm, tpm, budget, m_budget, status, auth_mode, exceeded_until, principal_id),
             )
             updated = dict(conn.execute("SELECT * FROM principals WHERE id = ?", (principal_id,)).fetchone())
             updated.pop("virtual_key", None)
@@ -1086,6 +1204,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             updated.pop("prev_virtual_key_hash", None)
             updated["allowed_regions"] = json.loads(updated.pop("allowed_regions_json"))
             updated["allowed_models"] = json.loads(updated.pop("allowed_models_json"))
+            updated["allowed_resources"] = json.loads(updated.pop("allowed_resources_json", '["*"]'))
             updated["allowed_ips"] = json.loads(updated.pop("allowed_ips_json"))
             return updated
 
@@ -1124,7 +1243,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
     # --- 5. Idempotent Gateway Bootstrapper, WYSIWYG Previewer, Channel Sync & Probe ---
     @app.get("/api/v1/gateways")
     def list_gateways() -> dict[str, Any]:
-        with ctx().db.connect() as conn:
+        b = ctx()
+        poll_statuses = b.db.get_setting("gateway_poll_status") or {}
+        with b.db.connect() as conn:
             rows = conn.execute(
                 """
                 SELECT g.*,
@@ -1137,7 +1258,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 ORDER BY g.last_checked_at DESC
                 """
             ).fetchall()
-            items = [dict(r) for r in rows]
+            items = []
+            for r in rows:
+                d = dict(r)
+                ps = poll_statuses.get(d["id"], {})
+                d["last_poll_status"] = ps.get("status", "ready" if d.get("has_admin_key") else "missing_admin_key")
+                items.append(d)
         return {"items": items}
 
     @app.post("/api/v1/gateways/preview")
@@ -1489,19 +1615,24 @@ def create_app(db_path: str | None = None) -> FastAPI:
             content={"error": {"message": f"Unsupported OpenAI/Foundry proxy endpoint '/v1/{unmatched_v1}'", "code": "unknown_endpoint"}},
         )
 
-    # Serve compiled Apple-minimalist SPA if built
+    # Serve compiled Apple-minimalist SPA if built (strictly confined to web_dist_resolved against path traversal!)
     web_dist = Path(__file__).resolve().parents[3] / "apps" / "web" / "dist"
     if web_dist.is_dir():
-        assets_dir = web_dist / "assets"
+        web_dist_resolved = web_dist.resolve()
+        assets_dir = web_dist_resolved / "assets"
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
         @app.get("/{full_path:path}")
         def serve_spa(full_path: str) -> FileResponse:
-            candidate = web_dist / full_path
-            if full_path and candidate.is_file():
-                return FileResponse(str(candidate))
-            return FileResponse(str(web_dist / "index.html"))
+            if full_path:
+                try:
+                    candidate = (web_dist_resolved / full_path).resolve()
+                except OSError:
+                    candidate = web_dist_resolved / "index.html"
+                if candidate.is_relative_to(web_dist_resolved) and candidate.is_file():
+                    return FileResponse(str(candidate))
+            return FileResponse(str(web_dist_resolved / "index.html"))
 
     return app
 

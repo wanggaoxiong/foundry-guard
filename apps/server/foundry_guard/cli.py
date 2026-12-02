@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -63,8 +64,18 @@ def main(argv: list[str] | None = None) -> int:
     vault = LocalRadarAndConfigVault(state_dir / "config-vault")
     az_mgr = AzCliManager(state_dir)
 
+    def _resolve_cli_db_path() -> str:
+        env_db = os.environ.get("FG_DB_PATH", "").strip()
+        if env_db:
+            return env_db
+        live_p = state_dir / "foundry_guard_live.db"
+        legacy_p = state_dir / "foundry_guard.db"
+        if legacy_p.exists() and not live_p.exists():
+            return str(legacy_p)
+        return str(live_p)
+
     if args.cmd == "status":
-        db = Database(db_path=str(state_dir / "foundry_guard.db"))
+        db = Database(db_path=_resolve_cli_db_path())
         az_ctl = AzureFoundryControlEngine(db, az_manager=az_mgr)
         out = {
             "az_cli_probe": az_mgr.probe_environment(),
@@ -99,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     if args.cmd == "disambiguate":
-        db = Database(db_path=str(state_dir / "foundry_guard.db"))
+        db = Database(db_path=_resolve_cli_db_path())
         az_ctl = AzureFoundryControlEngine(db, az_manager=az_mgr)
         tel = TelemetryEngine(db)
         al = AlertAndGuardrailEngine(db, az_ctl)

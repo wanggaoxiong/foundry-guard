@@ -1,0 +1,8 @@
+.git
+.venv
+.foundry-guard-data
+**/node_modules
+apps/web/dist
+**/__pycache__
+**/.pytest_cache
+apps/server/*.egg-info

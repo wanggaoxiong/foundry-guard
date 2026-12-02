@@ -44,13 +44,19 @@ interface GatewayNode {
   has_admin_key?: number;
   callback_url?: string;
   last_polled_at?: string | null;
+  last_poll_status?: string;
   ingested_count?: number;
+  upstream_mode?: string;
+  upstream_resource_name?: string;
+  fg_bridge_url?: string;
+  bind_host?: string;
 }
 
 export const GatewaysBootstrapView: React.FC<{
   gateways: GatewayNode[];
+  resources?: FoundryResource[];
   onRefreshGateways: () => Promise<void>;
-}> = ({ gateways, onRefreshGateways }) => {
+}> = ({ gateways, resources = [], onRefreshGateways }) => {
   const [targetType, setTargetType] = useState<"local" | "ssh" | "external_url">("local");
   const [sshHost, setSshHost] = useState("ubuntu@10.0.1.24");
   const [sshPort, setSshPort] = useState(22);
@@ -59,12 +65,17 @@ export const GatewaysBootstrapView: React.FC<{
   const [callbackBase, setCallbackBase] = useState("");
   const [engine, setEngine] = useState<"litellm" | "newapi">("litellm");
   const [upstreamMode, setUpstreamMode] = useState<"fg_bridge" | "azure_direct">("fg_bridge");
+  const [upstreamResourceName, setUpstreamResourceName] = useState<string>("");
+  const [fgBridgeUrl, setFgBridgeUrl] = useState<string>("http://host.docker.internal:8787/v1");
+  const [bindHost, setBindHost] = useState<"127.0.0.1" | "0.0.0.0">("127.0.0.1");
   const [imageRegistry, setImageRegistry] = useState("");
   const [mode, setMode] = useState<"auto" | "check-only" | "provision">("auto");
   const [port, setPort] = useState(4000);
   const [dryRun, setDryRun] = useState(true);
+  const [copiedGenKey, setCopiedGenKey] = useState(false);
   const [previewData, setPreviewData] = useState<{
     discovered_models: string[];
+    effective_bridge_url?: string;
     litellm_config_yaml: string;
     docker_compose_yaml: string;
     newapi_channel_json: Record<string, unknown>;
@@ -83,9 +94,12 @@ export const GatewaysBootstrapView: React.FC<{
     engine,
     mode,
     port,
+    bind_host: bindHost,
     dry_run: dryRun,
     wire_foundry_channels: true,
     upstream_mode: upstreamMode,
+    upstream_resource_name: upstreamResourceName,
+    fg_bridge_url: fgBridgeUrl,
     image_registry: imageRegistry,
   });
 
@@ -161,14 +175,20 @@ export const GatewaysBootstrapView: React.FC<{
           <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#F5F5F7] p-1 text-[11px]">
             <button
               type="button"
-              onClick={() => setTargetType("local")}
+              onClick={() => {
+                setTargetType("local");
+                if (fgBridgeUrl.includes("10.0.1.")) setFgBridgeUrl("http://host.docker.internal:8787/v1");
+              }}
               className={`rounded-lg py-1.5 font-medium transition ${targetType === "local" ? "bg-white shadow-sm text-[#1D1D1F]" : "text-[#86868B]"}`}
             >
               本机部署
             </button>
             <button
               type="button"
-              onClick={() => setTargetType("ssh")}
+              onClick={() => {
+                setTargetType("ssh");
+                if (fgBridgeUrl.includes("host.docker.internal")) setFgBridgeUrl("http://10.0.1.5:8787/v1");
+              }}
               className={`rounded-lg py-1.5 font-medium transition ${targetType === "ssh" ? "bg-white shadow-sm text-[#1D1D1F]" : "text-[#86868B]"}`}
             >
               远端 SSH 部署
@@ -243,6 +263,25 @@ export const GatewaysBootstrapView: React.FC<{
           <div className="space-y-2.5 text-[12px]">
             <div>
               <label className="block text-[11px] text-[#86868B] mb-1">
+                绑定上游 Azure 账号 / Foundry 资源（多账号场景支持定向隔离绑定）
+              </label>
+              <select
+                value={upstreamResourceName}
+                onChange={(e) => setUpstreamResourceName(e.target.value)}
+                className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 text-[12px]"
+              >
+                <option value="">全部已纳管 Foundry 资源 (自动聚合路由)</option>
+                {resources
+                  .filter((r) => !r.is_classic_empty_openai)
+                  .map((r) => (
+                    <option key={r.id} value={r.name}>
+                      {r.name} ({r.region} · {r.subscription_name || r.account_alias || "Azure"})
+                    </option>
+                  ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] text-[#86868B] mb-1">
                 上游模型接通模式（解决 Entra 禁用明文 Key 后 60m 令牌过期断流）
               </label>
               <select
@@ -251,17 +290,47 @@ export const GatewaysBootstrapView: React.FC<{
                 className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 text-[12px]"
               >
                 <option value="fg_bridge">Foundry Guard 免密长效桥接 (:8787/v1 · 推荐 · 零 60m 断流)</option>
-                <option value="azure_direct">直连 Azure Foundry 资源 (后台 40m 自动热推令牌)</option>
+                <option value="azure_direct">直连 Azure Foundry 资源 (后台 36m 自动幂等热推令牌)</option>
               </select>
             </div>
+            {upstreamMode === "fg_bridge" && (
+              <div>
+                <label className="block text-[11px] text-[#86868B] mb-1">
+                  容器可达的 Foundry Guard 桥接地址（同机 Docker 自动走 `host.docker.internal`，跨机填内网 IP）
+                </label>
+                <input
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={fgBridgeUrl}
+                  onChange={(e) => setFgBridgeUrl(e.target.value)}
+                  placeholder="同机: http://host.docker.internal:8787/v1 | 远端VM填: http://<FG主机IP>:8787/v1"
+                  className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 font-mono-tabular text-[11px]"
+                />
+              </div>
+            )}
+            {targetType !== "external_url" && (
+              <div>
+                <label className="block text-[11px] text-[#86868B] mb-1">
+                  Ubuntu / Linux 容器监听网卡策略（防 Docker 默认绕过 UFW 暴露公网）
+                </label>
+                <select
+                  value={bindHost}
+                  onChange={(e) => setBindHost(e.target.value as "127.0.0.1" | "0.0.0.0")}
+                  className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 text-[11.5px]"
+                >
+                  <option value="127.0.0.1">仅本机 / SSH 隧道安全访问 (127.0.0.1 · 推荐防裸奔)</option>
+                  <option value="0.0.0.0">开放局域网 / 公网直接调用 (0.0.0.0 · 请配合 Azure NSG 白名单)</option>
+                </select>
+              </div>
+            )}
             <div>
               <label className="block text-[11px] text-[#86868B] mb-1">
-                网关 Admin / Master Key（信封加密存储 · 用于同步渠道与轮询日志）
+                网关 Admin / Master Key（留空自动生成强随机密钥并信封加密入库）
               </label>
               <MaskedSecretInput
                 value={adminKey}
                 onChange={setAdminKey}
-                placeholder="sk-litellm-master-... 或 NewAPI Root Token"
+                placeholder="留空自动生成 sk-fg-... 或粘贴已有网关 Root Token"
                 ariaLabel="Gateway Admin Key"
                 className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 text-[12px]"
               />
@@ -381,6 +450,29 @@ export const GatewaysBootstrapView: React.FC<{
               </div>
             )}
 
+            {typeof lastReport?.generated_admin_key === "string" && lastReport.generated_admin_key && (
+              <div className="mt-4 rounded-xl border border-emerald-500/30 bg-emerald-50/80 p-3.5 flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                <div>
+                  <div className="font-semibold text-emerald-950">
+                    ✓ 已自动签发并加密保存该网关 Admin / Root Key（登录 LiteLLM UI 或 NewAPI 管理台时使用）：
+                  </div>
+                  <code className="mt-1 inline-block select-all rounded bg-white px-2.5 py-0.5 font-mono-tabular text-[#1D1D1F] border border-black/10">
+                    {lastReport.generated_admin_key}
+                  </code>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (await copyTextSafely(String(lastReport.generated_admin_key))) setCopiedGenKey(true);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full bg-[#1D1D1F] px-3 py-1 text-[11px] font-medium text-white"
+                >
+                  {copiedGenKey ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                  {copiedGenKey ? "已复制" : "复制 Admin Key"}
+                </button>
+              </div>
+            )}
+
             {lastReport && (
               <div className="mt-4 rounded-xl bg-[#1D1D1F] p-4 text-[12px] text-white font-mono-tabular overflow-x-auto">
                 <div className="text-emerald-400 mb-1">
@@ -396,18 +488,30 @@ export const GatewaysBootstrapView: React.FC<{
                   尚未纳管外部网关。点击左侧按钮扫描本机或远程 Ubuntu / CentOS / macOS 节点。
                 </div>
               ) : (
-                gateways.map((gw) => (
+                gateways.map((gw) => {
+                  const pollOk = !gw.last_poll_status || gw.last_poll_status === "ok" || gw.last_poll_status === "ready";
+                  return (
                   <div key={gw.id} className="rounded-xl border border-black/[0.06] bg-[#F5F5F7]/60 p-4 flex flex-wrap items-center justify-between gap-3">
                     <div>
-                      <div className="flex items-center gap-2">
-                        <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className={`h-2 w-2 rounded-full ${pollOk ? "bg-emerald-500" : "bg-amber-500"}`} />
                         <span className="text-[14px] font-semibold text-[#1D1D1F]">{gw.name}</span>
                         <span className="rounded-full bg-white px-2.5 py-0.5 text-[11px] font-mono-tabular border border-black/[0.06]">
                           {gw.skipped_install ? "✓ 已存在 · 跳过重复安装 (Adopted)" : "✓ 编排清单就绪"}
                         </span>
+                        {gw.upstream_resource_name && (
+                          <span className="rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[10.5px] font-mono-tabular text-[#0071E3]">
+                            上游: {gw.upstream_resource_name}
+                          </span>
+                        )}
+                        {!pollOk && (
+                          <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-mono-tabular text-amber-900">
+                            日志轮询: {gw.last_poll_status}
+                          </span>
+                        )}
                       </div>
                       <div className="mt-1 text-[12px] text-[#515154] font-mono-tabular">
-                        OS: {gw.os_family} · Endpoint: {gw.endpoint} · Responses API: {gw.responses_api_ready ? "Ready" : "Legacy"}
+                        OS: {gw.os_family} · Endpoint: {gw.endpoint} · 网卡: {gw.bind_host || "127.0.0.1"} · 模式: {gw.upstream_mode || "fg_bridge"}
                       </div>
                     </div>
                     <div className="text-right text-[12px] space-y-1.5">
@@ -448,7 +552,8 @@ export const GatewaysBootstrapView: React.FC<{
                       </div>
                     </div>
                   </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
@@ -556,35 +661,59 @@ export const AccessAndKeysView: React.FC<{
     await onRefreshInventory();
   };
 
-  const switchSecurityMode = async (resourceId: string, mode: SecurityMode) => {
-    const prev = resources.find((r) => r.id === resourceId)?.security_mode;
-    await apiFetch(`/api/v1/foundry/resources/${resourceId}/security-mode`, {
+  const [editingPrincipalId, setEditingPrincipalId] = useState<string | null>(null);
+  const [editBudget, setEditBudget] = useState<number>(25);
+  const [editRpm, setEditRpm] = useState<number>(60);
+  const [editRegionsText, setEditRegionsText] = useState<string>("");
+  const [editIpsText, setEditIpsText] = useState<string>("");
+
+  const openPrincipalQuotaEditor = (p: Principal) => {
+    setEditingPrincipalId((prev) => (prev === p.id ? null : p.id));
+    setEditBudget(p.daily_budget_usd);
+    setEditRpm(p.rpm_limit);
+    setEditRegionsText((p.allowed_regions || []).join(", "));
+    setEditIpsText((p.allowed_ips || []).join(", "));
+  };
+
+  const savePrincipalQuotaEditor = async (p: Principal) => {
+    const parsedRegions = editRegionsText
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const parsedIps = editIpsText
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    await apiFetch(`/api/v1/principals/${p.id}`, {
       method: "PATCH",
       body: JSON.stringify({
-        security_mode: mode,
-        disable_local_auth: mode === "entra_rbac",
-        token_renewal_minutes: 45,
-        rotation_interval_days: 14,
+        daily_budget_usd: Math.max(0.5, Number(editBudget) || 25),
+        rpm_limit: Math.max(1, Math.round(Number(editRpm) || 60)),
+        allowed_regions: parsedRegions,
+        allowed_ips: parsedIps,
       }),
     });
-    await onRefreshInventory();
-    if (prev && prev !== mode) {
-      setUndoInfo({
-        msg: `已将控制面默认鉴权标记为 ${mode}（如需云端实改与前后实测请使用下方改造台）`,
-        restore: async () => {
-          await apiFetch(`/api/v1/foundry/resources/${resourceId}/security-mode`, {
-            method: "PATCH",
-            body: JSON.stringify({
-              security_mode: prev,
-              disable_local_auth: prev === "entra_rbac",
-              token_renewal_minutes: 45,
-              rotation_interval_days: 14,
-            }),
-          });
-          await onRefreshInventory();
-        },
-      });
+    setEditingPrincipalId(null);
+    await onRefreshPrincipals();
+  };
+
+  const togglePrincipalResourceIsolation = async (p: Principal, resourceName: string) => {
+    if (resourceName === "__catalog__") return;
+    const curRes = p.allowed_resources && p.allowed_resources.length > 0 ? p.allowed_resources : ["*"];
+    let nextRes: string[];
+    if (curRes.includes("*")) {
+      nextRes = [resourceName];
+    } else if (curRes.includes(resourceName)) {
+      const rem = curRes.filter((x) => x !== resourceName);
+      nextRes = rem.length > 0 ? rem : ["*"];
+    } else {
+      nextRes = Array.from(new Set([...curRes, resourceName]));
     }
+    await apiFetch(`/api/v1/principals/${p.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ allowed_resources: nextRes }),
+    });
+    await onRefreshPrincipals();
   };
 
   const togglePrincipalModel = async (p: Principal, model: string) => {
@@ -940,13 +1069,7 @@ export const AccessAndKeysView: React.FC<{
                       <button
                         key={m}
                         type="button"
-                        onClick={() => {
-                          openMigrationWizard(r, m);
-                          // Never overwrite cloud disable_local_auth=1 locally without running verified cloud ARM migration!
-                          if (!(r.disable_local_auth === 1 && m !== "entra_rbac")) {
-                            void switchSecurityMode(r.id, m);
-                          }
-                        }}
+                        onClick={() => openMigrationWizard(r, m)}
                         className={`rounded-lg py-1.5 font-medium transition whitespace-nowrap ${
                           r.security_mode === m
                             ? m === "entra_rbac"
@@ -1546,7 +1669,13 @@ export const AccessAndKeysView: React.FC<{
                       )}
                     </div>
                     <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] font-mono-tabular text-[#515154]">
-                      <span>Regions: {p.allowed_regions.join(", ")}</span>
+                      <span>Regions: {p.allowed_regions.length > 0 ? p.allowed_regions.join(", ") : "全部区域"}</span>
+                      <span>
+                        资源边界:{" "}
+                        {!p.allowed_resources || p.allowed_resources.includes("*")
+                          ? "全账号资源 (*)"
+                          : p.allowed_resources.join(", ")}
+                      </span>
                       <span>RPM≤{p.rpm_limit} · TPM≤{p.tpm_limit.toLocaleString()}</span>
                       <span>
                         日预算: {formatUsd(p.spent_today_usd)} / {formatUsd(p.daily_budget_usd)}
@@ -1554,13 +1683,20 @@ export const AccessAndKeysView: React.FC<{
                       <span className="inline-flex items-center gap-1 text-[#515154]">
                         <KeyRound className="h-3 w-3" /> {p.virtual_key_masked} (SHA-256)
                       </span>
+                      <button
+                        type="button"
+                        onClick={() => openPrincipalQuotaEditor(p)}
+                        className="rounded-full border border-black/12 bg-[#F5F5F7] px-2.5 py-0.5 font-sans text-[10.5px] font-medium text-[#1D1D1F] hover:bg-black/5"
+                      >
+                        {editingPrincipalId === p.id ? "收起限额" : "改限额/IP"}
+                      </button>
                       <ActionButton
                         size="sm"
                         variant="secondary"
                         label="重签密钥"
                         busyLabel="生成中..."
                         doneLabel="已重签"
-                        actionHint="旧 Virtual Key 立即作废，并生成一次性展示的新密钥"
+                        actionHint="旧 Virtual Key 进入 24h 平滑过渡期，并生成一次性新密钥"
                         onClick={() => rotatePrincipalVirtualKey(p)}
                       />
                     </div>
@@ -1575,6 +1711,58 @@ export const AccessAndKeysView: React.FC<{
                     onClick={() => toggleFreeze(p)}
                   />
                 </div>
+
+                {editingPrincipalId === p.id && (
+                  <div className="mt-3 rounded-xl border border-[#0071E3]/20 bg-[#F5F5F7]/80 p-3 grid grid-cols-1 gap-2.5 sm:grid-cols-4 text-[11.5px]">
+                    <div>
+                      <label className="block text-[10px] text-[#86868B] mb-0.5">日预算上限 (USD)</label>
+                      <input
+                        type="number"
+                        step="0.5"
+                        value={editBudget}
+                        onChange={(e) => setEditBudget(Number(e.target.value))}
+                        className="w-full rounded-lg border border-black/10 bg-white px-2.5 py-1 font-mono-tabular"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-[#86868B] mb-0.5">每分钟请求上限 (RPM)</label>
+                      <input
+                        type="number"
+                        value={editRpm}
+                        onChange={(e) => setEditRpm(Number(e.target.value))}
+                        className="w-full rounded-lg border border-black/10 bg-white px-2.5 py-1 font-mono-tabular"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-[#86868B] mb-0.5">允许 Regions (留空=不限区域)</label>
+                      <input
+                        value={editRegionsText}
+                        onChange={(e) => setEditRegionsText(e.target.value)}
+                        placeholder="如 eastus, eastus2, southeastasia"
+                        className="w-full rounded-lg border border-black/10 bg-white px-2.5 py-1 font-mono-tabular"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-[#86868B] mb-0.5">IP / CIDR 白名单 (留空=不限)</label>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          value={editIpsText}
+                          onChange={(e) => setEditIpsText(e.target.value)}
+                          placeholder="如 10.0.0.0/8"
+                          className="w-full rounded-lg border border-black/10 bg-white px-2.5 py-1 font-mono-tabular"
+                        />
+                        <ActionButton
+                          size="sm"
+                          variant="blue"
+                          label="保存"
+                          busyLabel="..."
+                          doneLabel="✓"
+                          onClick={() => savePrincipalQuotaEditor(p)}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 <div className="mt-3 space-y-2.5 border-t border-black/[0.05] pt-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1598,10 +1786,17 @@ export const AccessAndKeysView: React.FC<{
                   <div className="grid grid-cols-1 gap-2 lg:grid-cols-2">
                     {groupedDeployments.map((grp) => {
                       const allGroupGranted = hasWildcard || grp.models.every((m) => p.allowed_models.includes(m));
+                      const resAllowedList = p.allowed_resources && p.allowed_resources.length > 0 ? p.allowed_resources : ["*"];
+                      const isResScoped = !resAllowedList.includes("*");
+                      const isThisResPermitted = !isResScoped || resAllowedList.includes(grp.resourceName);
                       return (
                         <div
                           key={grp.groupKey}
-                          className="rounded-xl border border-black/[0.06] bg-[#F5F5F7]/55 p-2.5 space-y-1.5"
+                          className={`rounded-xl border p-2.5 space-y-1.5 ${
+                            isThisResPermitted
+                              ? "border-black/[0.06] bg-[#F5F5F7]/55"
+                              : "border-dashed border-black/10 bg-black/[0.02] opacity-60"
+                          }`}
                         >
                           <div className="flex items-center justify-between gap-2 text-[10.5px]">
                             <div className="truncate">
@@ -1611,13 +1806,29 @@ export const AccessAndKeysView: React.FC<{
                                 · {grp.region} · {grp.subscriptionLabel}
                               </span>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => void toggleResourceGroupModels(p, grp.models)}
-                              className="shrink-0 text-[10px] font-medium text-[#0071E3] hover:underline"
-                            >
-                              {allGroupGranted ? "取消本组" : "整组授权"}
-                            </button>
+                            <div className="flex items-center gap-2 shrink-0">
+                              {grp.groupKey !== "__catalog__" && (
+                                <button
+                                  type="button"
+                                  onClick={() => void togglePrincipalResourceIsolation(p, grp.resourceName)}
+                                  className={`rounded-md px-1.5 py-0.5 text-[9.5px] font-medium ${
+                                    isResScoped && isThisResPermitted
+                                      ? "bg-emerald-600 text-white"
+                                      : "bg-white border border-black/10 text-[#515154] hover:text-[#1D1D1F]"
+                                  }`}
+                                  title="多 Azure 账号防串号：将该子密钥物理锁死在允许调用的 Foundry 资源内"
+                                >
+                                  {isResScoped && isThisResPermitted ? "✓ 已锁此资源" : "锁此资源"}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => void toggleResourceGroupModels(p, grp.models)}
+                                className="text-[10px] font-medium text-[#0071E3] hover:underline"
+                              >
+                                {allGroupGranted ? "取消本组" : "整组授权"}
+                              </button>
+                            </div>
                           </div>
                           {grp.endpoint && (
                             <div className="text-[9.5px] font-mono-tabular text-[#86868B] truncate">{grp.endpoint}</div>

@@ -4,6 +4,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import threading
 import time
@@ -17,20 +18,52 @@ from .database import Database, utc_now_iso
 from .schemas import CloudAccountCreateRequest, CloudAccountPatchRequest, ConsentPolicyUpdateRequest
 
 
+AZURE_IMDS_TOKEN_URL = "http://169.254.169.254/metadata/identity/oauth2/token"
+
 CLOUD_ENDPOINTS: dict[str, dict[str, str]] = {
     "AzureCloud": {
         "arm_base": "https://management.azure.com",
         "login_base": "https://login.microsoftonline.com",
         "cognitive_scope": "https://cognitiveservices.azure.com",
+        "vault_scope": "https://vault.azure.net",
+        "vault_suffix": "vault.azure.net",
         "device_login_url": "https://microsoft.com/devicelogin",
     },
     "AzureChinaCloud": {
         "arm_base": "https://management.chinacloudapi.cn",
         "login_base": "https://login.partner.microsoftonline.cn",
         "cognitive_scope": "https://cognitiveservices.azure.cn",
+        "vault_scope": "https://vault.azure.cn",
+        "vault_suffix": "vault.azure.cn",
         "device_login_url": "https://microsoft.com/devicelogin",
     },
 }
+
+
+def fetch_imds_managed_identity_token(resource_url: str, client_id: str = "") -> str | None:
+    """
+    Fetches an Entra ID Bearer token directly from Azure VM Instance Metadata Service (IMDS 169.254.169.254).
+    Works out-of-the-box on Ubuntu/Linux Azure VMs with System-Assigned or User-Assigned Managed Identity —
+    zero `az` CLI required and zero secrets stored on disk!
+    """
+    params: dict[str, str] = {
+        "api-version": "2018-02-01",
+        "resource": resource_url.rstrip("/"),
+    }
+    if client_id.strip():
+        params["client_id"] = client_id.strip()
+    try:
+        resp = httpx.get(
+            AZURE_IMDS_TOKEN_URL,
+            headers={"Metadata": "true"},
+            params=params,
+            timeout=httpx.Timeout(2.5, connect=1.2),
+        )
+        if resp.status_code == 200:
+            return str(resp.json().get("access_token") or "") or None
+    except Exception:
+        return None
+    return None
 
 
 class MultiAccountAndConsentEngine:
@@ -72,6 +105,23 @@ class MultiAccountAndConsentEngine:
             d["has_bearer_token"] = bool(d.pop("bearer_token", ""))
             d["discovered_subscriptions"] = subs_by_acct.get(d["id"], [])
             d["device_login"] = self._device_flows.get(d["id"])
+            if d["auth_type"] == "isolated_az_profile" and d.get("az_config_dir"):
+                prof_ok = (Path(d["az_config_dir"]) / "azureProfile.json").exists()
+                t_arg = f" --tenant {d['tenant_id']}" if d.get("tenant_id") else ""
+                d["auth_ready"] = prof_ok
+                d["pkce_login_cli"] = f"AZURE_CONFIG_DIR='{d['az_config_dir']}' az login{t_arg}"
+            elif d["auth_type"] == "service_principal":
+                d["auth_ready"] = bool(d.get("tenant_id") and d.get("client_id") and d["has_client_secret"])
+                d["pkce_login_cli"] = ""
+            elif d["auth_type"] == "managed_identity":
+                d["auth_ready"] = True
+                d["pkce_login_cli"] = ""
+            elif d["auth_type"] == "bearer_token":
+                d["auth_ready"] = d["has_bearer_token"]
+                d["pkce_login_cli"] = ""
+            else:
+                d["auth_ready"] = len(d["discovered_subscriptions"]) > 0
+                d["pkce_login_cli"] = ""
             out.append(d)
         return out
 
@@ -154,9 +204,62 @@ class MultiAccountAndConsentEngine:
     def delete_account(self, account_id: str) -> dict[str, Any]:
         if account_id == "acct-host-default":
             raise ValueError("默认本机连接器不可物理删除，可将其设为停用 (enabled=false)。")
+        az_dir = ""
         with self.db.connect() as conn:
+            acct_row = conn.execute("SELECT az_config_dir FROM cloud_accounts WHERE id = ?", (account_id,)).fetchone()
+            if acct_row and acct_row["az_config_dir"]:
+                az_dir = str(acct_row["az_config_dir"])
+            sub_ids = [
+                r["subscription_id"]
+                for r in conn.execute("SELECT subscription_id FROM subscription_registry WHERE account_id = ?", (account_id,)).fetchall()
+            ]
+            if sub_ids:
+                ph = ",".join("?" for _ in sub_ids)
+                res_names = [
+                    r["name"]
+                    for r in conn.execute(f"SELECT name FROM foundry_resources WHERE subscription_id IN ({ph})", sub_ids).fetchall()
+                ]
+                if res_names:
+                    r_ph = ",".join("?" for _ in res_names)
+                    conn.execute(f"DELETE FROM foundry_deployments WHERE resource_name IN ({r_ph})", res_names)
+                    bad_buckets = [
+                        b["bucket_id"]
+                        for b in conn.execute(f"SELECT bucket_id FROM cloud_direct_metrics WHERE resource_name IN ({r_ph})", res_names).fetchall()
+                    ]
+                    if bad_buckets:
+                        b_ph = ",".join("?" for _ in bad_buckets)
+                        conn.execute(f"DELETE FROM cloud_direct_bucket_tiers WHERE bucket_id IN ({b_ph})", bad_buckets)
+                    conn.execute(f"DELETE FROM cloud_direct_metrics WHERE resource_name IN ({r_ph})", res_names)
+                conn.execute(f"DELETE FROM foundry_projects WHERE subscription_id IN ({ph})", sub_ids)
+                conn.execute(f"DELETE FROM foundry_resources WHERE subscription_id IN ({ph})", sub_ids)
+                conn.execute(f"DELETE FROM subscription_regional_quotas WHERE subscription_id IN ({ph})", sub_ids)
+                conn.execute("DELETE FROM regional_quotas")
+                conn.execute(
+                    """
+                    INSERT INTO regional_quotas (region, model_family, sku, used_tpm, limit_tpm, used_rpm, limit_rpm)
+                    SELECT region, model_family, sku, SUM(used_tpm), SUM(limit_tpm), SUM(used_rpm), SUM(limit_rpm)
+                    FROM subscription_regional_quotas
+                    GROUP BY region, model_family, sku
+                    """
+                )
             conn.execute("DELETE FROM cloud_accounts WHERE id = ?", (account_id,))
             conn.execute("DELETE FROM subscription_registry WHERE account_id = ?", (account_id,))
+        conn_cfg = self.db.get_setting("connection_settings") or {}
+        if sub_ids and res_names:
+            changed_cfg = False
+            if conn_cfg.get("brain_resource_name") in res_names:
+                conn_cfg["brain_resource_name"] = ""
+                changed_cfg = True
+            if conn_cfg.get("realtime_resource_name") in res_names:
+                conn_cfg["realtime_resource_name"] = ""
+                changed_cfg = True
+            if changed_cfg:
+                self.db.set_setting("connection_settings", conn_cfg)
+        with self._lock:
+            self._token_cache = {k: v for k, v in self._token_cache.items() if k[0] != account_id}
+            self._device_flows.pop(account_id, None)
+        if az_dir and "az-profiles" in az_dir:
+            shutil.rmtree(az_dir, ignore_errors=True)
         return {"deleted": account_id}
 
     def start_isolated_device_login(self, account_id: str) -> dict[str, Any]:
@@ -207,7 +310,7 @@ class MultiAccountAndConsentEngine:
                             ready_evt.set()
                         if url_m:
                             self._device_flows[account_id]["verification_url"] = url_m.group(1)
-                rc = proc.wait()
+                rc = proc.wait(timeout=600)
                 user_upn = ""
                 if rc == 0:
                     show_p = subprocess.run([az_bin, "account", "show", "-o", "json"], env=env, capture_output=True, text=True, timeout=6, check=False)
@@ -230,7 +333,12 @@ class MultiAccountAndConsentEngine:
 
     def get_account_token(self, acct: dict[str, Any], scope_kind: str = "arm") -> str | None:
         endpoints = self.get_cloud_endpoints(acct.get("cloud_env", "AzureCloud"))
-        resource_url = endpoints["arm_base"] if scope_kind == "arm" else endpoints["cognitive_scope"]
+        if scope_kind == "arm":
+            resource_url = endpoints["arm_base"]
+        elif scope_kind == "vault":
+            resource_url = endpoints["vault_scope"]
+        else:
+            resource_url = endpoints["cognitive_scope"]
         cache_key = (acct["id"], resource_url)
 
         now = time.monotonic()
@@ -244,7 +352,9 @@ class MultiAccountAndConsentEngine:
         dec_secret = self.db.decrypt_secret(str(acct.get("client_secret") or ""))
         dec_bearer = self.db.decrypt_secret(str(acct.get("bearer_token") or ""))
 
-        if auth_type == "service_principal" and acct.get("tenant_id") and acct.get("client_id") and dec_secret:
+        if auth_type == "managed_identity":
+            token = fetch_imds_managed_identity_token(resource_url, client_id=str(acct.get("client_id") or ""))
+        elif auth_type == "service_principal" and acct.get("tenant_id") and acct.get("client_id") and dec_secret:
             try:
                 resp = httpx.post(
                     f"{endpoints['login_base']}/{acct['tenant_id']}/oauth2/v2.0/token",

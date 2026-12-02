@@ -87,10 +87,17 @@ class AzCliManager:
         elif sys_name == "Windows" and shutil.which("winget"):
             recommended_method = "winget"
 
+        is_headless_linux = bool(
+            sys_name == "Linux"
+            and not os.environ.get("DISPLAY")
+            and not os.environ.get("WAYLAND_DISPLAY")
+        )
+
         return {
             "os": sys_name.lower(),
             "distro": distro,
             "arch": platform.machine(),
+            "is_headless_linux": is_headless_linux,
             "az_installed": bool(az_bin),
             "az_binary_path": az_bin,
             "az_version": version_str,
@@ -182,11 +189,28 @@ class AzCliManager:
     def start_interactive_browser_login(self, tenant_id: str = "") -> dict[str, Any]:
         """
         Desktop/macOS/Windows Conditional-Access Compliant Browser Login (`az login` via PKCE/WAM).
-        Required for enterprise accounts (e.g., @microsoft.com) whose Conditional Access policy blocks `--use-device-code`!
+        On headless Ubuntu/Linux VMs without X11/Wayland, immediately returns copy-paste SSH PKCE port-forward
+        guidance + Managed Identity recommendation instead of hanging on xdg-open!
         """
+        if platform.system() == "Linux" and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            t_flag = f" --tenant {tenant_id.strip()}" if tenant_id.strip() else ""
+            msg = (
+                "检测到当前为无桌面 Ubuntu/Linux 服务器 (Headless VM)：推荐直接切换为「Azure VM 托管身份 (Managed Identity)」零密钥接入；"
+                f"若受企业条件访问限制需浏览器登录，请在本机终端执行 `ssh -L 8400:127.0.0.1:8400 <user>@<vm-ip>` 并在 SSH 会话内运行 `az login{t_flag}`。"
+            )
+            with self._lock:
+                self._device_login_state = {
+                    "status": "headless_linux_ssh_pkce",
+                    "user_code": None,
+                    "verification_url": None,
+                    "message": msg,
+                    "logs": [msg],
+                }
+            return self._device_login_state
+
         az_bin = self.resolve_az_binary()
         if not az_bin:
-            raise RuntimeError("本机尚未安装 Azure CLI，请先安装或使用 Service Principal 免 CLI 模式连接。")
+            raise RuntimeError("本机尚未安装 Azure CLI，请先安装或使用 Azure VM 托管身份 / Service Principal 免 CLI 模式连接。")
 
         cmd = [az_bin, "login", "--output", "json"]
         if tenant_id.strip():

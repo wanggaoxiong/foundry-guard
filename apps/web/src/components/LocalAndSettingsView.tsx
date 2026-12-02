@@ -382,7 +382,7 @@ export const SettingsAndOnboardingView: React.FC<{
   onRefreshAll: () => Promise<void>;
 }> = ({ resources, projects, deployments, onRefreshAll }) => {
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("azure_live");
-  const [authMethod, setAuthMethod] = useState<"az_cli" | "service_principal" | "bearer_token">("az_cli");
+  const [authMethod, setAuthMethod] = useState<"az_cli" | "managed_identity" | "service_principal" | "bearer_token">("az_cli");
   const [tenantId, setTenantId] = useState("");
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
@@ -404,10 +404,11 @@ export const SettingsAndOnboardingView: React.FC<{
   const [accounts, setAccounts] = useState<CloudAccount[]>([]);
   const [newAcctAlias, setNewAcctAlias] = useState("");
   const [newAcctEnv, setNewAcctEnv] = useState<"AzureCloud" | "AzureChinaCloud">("AzureCloud");
-  const [newAcctAuth, setNewAcctAuth] = useState<"isolated_az_profile" | "service_principal">("isolated_az_profile");
+  const [newAcctAuth, setNewAcctAuth] = useState<"isolated_az_profile" | "managed_identity" | "service_principal" | "bearer_token">("isolated_az_profile");
   const [newSpTenant, setNewSpTenant] = useState("");
   const [newSpClient, setNewSpClient] = useState("");
   const [newSpSecret, setNewSpSecret] = useState("");
+  const [newBearerTok, setNewBearerTok] = useState("");
   const [acctDeviceCode, setAcctDeviceCode] = useState<{ accountId: string; code?: string; url?: string } | null>(null);
   const [azActionMsg, setAzActionMsg] = useState<string | null>(null);
   const [deviceLoginInfo, setDeviceLoginInfo] = useState<{ user_code?: string; verification_url?: string; message?: string } | null>(null);
@@ -423,11 +424,11 @@ export const SettingsAndOnboardingView: React.FC<{
   }, [azActionMsg]);
 
   const loadSettings = async () => {
-    const [conn, subs, dm, accts] = await Promise.all([
+    const [conn, subs, dm] = await Promise.all([
       apiFetch<{
         settings: {
           workspace_mode: WorkspaceMode;
-          auth_method: "az_cli" | "service_principal" | "bearer_token";
+          auth_method: "az_cli" | "managed_identity" | "service_principal" | "bearer_token";
           tenant_id: string;
           client_id: string;
           selected_subscriptions: string[];
@@ -436,13 +437,15 @@ export const SettingsAndOnboardingView: React.FC<{
           brain_deployment: string;
           realtime_resource_name: string;
           realtime_deployment: string;
+          voice_recognition_mode?: "local_first" | "cloud_hybrid";
         };
         az_cli: Record<string, unknown>;
+        azure_status?: Record<string, unknown>;
       }>("/api/v1/settings/connection"),
       apiFetch<{ items: Array<{ id: string; name: string; is_default: boolean; account_alias?: string }> }>("/api/v1/settings/subscriptions"),
       apiFetch<Record<string, unknown>>("/api/v1/system/daemon"),
-      apiFetch<{ items: CloudAccount[] }>("/api/v1/accounts"),
     ]);
+    const accts = await apiFetch<{ items: CloudAccount[] }>("/api/v1/accounts");
     setDaemonInfo(dm);
     setAccounts(accts.items);
     const s = conn.settings;
@@ -456,7 +459,13 @@ export const SettingsAndOnboardingView: React.FC<{
     setBrainDeployment(s.brain_deployment || "gpt-6.2-sol");
     setRtResource(s.realtime_resource_name || (resources[0]?.name ?? ""));
     setRtDeployment(s.realtime_deployment || "gpt-realtime-2.1");
-    setAzProbe(conn.az_cli);
+    if (s.voice_recognition_mode) setVoiceEngineStrategy(s.voice_recognition_mode);
+    setAzProbe({
+      ...conn.az_cli,
+      az_logged_in: Boolean(conn.azure_status?.logged_in),
+      user_name: conn.azure_status?.user || "",
+      subscription_name: conn.azure_status?.subscription_name || "",
+    });
     setSubsList(subs.items);
   };
 
@@ -484,11 +493,13 @@ export const SettingsAndOnboardingView: React.FC<{
           brain_deployment: brainDeployment,
           realtime_resource_name: rtResource,
           realtime_deployment: rtDeployment,
+          voice_recognition_mode: voiceEngineStrategy,
         }),
       });
       setWorkspaceMode(targetMode);
       setAzActionMsg(`已保存连接与自举大脑配置（当前模式：${targetMode === "azure_live" ? "Azure Live 真实生产资产" : "独立 Demo 沙箱"}）！`);
       await onRefreshAll();
+      await loadSettings();
     } finally {
       setSaving(false);
     }
@@ -634,12 +645,13 @@ export const SettingsAndOnboardingView: React.FC<{
               </span>
             </div>
 
-            <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[#F5F5F7] p-1 text-[12px]">
+            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 rounded-xl bg-[#F5F5F7] p-1 text-[11.5px]">
               {(
                 [
-                  ["az_cli", "本机 az 混合加速"],
-                  ["service_principal", "纯 HTTPS SP 免 CLI"],
-                  ["bearer_token", "直传 Bearer Token"],
+                  ["az_cli", "az CLI 登录"],
+                  ["managed_identity", "VM 托管身份"],
+                  ["service_principal", "SP 免 CLI"],
+                  ["bearer_token", "Bearer 令牌"],
                 ] as const
               ).map(([m, label]) => (
                 <button
@@ -736,6 +748,23 @@ export const SettingsAndOnboardingView: React.FC<{
                   <input type="checkbox" checked={preferAzCli} onChange={(e) => setPreferAzCli(e.target.checked)} />
                   写操作优先调用本机原生 `az` CLI 并生成等效审计命令
                 </label>
+              </div>
+            ) : authMethod === "managed_identity" ? (
+              <div className="rounded-xl border border-emerald-500/25 bg-emerald-50/60 p-4 space-y-2.5 text-[12px]">
+                <div className="font-semibold text-emerald-950">
+                  ✓ Azure Linux / Ubuntu VM 原生托管身份 (IMDS `169.254.169.254` · 零 CLI 零明文密钥)
+                </div>
+                <p className="text-[11px] text-emerald-900/90 leading-relaxed">
+                  无需在 Ubuntu 服务器安装 `az` CLI 或存放任何密码。只需在 Azure Portal 给该 VM 开启「系统分配的托管标识」并授予目标订阅/资源的 `Reader` + `Cognitive Services OpenAI User` 角色即可自动续期免密通行。
+                </p>
+                <input
+                  placeholder="可选：用户分配托管标识 Client ID（使用系统分配标识请留空）"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={clientId}
+                  onChange={(e) => setClientId(e.target.value)}
+                  className="w-full rounded-xl border border-black/10 bg-white px-3 py-2 font-mono-tabular text-[11.5px]"
+                />
               </div>
             ) : authMethod === "bearer_token" ? (
               <div className="space-y-2 text-[12px]">
@@ -969,15 +998,20 @@ export const SettingsAndOnboardingView: React.FC<{
             <div key={ac.id} className="rounded-2xl border border-black/[0.06] bg-[#F5F5F7]/60 p-4 flex flex-col justify-between gap-3">
               <div className="flex items-start justify-between gap-2">
                 <div>
-                  <div className="flex items-center gap-2">
-                    <span className={`h-2 w-2 rounded-full ${ac.enabled ? "bg-emerald-500" : "bg-[#86868B]"}`} />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className={`h-2 w-2 rounded-full ${ac.enabled && ac.auth_ready !== false ? "bg-emerald-500" : "bg-amber-500"}`} />
                     <span className="text-[13px] font-semibold text-[#1D1D1F]">{ac.alias}</span>
                     <span className="rounded bg-white px-2 py-0.5 text-[10px] font-mono-tabular border border-black/[0.05]">
                       {ac.cloud_env}
                     </span>
+                    <span className="rounded bg-[#0071E3]/10 px-2 py-0.5 text-[10px] font-mono-tabular text-[#0071E3]">
+                      {ac.auth_type}
+                    </span>
                   </div>
                   <div className="mt-1 text-[11px] font-mono-tabular text-[#515154]">
-                    模式: {ac.auth_type} {ac.user_principal ? `· ${ac.user_principal}` : ""} · 已发现 {ac.discovered_subscriptions.length} 个订阅
+                    {ac.user_principal ? `${ac.user_principal} · ` : ""}
+                    {ac.tenant_id ? `Tenant: ${ac.tenant_id.slice(0, 8)}... · ` : ""}
+                    已发现 {ac.discovered_subscriptions.length} 个订阅
                   </div>
                 </div>
 
@@ -1001,22 +1035,67 @@ export const SettingsAndOnboardingView: React.FC<{
                 )}
               </div>
 
+              {ac.discovered_subscriptions.length > 0 && ac.id !== "acct-host-default" && (
+                <div className="rounded-xl bg-white/80 border border-black/[0.05] p-2.5 space-y-1">
+                  <div className="text-[10px] font-medium text-[#86868B]">
+                    勾选该账号需纳管的订阅（全不勾默认纳管全部 {ac.discovered_subscriptions.length} 个）：
+                  </div>
+                  <div className="max-h-24 overflow-y-auto space-y-1">
+                    {ac.discovered_subscriptions.map((ds) => {
+                      const checked = ac.selected_subscriptions.includes(ds.subscription_id);
+                      return (
+                        <label key={ds.subscription_id} className="flex items-center justify-between text-[11px] cursor-pointer">
+                          <span className="flex items-center gap-1.5 truncate">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={async () => {
+                                const nextSel = checked
+                                  ? ac.selected_subscriptions.filter((x) => x !== ds.subscription_id)
+                                  : [...ac.selected_subscriptions, ds.subscription_id];
+                                await apiFetch(`/api/v1/accounts/${ac.id}`, {
+                                  method: "PATCH",
+                                  body: JSON.stringify({ selected_subscriptions: nextSel }),
+                                });
+                                await loadSettings();
+                                await onRefreshAll();
+                              }}
+                            />
+                            <span className="truncate text-[#1D1D1F]">{ds.subscription_name}</span>
+                          </span>
+                          <span className="font-mono-tabular text-[10px] text-[#86868B]">{ds.subscription_id.slice(0, 8)}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {ac.auth_type === "isolated_az_profile" && (
-                <div className="flex items-center justify-between gap-2 pt-1">
-                  <span className="text-[10px] font-mono-tabular text-[#86868B] truncate">隔离目录: {ac.az_config_dir.split("/").slice(-2).join("/")}</span>
-                  <ActionButton
-                    size="sm"
-                    variant="blue"
-                    label="扫码登录此隔离账号"
-                    busyLabel="申请验证码..."
-                    doneLabel="验证码已生成"
-                    onClick={async () => {
-                      const flow = await apiFetch<{ user_code?: string; verification_url?: string }>(`/api/v1/accounts/${ac.id}/device-login`, {
-                        method: "POST",
-                      });
-                      setAcctDeviceCode({ accountId: ac.id, code: flow.user_code, url: flow.verification_url });
-                    }}
-                  />
+                <div className="space-y-1.5 pt-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-mono-tabular text-[#86868B] truncate">
+                      隔离目录: {ac.az_config_dir.split("/").slice(-2).join("/")}
+                    </span>
+                    <ActionButton
+                      size="sm"
+                      variant="blue"
+                      label="扫码登录此隔离账号"
+                      busyLabel="申请验证码..."
+                      doneLabel="验证码已生成"
+                      onClick={async () => {
+                        const flow = await apiFetch<{ user_code?: string; verification_url?: string }>(`/api/v1/accounts/${ac.id}/device-login`, {
+                          method: "POST",
+                        });
+                        setAcctDeviceCode({ accountId: ac.id, code: flow.user_code, url: flow.verification_url });
+                      }}
+                    />
+                  </div>
+                  {ac.pkce_login_cli && (
+                    <div className="rounded-lg bg-white px-2.5 py-1.5 text-[10px] font-mono-tabular text-[#515154] truncate" title={ac.pkce_login_cli}>
+                      企业 CA 兼容终端登录: {ac.pkce_login_cli}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1056,13 +1135,47 @@ export const SettingsAndOnboardingView: React.FC<{
             </select>
             <select
               value={newAcctAuth}
-              onChange={(e) => setNewAcctAuth(e.target.value as "isolated_az_profile" | "service_principal")}
+              onChange={(e) => setNewAcctAuth(e.target.value as typeof newAcctAuth)}
               className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5"
             >
-              <option value="isolated_az_profile">隔离 az 扫码登录 (不顶掉现有账号)</option>
-              <option value="service_principal">Service Principal (免 CLI)</option>
+              <option value="isolated_az_profile">隔离 az 账号沙箱 (不顶掉默认 ~/.azure)</option>
+              <option value="service_principal">Service Principal (免 CLI · 推荐跨租户生产)</option>
+              <option value="managed_identity">Azure VM 托管身份 (IMDS · 免密钥)</option>
+              <option value="bearer_token">短期 Bearer Token (快速诊断)</option>
             </select>
           </div>
+
+          {newAcctAuth === "isolated_az_profile" && (
+            <input
+              placeholder="可选：指定目标 Entra Tenant ID（多租户/B2B 访客账号建议填写）"
+              autoComplete="off"
+              spellCheck={false}
+              value={newSpTenant}
+              onChange={(e) => setNewSpTenant(e.target.value)}
+              className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 font-mono-tabular"
+            />
+          )}
+
+          {newAcctAuth === "managed_identity" && (
+            <input
+              placeholder="可选：用户分配托管标识 Client ID（系统分配托管标识留空即可）"
+              autoComplete="off"
+              spellCheck={false}
+              value={newSpClient}
+              onChange={(e) => setNewSpClient(e.target.value)}
+              className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 font-mono-tabular"
+            />
+          )}
+
+          {newAcctAuth === "bearer_token" && (
+            <MaskedSecretInput
+              placeholder="粘贴该租户的 Entra ARM Bearer Token"
+              value={newBearerTok}
+              onChange={setNewBearerTok}
+              ariaLabel="Secondary Account Bearer Token"
+              className="rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-1.5 text-[12px]"
+            />
+          )}
 
           {newAcctAuth === "service_principal" && (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
@@ -1112,10 +1225,12 @@ export const SettingsAndOnboardingView: React.FC<{
                     tenant_id: newSpTenant,
                     client_id: newSpClient,
                     client_secret: newSpSecret,
+                    bearer_token: newBearerTok,
                   }),
                 });
                 setNewAcctAlias("");
                 setNewSpSecret("");
+                setNewBearerTok("");
                 await loadSettings();
                 await onRefreshAll();
                 return true;

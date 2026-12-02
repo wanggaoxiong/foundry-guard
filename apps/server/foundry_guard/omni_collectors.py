@@ -322,8 +322,11 @@ class OmniTelemetryCollector:
         for item in entries:
             if not isinstance(item, dict):
                 continue
+            # Skip LiteLLM daily summary objects if returned without request-level IDs
             raw_id = str(item.get("request_id") or item.get("id") or item.get("call_id") or "")
             if not raw_id:
+                if "spend" in item and "date" in item and "model" not in item:
+                    continue
                 raw_id = hashlib.sha256(str(item).encode()).hexdigest()[:16]
             ext_uid = f"litellm:{raw_id}"
 
@@ -332,6 +335,11 @@ class OmniTelemetryCollector:
                     skipped_dup += 1
                     continue
                 res_region_map = {r["name"]: r["region"] for r in conn.execute("SELECT name, region FROM foundry_resources").fetchall()}
+                gw_node = conn.execute("SELECT * FROM gateway_nodes WHERE id = ?", (node_id,)).fetchone()
+                dep_lookup = {
+                    r["deployment_name"]: (r["resource_name"], r["region"], r["model_name"])
+                    for r in conn.execute("SELECT deployment_name, resource_name, region, model_name FROM foundry_deployments").fetchall()
+                }
 
             meta = item.get("metadata") or (item.get("litellm_params") or {}).get("metadata") or {}
             email = str(
@@ -342,10 +350,19 @@ class OmniTelemetryCollector:
             )
             team = str(item.get("team_id") or meta.get("user_api_key_team_alias") or "LiteLLM Gateway")
             client_ip = str(meta.get("requester_ip_address") or item.get("requester_ip_address") or "10.0.0.1")
-            model_name = str(item.get("model") or item.get("model_group") or "gpt-5.4").replace("azure/", "")
+            dep_name = str(item.get("model") or item.get("model_group") or "gpt-5.4").replace("azure/", "").replace("openai/", "")
+            model_name = dep_lookup[dep_name][2] if dep_name in dep_lookup else dep_name
             api_base = str(item.get("api_base") or (item.get("litellm_params") or {}).get("api_base") or "")
             res_name = _parse_foundry_resource_from_url(api_base)
-            region = res_region_map.get(res_name, "eastus2")
+            if res_name not in res_region_map:
+                if gw_node and gw_node["upstream_resource_name"]:
+                    res_name = str(gw_node["upstream_resource_name"])
+                elif dep_name in dep_lookup:
+                    res_name = dep_lookup[dep_name][0]
+            region = res_region_map.get(
+                res_name,
+                (str(gw_node["upstream_region"]) if gw_node and gw_node["upstream_region"] else dep_lookup.get(dep_name, ("", "eastus2", ""))[1]),
+            )
 
             # Extract usage across LiteLLM webhook / spend-log shapes
             resp_obj = item.get("response") or item.get("response_obj") or {}
@@ -372,7 +389,7 @@ class OmniTelemetryCollector:
                 auth_mode="key_vault",
                 region=region,
                 resource_name=res_name,
-                deployment_name=model_name,
+                deployment_name=dep_name,
                 model_name=model_name,
                 wire_api="responses",
                 status_code=status_code,
@@ -431,7 +448,7 @@ class OmniTelemetryCollector:
                 status_note = "ok"
                 try:
                     if node["engine"] == "litellm":
-                        resp = http.get(f"{endpoint}/spend/logs", headers=headers)
+                        resp = http.get(f"{endpoint}/spend/logs?summarize=false", headers=headers)
                         if resp.status_code == 200:
                             logs_payload = resp.json()
                             items = logs_payload if isinstance(logs_payload, list) else logs_payload.get("data", [])
@@ -480,6 +497,10 @@ class OmniTelemetryCollector:
                 total_ingested += node_ingested
                 details.append({"node_id": nid, "engine": node["engine"], "status": status_note, "ingested": node_ingested})
 
+        poll_status_map = self.db.get_setting("gateway_poll_status") or {}
+        for d_item in details:
+            poll_status_map[d_item["node_id"]] = {"status": d_item["status"], "polled_at": now_iso}
+        self.db.set_setting("gateway_poll_status", poll_status_map)
         self.last_gateway_poll_iso = now_iso
         return {"polled_nodes": len(nodes), "total_ingested": total_ingested, "polled_at": now_iso, "details": details}
 
@@ -494,8 +515,8 @@ class OmniTelemetryCollector:
         hit_existing = False
         with self.db.connect() as conn:
             dep_lookup = {
-                r["deployment_name"]: (r["resource_name"], r["region"])
-                for r in conn.execute("SELECT deployment_name, resource_name, region FROM foundry_deployments").fetchall()
+                r["deployment_name"]: (r["resource_name"], r["region"], r["model_name"])
+                for r in conn.execute("SELECT deployment_name, resource_name, region, model_name FROM foundry_deployments").fetchall()
             }
 
         for item in items:
@@ -527,7 +548,8 @@ class OmniTelemetryCollector:
             elif isinstance(other_raw, dict):
                 cache_read = int(other_raw.get("cache_tokens") or other_raw.get("prompt_cache_hit_tokens") or 0)
 
-            mapped_res, mapped_reg = dep_lookup.get(model_name, ("", ""))
+            mapped_res, mapped_reg, mapped_model = dep_lookup.get(model_name, ("", "", model_name))
+            resolved_model_name = mapped_model or model_name
             final_res = upstream_res or mapped_res or f"newapi:{node_id}"
             final_reg = upstream_reg or mapped_reg or "eastus2"
 
@@ -550,7 +572,7 @@ class OmniTelemetryCollector:
                 region=final_reg,
                 resource_name=final_res,
                 deployment_name=model_name,
-                model_name=model_name,
+                model_name=resolved_model_name,
                 wire_api="chat",
                 status_code=200,
                 ttft_ms=int(latency_ms * 0.3),

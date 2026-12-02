@@ -146,6 +146,12 @@ class Database:
                 src_conn.close()
         try:
             os.chmod(dest, 0o600)
+            if self.db_path != ":memory:":
+                master_src = Path(self.db_path).parent / ".master.key"
+                if master_src.is_file():
+                    master_dst = dest.with_name(f"{dest.name}.master.key")
+                    master_dst.write_bytes(master_src.read_bytes())
+                    os.chmod(master_dst, 0o600)
         except OSError:
             pass
         return str(dest)
@@ -218,6 +224,16 @@ class Database:
                     PRIMARY KEY (region, model_family, sku)
                 );
 
+                CREATE TABLE IF NOT EXISTS subscription_regional_quotas (
+                    subscription_id TEXT NOT NULL,
+                    region TEXT NOT NULL,
+                    model_family TEXT NOT NULL,
+                    sku TEXT NOT NULL,
+                    total_tpm_k INTEGER NOT NULL,
+                    used_tpm_k INTEGER NOT NULL,
+                    PRIMARY KEY (subscription_id, region, model_family, sku)
+                );
+
                 CREATE TABLE IF NOT EXISTS model_pricing (
                     model_name TEXT PRIMARY KEY,
                     input_per_1m REAL NOT NULL,
@@ -275,6 +291,7 @@ class Database:
                     virtual_key_masked TEXT NOT NULL,
                     allowed_regions_json TEXT NOT NULL,
                     allowed_models_json TEXT NOT NULL,
+                    allowed_resources_json TEXT NOT NULL DEFAULT '["*"]',
                     rpm_limit INTEGER NOT NULL,
                     tpm_limit INTEGER NOT NULL,
                     daily_budget_usd REAL NOT NULL,
@@ -364,7 +381,9 @@ class Database:
                     last_checked_at TEXT NOT NULL,
                     upstream_mode TEXT NOT NULL DEFAULT 'fg_bridge',
                     upstream_resource_name TEXT NOT NULL DEFAULT '',
-                    upstream_region TEXT NOT NULL DEFAULT ''
+                    upstream_region TEXT NOT NULL DEFAULT '',
+                    fg_bridge_url TEXT NOT NULL DEFAULT '',
+                    bind_host TEXT NOT NULL DEFAULT '127.0.0.1'
                 );
 
                 CREATE TABLE IF NOT EXISTS alert_rules (
@@ -549,6 +568,7 @@ class Database:
                 ("prev_key_expires_at", "TEXT NOT NULL DEFAULT ''"),
                 ("monthly_budget_usd", "REAL NOT NULL DEFAULT 500.0"),
                 ("budget_exceeded_until", "TEXT NOT NULL DEFAULT ''"),
+                ("allowed_resources_json", "TEXT NOT NULL DEFAULT '[\"*\"]'"),
             ]:
                 if col_name not in p_cols:
                     conn.execute(f"ALTER TABLE principals ADD COLUMN {col_name} {col_def}")
@@ -558,6 +578,8 @@ class Database:
                 ("upstream_mode", "TEXT NOT NULL DEFAULT 'fg_bridge'"),
                 ("upstream_resource_name", "TEXT NOT NULL DEFAULT ''"),
                 ("upstream_region", "TEXT NOT NULL DEFAULT ''"),
+                ("fg_bridge_url", "TEXT NOT NULL DEFAULT ''"),
+                ("bind_host", "TEXT NOT NULL DEFAULT '127.0.0.1'"),
             ]:
                 if col_name not in g_cols:
                     conn.execute(f"ALTER TABLE gateway_nodes ADD COLUMN {col_name} {col_def}")
@@ -881,9 +903,9 @@ class Database:
                         """
                         INSERT INTO principals (
                             id, email, display_name, team, role, auth_mode, virtual_key, virtual_key_masked,
-                            allowed_regions_json, allowed_models_json, rpm_limit, tpm_limit, daily_budget_usd,
+                            allowed_regions_json, allowed_models_json, allowed_resources_json, rpm_limit, tpm_limit, daily_budget_usd,
                             allowed_ips_json, status, created_at, virtual_key_hash, monthly_budget_usd
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             "usr-admin-live",
@@ -894,7 +916,8 @@ class Database:
                             "entra_rbac",
                             "[sha256-hashed-only]",
                             masked,
-                            json.dumps(["eastus", "eastus2", "swedencentral", "westus3"]),
+                            json.dumps([]),
+                            json.dumps(["*"]),
                             json.dumps(["*"]),
                             300,
                             1000000,
@@ -904,6 +927,18 @@ class Database:
                             now_iso,
                             hash_virtual_key(raw_vk),
                             2000.0,
+                        ),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO platform_settings (key, value_json, updated_at)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                        """,
+                        (
+                            "codex_sync_keys",
+                            json.dumps({"usr-admin-live": self.encrypt_secret(raw_vk)}),
+                            now_iso,
                         ),
                     )
                 return
@@ -1218,13 +1253,14 @@ class Database:
                 "grace_expires_at": grace_exp,
             }
 
-    def ensure_service_bridge_principal(self, alias_tag: str = "gw-bridge") -> str:
+    def ensure_service_bridge_principal(self, alias_tag: str = "gw-bridge", allowed_resources: list[str] | None = None) -> str:
         """Creates or rotates a dedicated long-lived gateway bridge Virtual Key for NewAPI / LiteLLM -> :8787/v1."""
         email = f"{alias_tag}@gateway-bridge.local"
         now_iso = utc_now_iso()
         raw_vk = f"fg-vk-bridge-{secrets.token_hex(10)}"
         masked = f"{raw_vk[:10]}••••••••{raw_vk[-4:]}"
         vk_hash = hash_virtual_key(raw_vk)
+        res_json = json.dumps(allowed_resources if allowed_resources else ["*"])
         with self.connect() as conn:
             existing = conn.execute("SELECT id, virtual_key_hash FROM principals WHERE email = ?", (email,)).fetchone()
             if existing:
@@ -1232,19 +1268,20 @@ class Database:
                 conn.execute(
                     """
                     UPDATE principals
-                    SET virtual_key_masked = ?, virtual_key_hash = ?, prev_virtual_key_hash = ?, prev_key_expires_at = ?, status = 'active'
+                    SET virtual_key_masked = ?, virtual_key_hash = ?, prev_virtual_key_hash = ?, prev_key_expires_at = ?,
+                        allowed_regions_json = '[]', allowed_resources_json = ?, status = 'active'
                     WHERE id = ?
                     """,
-                    (masked, vk_hash, existing["virtual_key_hash"] or "", grace_exp, existing["id"]),
+                    (masked, vk_hash, existing["virtual_key_hash"] or "", grace_exp, res_json, existing["id"]),
                 )
             else:
                 conn.execute(
                     """
                     INSERT INTO principals (
                         id, email, display_name, team, role, auth_mode, virtual_key, virtual_key_masked,
-                        allowed_regions_json, allowed_models_json, rpm_limit, tpm_limit, daily_budget_usd,
+                        allowed_regions_json, allowed_models_json, allowed_resources_json, rpm_limit, tpm_limit, daily_budget_usd,
                         allowed_ips_json, status, created_at, virtual_key_hash, monthly_budget_usd
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         f"usr-gw-{secrets.token_hex(3)}",
@@ -1255,8 +1292,9 @@ class Database:
                         "entra_rbac",
                         "[sha256-hashed-only]",
                         masked,
-                        json.dumps(["eastus", "eastus2", "swedencentral", "westus3", "japaneast"]),
+                        json.dumps([]),
                         json.dumps(["*"]),
+                        res_json,
                         10000,
                         20000000,
                         5000.0,

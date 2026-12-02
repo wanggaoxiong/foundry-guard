@@ -2118,6 +2118,215 @@ def test_v501_classic_openai_vs_foundry_badge_fold_and_azure_policy_disable_loca
         bundle.azure_ctl.mode = orig_mode
 
 
+def test_v51_ubuntu_imds_multiacct_isolation_gateway_idempotency_and_appsec(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from foundry_guard import multi_account_and_consent
+    from foundry_guard.main import create_app
+
+    # 1. Verify Ubuntu Turnkey Installer dry-run + Bootstrap `--bind-host 127.0.0.1` UFW safety & env vars
+    ubuntu_sh = REPO_ROOT / "deploy" / "install-ubuntu.sh"
+    u_proc = subprocess.run(["bash", str(ubuntu_sh), "--dry-run"], capture_output=True, text=True, check=True)
+    assert "Dry-run OK" in u_proc.stdout
+
+    gw_dir = tmp_path / "gw-ubuntu-safe"
+    b_proc = subprocess.run(
+        [
+            "bash",
+            str(BOOTSTRAP_SH),
+            "--engine",
+            "litellm",
+            "--port",
+            "59421",
+            "--bind-host",
+            "127.0.0.1",
+            "--install-dir",
+            str(gw_dir),
+            "--dry-run",
+            "--json-only",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(b_proc.stdout)["action"] == "dry_run_prepared"
+    compose_txt = (gw_dir / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "127.0.0.1:59421:4000" in compose_txt
+    assert "FG_BRIDGE_VIRTUAL_KEY:" in compose_txt
+    assert "AZURE_AD_TOKEN:" in compose_txt
+
+    # 2. Verify Azure VM Managed Identity (IMDS) + Clean VM Multi-Account Detection when `~/.azure` is logged out!
+    monkeypatch.setattr(multi_account_and_consent, "fetch_imds_managed_identity_token", lambda res_url, client_id="": f"imds-tok-{res_url[-9:]}")
+    imds_acct = client.post(
+        "/api/v1/accounts",
+        json={
+            "alias": "Ubuntu VM Managed Identity",
+            "cloud_env": "AzureCloud",
+            "auth_type": "managed_identity",
+        },
+    ).json()
+    assert imds_acct["auth_type"] == "managed_identity"
+    assert imds_acct["auth_ready"] is True
+
+    bundle = client.app.state.demo_bundle
+    orig_mode = bundle.azure_ctl.mode
+    bundle.azure_ctl.mode = "live"
+    bundle.db.set_setting("connection_settings", {**bundle.db.get_setting("connection_settings"), "workspace_mode": "azure_live"})
+    monkeypatch.setattr(bundle.azure_ctl.az_manager, "resolve_az_binary", lambda: None)
+    bundle.azure_ctl.invalidate_caches()
+    try:
+        st_imds = bundle.azure_ctl.detect_az_cli_status(force=True)
+        assert st_imds["logged_in"] is True
+        assert st_imds["active_mode"] == "multi_account_pool_live"
+    finally:
+        bundle.azure_ctl.mode = orig_mode
+        bundle.azure_ctl.invalidate_caches()
+
+    # Verify deleting secondary account removes its profile cleanly
+    del_imds = client.delete(f"/api/v1/accounts/{imds_acct['id']}")
+    assert del_imds.status_code == 200
+
+    # 3. Verify Cross-Tenant / Multi-Account Principal Sub-Key Resource Isolation (`allowed_resources`) + `resource/model` Prefix!
+    sweden_only_key = client.post(
+        "/api/v1/principals",
+        json={
+            "email": "tenant-b-dev@partner.com",
+            "display_name": "Tenant B Scoped Dev",
+            "allowed_regions": [],
+            "allowed_models": ["*"],
+            "allowed_resources": ["foundry-sweden-hub"],
+        },
+    ).json()["virtual_key"]
+    hdr_b = {"Authorization": f"Bearer {sweden_only_key}"}
+
+    # GET /v1/models must expose ONLY deployments on foundry-sweden-hub (NOT foundry-eastus2-prod!)
+    m_list = client.get("/v1/models", headers=hdr_b).json()["data"]
+    assert all("foundry-sweden-hub" in m["owned_by"] for m in m_list)
+
+    # Calling gpt-5.4 (deployed ONLY on Tenant A's foundry-eastus2-prod) MUST be blocked with 403 resource_not_permitted!
+    cross_tenant_call = client.post("/v1/responses", headers=hdr_b, json={"model": "gpt-5.4", "input": "Attempt cross-tenant"})
+    assert cross_tenant_call.status_code == 403
+    assert cross_tenant_call.json()["error"]["code"] == "resource_not_permitted"
+
+    # Calling explicit `foundry-sweden-hub/claude-sonnet-4.5` succeeds 200 OK!
+    ok_scoped_call = client.post(
+        "/v1/responses",
+        headers=hdr_b,
+        json={"model": "foundry-sweden-hub/claude-sonnet-4.5", "input": "Allowed tenant call"},
+    )
+    assert ok_scoped_call.status_code == 200
+
+    # 4. Verify Docker `host.docker.internal` Bridge Rewrite, Auto-Generated `admin_key`, Bridge Multi-IP Exemption & ZERO 200% Double-Counting!
+    gw_boot = client.post(
+        "/api/v1/gateways/bootstrap",
+        json={
+            "target_type": "local",
+            "engine": "litellm",
+            "port": 59422,
+            "admin_key": "",
+            "upstream_mode": "fg_bridge",
+            "upstream_resource_name": "foundry-sweden-hub",
+            "fg_bridge_url": "http://127.0.0.1:8787/v1",
+            "dry_run": True,
+        },
+    ).json()
+    assert gw_boot["effective_bridge_url"] == "http://host.docker.internal:8787/v1"
+    assert gw_boot["generated_admin_key"].startswith("sk-fg-")
+    gw_items = client.get("/api/v1/gateways").json()["items"]
+    booted_node = next(g for g in gw_items if g["id"] == gw_boot["node_id"])
+    assert booted_node["has_admin_key"] == 1
+
+    # Issue a service-bridge key (sending realistic User-Agent: litellm/1.63.0!) and send 4 calls from 4 different IPs
+    # -> MUST NOT auto-freeze AND MUST NOT self-cancel to 0 before webhook arrives!
+    pulse_baseline = client.get("/api/v1/pulse?path_filter=all").json()["window_24h"]["total_requests"]
+    bridge_vk = bundle.db.ensure_service_bridge_principal(alias_tag="litellm-vm-test", allowed_resources=["foundry-sweden-hub"])
+    for idx, caller_ip in enumerate(["20.1.1.1", "20.2.2.2", "20.3.3.3", "20.4.4.4"]):
+        br_resp = client.post(
+            "/v1/responses",
+            headers={
+                "Authorization": f"Bearer {bridge_vk}",
+                "X-Forwarded-For": caller_ip,
+                "User-Agent": "litellm/1.63.0",
+            },
+            json={"model": "claude-sonnet-4.5", "input": f"Bridged req {idx}"},
+        )
+        assert br_resp.status_code == 200
+
+    # Before webhook arrives, the 4 bridge calls MUST be visible (+4, NOT self-cancelled to +0!)
+    pulse_before_wh = client.get("/api/v1/pulse?path_filter=all").json()["window_24h"]["total_requests"]
+    assert pulse_before_wh == pulse_baseline + 4
+
+    # Now ingest 4 matching LiteLLM end-user logs -> Pulse, 5D Ledger & Live Topology MUST deduplicate the 4 bridge hops (no 200% double billing!)
+    for idx in range(4):
+        client.post(
+            "/api/v1/telemetry/litellm-webhook",
+            json={
+                "call_id": f"vm-bridge-dedup-{idx}",
+                "user": f"vm-user-{idx}@contoso.com",
+                "model": "openai/claude-sonnet-4.5",
+                "api_base": "http://host.docker.internal:8787/v1",
+                "prompt_tokens": 2000,
+                "completion_tokens": 200,
+            },
+        )
+    pulse_after_wh = client.get("/api/v1/pulse?path_filter=all").json()["window_24h"]["total_requests"]
+    assert pulse_after_wh == pulse_before_wh
+    topo_live = client.get("/api/v1/topology/live?window_hours=24&account_id=acct-host-default").json()
+    sweden_target = next(t for t in topo_live["foundry_targets"] if t["name"] == "foundry-sweden-hub")
+    assert "litellm" in sweden_target["active_paths"]
+
+    # 5. Verify SPA Path Traversal Block (`/%2e%2e/...` MUST NEVER leak files outside apps/web/dist!)
+    trav_resp = client.get("/%2e%2e/%2e%2e/apps/server/pyproject.toml")
+    assert "[project]" not in trav_resp.text
+
+    # Verify 5D Ledger `account_id` / `subscription_id` scoping, `utc_offset_minutes`, and streaming CSV formula neutralization!
+    client.post(
+        "/api/v1/telemetry/ingest",
+        json={
+            "principal_email": "=cmd|' /C calc'!A0@evil.test",
+            "region": "swedencentral",
+            "resource_name": "foundry-sweden-hub",
+            "deployment_name": "claude-sonnet-4.5",
+            "model_name": "claude-sonnet-4.5",
+            "usage": {"uncached_input_tokens": 1000, "output_tokens": 100},
+        },
+    )
+    csv_resp = client.get("/api/v1/ledger/export.csv?window_hours=24&utc_offset_minutes=480")
+    assert csv_resp.status_code == 200
+    assert "\"'=cmd|" in csv_resp.text
+    scoped_empty = client.get("/api/v1/ledger/analytics?subscription_id=non-existent-sub-999").json()
+    assert scoped_empty["totals"]["calls"] == 0
+
+    # 5. Verify AppSec Guards: SSH Option Injection RCE Block, IMDS SSRF Block, Member Blocked from Non-Preview `/codex/profile`, & Logout!
+    ssh_inj = client.post(
+        "/api/v1/gateways/bootstrap",
+        json={"target_type": "ssh", "ssh_host": "-oProxyCommand=id", "engine": "litellm", "dry_run": True},
+    )
+    assert ssh_inj.status_code == 400
+
+    ssrf_inj = client.post(
+        "/api/v1/gateways/bootstrap",
+        json={"target_type": "external_url", "external_endpoint": "http://169.254.169.254/metadata/identity", "engine": "litellm"},
+    )
+    assert ssrf_inj.status_code == 400
+
+    monkeypatch.setenv("FG_REQUIRE_CONSOLE_AUTH", "true")
+    monkeypatch.setenv("FG_ADMIN_PASSCODE", "ubuntu-vm-pass-2026")
+    app_vm = create_app(db_path=str(tmp_path / "vm_auth.db"))
+    with TestClient(app_vm) as c_vm:
+        mem_tok = c_vm.post(
+            "/api/v1/auth/login",
+            json={"email": "viewer@contoso.com", "passcode": "ubuntu-vm-pass-2026", "role": "member"},
+        ).json()["session_token"]
+        # Member can read preview_only=true, but MUST get 403 on preview_only=false (prevents Virtual Key theft!)
+        assert c_vm.get("/api/v1/codex/profile?preview_only=true", headers={"X-FG-Session": mem_tok}).status_code == 200
+        assert c_vm.get("/api/v1/codex/profile?preview_only=false", headers={"X-FG-Session": mem_tok}).status_code == 403
+        # Logout invalidates session immediately
+        assert c_vm.post("/api/v1/auth/logout", headers={"X-FG-Session": mem_tok}).status_code == 200
+        assert c_vm.get("/api/v1/pulse", headers={"X-FG-Session": mem_tok}).status_code == 401
+
+
+
 
 
 

@@ -16,10 +16,16 @@ services:
       - FG_PORT=8787
       - FG_AZURE_MODE=${FG_AZURE_MODE:-auto}
       - FG_REQUIRE_CONSOLE_AUTH=${FG_REQUIRE_CONSOLE_AUTH:-true}
+      - FG_AUTO_INIT_PASSCODE=${FG_AUTO_INIT_PASSCODE:-true}
       - FG_ADMIN_PASSCODE=${FG_ADMIN_PASSCODE:-${FG_ADMIN_TOKEN:-}}
+      - FG_TRUSTED_PROXIES=${FG_TRUSTED_PROXIES:-127.0.0.1/32,::1/128,172.16.0.0/12}
       - FG_CORS_ORIGINS=${FG_CORS_ORIGINS:-http://localhost:8787,http://127.0.0.1:8787}
     volumes:
       - foundry_guard_data:/data
+    networks:
+      default:
+        aliases:
+          - server
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/api/v1/health')"]
       interval: 10s
@@ -31,18 +37,26 @@ services:
     container_name: foundry-guard-guardian
     restart: unless-stopped
     profiles: ["sidecar"]
+    working_dir: /compose
     environment:
       - FG_IMAGE=${FG_IMAGE:-ghcr.io/wanggaoxiong/foundry-guard:latest}
       - FG_CONTAINER_NAME=foundry-guard-server
       - FG_HEALTH_URL=http://server:8787
       - FG_POLL_SECONDS=${FG_POLL_SECONDS:-180}
+      - FG_ADMIN_PASSCODE=${FG_ADMIN_PASSCODE:-${FG_ADMIN_TOKEN:-}}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - foundry_guard_data:/data
+      - ./docker-compose.yml:/compose/docker-compose.yml:ro
       - ./guardian-sidecar.sh:/usr/local/bin/guardian-sidecar.sh:ro
     entrypoint: ["/bin/sh", "/usr/local/bin/guardian-sidecar.sh"]
     depends_on:
       - server
 
+networks:
+  default:
+    name: foundry_guard_net
+
 volumes:
   foundry_guard_data:
+    name: foundry_guard_data

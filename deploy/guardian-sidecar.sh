@@ -41,15 +41,24 @@ while true; do
     continue
   fi
 
-  echo "[guardian] New digest detected (${NEW_DIGEST}). Recording prev_digest=${CUR_DIGEST} and snapshotting SQLite..."
-  [ -f /data/foundry_guard_live.db ] && cp -p /data/foundry_guard_live.db "/data/foundry_guard_live.db.pre-upgrade" || true
+  echo "[guardian] New digest detected (${NEW_DIGEST}). Recording prev_digest=${CUR_DIGEST} and snapshotting SQLite + master key..."
+  docker exec "$CONTAINER" python -c "import sqlite3; s=sqlite3.connect('/data/foundry_guard_live.db'); d=sqlite3.connect('/data/foundry_guard_live.db.pre-upgrade'); s.backup(d); d.close(); s.close()" 2>/dev/null || true
+  [ -f /data/.master.key ] && cp -p /data/.master.key /data/.master.key.pre-upgrade || true
   echo "$CUR_DIGEST" > /data/prev_healthy_digest.txt
 
   docker tag "$CUR_DIGEST" foundry-guard:rollback-prev 2>/dev/null || true
-  docker stop "$CONTAINER" >/dev/null 2>&1 || true
-  docker rm "$CONTAINER" >/dev/null 2>&1 || true
-  docker run -d --name "$CONTAINER" --restart unless-stopped \
-    -p 8787:8787 -v foundry_guard_data:/data "$IMAGE" >/dev/null
+  if [ -f /compose/docker-compose.yml ] && docker compose version >/dev/null 2>&1; then
+    docker compose -f /compose/docker-compose.yml up -d --no-deps server >/dev/null
+  else
+    docker stop "$CONTAINER" >/dev/null 2>&1 || true
+    docker rm "$CONTAINER" >/dev/null 2>&1 || true
+    docker run -d --name "$CONTAINER" --restart unless-stopped \
+      --network foundry_guard_net --network-alias server \
+      -e FG_DB_PATH=/data/foundry_guard_live.db -e FG_HOST=0.0.0.0 -e FG_PORT=8787 \
+      -e FG_REQUIRE_CONSOLE_AUTH=true -e FG_AUTO_INIT_PASSCODE=true \
+      -e FG_ADMIN_PASSCODE="${FG_ADMIN_PASSCODE:-}" \
+      -p 8787:8787 -v foundry_guard_data:/data "$IMAGE" >/dev/null
+  fi
 
   if three_point_probe; then
     echo "[guardian] Upgrade to ${NEW_DIGEST} passed 3-point probe!"
@@ -58,9 +67,21 @@ while true; do
     echo "$NEW_DIGEST" >> "$QUARANTINE_FILE"
     docker stop "$CONTAINER" >/dev/null 2>&1 || true
     docker rm "$CONTAINER" >/dev/null 2>&1 || true
-    [ -f /data/foundry_guard_live.db.pre-upgrade ] && cp -p /data/foundry_guard_live.db.pre-upgrade /data/foundry_guard_live.db || true
-    docker run -d --name "$CONTAINER" --restart unless-stopped \
-      -p 8787:8787 -v foundry_guard_data:/data foundry-guard:rollback-prev >/dev/null
+    if [ -f /data/foundry_guard_live.db.pre-upgrade ]; then
+      rm -f /data/foundry_guard_live.db-wal /data/foundry_guard_live.db-shm
+      cp -p /data/foundry_guard_live.db.pre-upgrade /data/foundry_guard_live.db || true
+    fi
+    [ -f /data/.master.key.pre-upgrade ] && cp -p /data/.master.key.pre-upgrade /data/.master.key || true
+    if [ -f /compose/docker-compose.yml ] && docker compose version >/dev/null 2>&1; then
+      FG_IMAGE="foundry-guard:rollback-prev" docker compose -f /compose/docker-compose.yml up -d --no-deps server >/dev/null
+    else
+      docker run -d --name "$CONTAINER" --restart unless-stopped \
+        --network foundry_guard_net --network-alias server \
+        -e FG_DB_PATH=/data/foundry_guard_live.db -e FG_HOST=0.0.0.0 -e FG_PORT=8787 \
+        -e FG_REQUIRE_CONSOLE_AUTH=true -e FG_AUTO_INIT_PASSCODE=true \
+        -e FG_ADMIN_PASSCODE="${FG_ADMIN_PASSCODE:-}" \
+        -p 8787:8787 -v foundry_guard_data:/data foundry-guard:rollback-prev >/dev/null
+    fi
     echo "[guardian] Rolled back cleanly to healthy ${CUR_DIGEST}."
   fi
 done

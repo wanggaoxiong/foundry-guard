@@ -242,7 +242,12 @@ class BenchmarkAndFinOpsEngine:
             actual_out_tokens = out_tokens
             actual_in_tokens = est_input_tokens
 
-            if req.live_probe and bearer and res and res.get("endpoint") and "foundry-" not in res["endpoint"]:
+            is_demo_seed_res = bool(res and res.get("name") in ("foundry-eastus2-prod", "foundry-sweden-hub", "foundry-westus3-research"))
+            res_bearer = bearer
+            if req.live_probe and res and hasattr(self.token_provider, "__self__") and hasattr(self.token_provider.__self__, "get_resource_cognitive_token"):
+                res_bearer = self.token_provider.__self__.get_resource_cognitive_token(res) or bearer
+
+            if req.live_probe and res_bearer and res and res.get("endpoint") and not is_demo_seed_res:
                 endpoint = str(res["endpoint"]).rstrip("/")
                 url = f"{endpoint}/openai/deployments/{model_id}/chat/completions?api-version=2025-04-01-preview"
                 t0 = time.perf_counter()
@@ -254,7 +259,7 @@ class BenchmarkAndFinOpsEngine:
                         with client.stream(
                             "POST",
                             url,
-                            headers={"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"},
+                            headers={"Authorization": f"Bearer {res_bearer}", "Content-Type": "application/json"},
                             json={
                                 "messages": [{"role": "user", "content": prompt}],
                                 "max_completion_tokens": min(160, out_tokens),

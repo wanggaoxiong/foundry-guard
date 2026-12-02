@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx
 
-from .crypto_and_redaction import redact_sensitive_text
+from .crypto_and_redaction import redact_sensitive_text, validate_safe_outbound_url
 from .database import Database, utc_now_iso
 from .security_and_azure import AzureFoundryControlEngine
 
@@ -124,7 +124,8 @@ class AlertAndGuardrailEngine:
             webhook = notif_cfg.get("teams_webhook_url", "").strip()
             if webhook:
                 try:
-                    resp = httpx.post(webhook, json=teams_card, timeout=4.0)
+                    safe_wh = validate_safe_outbound_url(webhook, "Teams Webhook")
+                    resp = httpx.post(safe_wh, json=teams_card, timeout=4.0)
                     delivery_results["teams"] = f"sent_http_{resp.status_code}"
                 except Exception as exc:
                     delivery_results["teams"] = f"webhook_error:{exc.__class__.__name__}"
@@ -139,7 +140,8 @@ class AlertAndGuardrailEngine:
             elif sms_hook:
                 sms_body = {"to": sms_to, "message": f"[FoundryGuard {severity.upper()}] {title} — {auto_action_taken}"}
                 try:
-                    resp = httpx.post(sms_hook, json=sms_body, timeout=4.0)
+                    safe_sms = validate_safe_outbound_url(sms_hook, "SMS Webhook")
+                    resp = httpx.post(safe_sms, json=sms_body, timeout=4.0)
                     delivery_results["sms"] = f"sent_http_{resp.status_code}"
                     self.db.log_meta_cost(
                         feature_key="sms_security_alert",
@@ -383,8 +385,10 @@ class AlertAndGuardrailEngine:
             channels = json.loads(rule["channels_json"])
             window_cutoff = (now - timedelta(minutes=int(rule["window_minutes"]))).replace(microsecond=0).isoformat()
 
-            # 1. Multi-IP / Cross-Geo Token Theft Detection (ignores corporate NAT allowlisted IPs)
+            # 1. Multi-IP / Cross-Geo Token Theft Detection (ignores corporate NAT allowlisted IPs & internal gateway bridge hops)
             if rule["metric_type"] == "multi_ip_anomaly":
+                if email.endswith("@gateway-bridge.local") or (principal and principal["role"] == "service-principal"):
+                    continue
                 if _ip_in_allowlist(invocation["client_ip"], allowed_ips):
                     continue
                 with self.db.connect() as conn:

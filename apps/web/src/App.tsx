@@ -400,7 +400,7 @@ export const App: React.FC = () => {
             </div>
             <div>
               <div className="text-[14px] font-semibold tracking-tight text-[#1D1D1F]">Foundry Guard</div>
-              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance · v5.0.2</div>
+              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance · v5.1</div>
             </div>
           </div>
 
@@ -647,6 +647,7 @@ export const App: React.FC = () => {
                   pulse={pulse}
                   pathFilter={pathFilter}
                   windowHours={windowHours}
+                  scopeKey={scopeKey}
                   gatewaysCount={gateways.length}
                   isRevalidating={pulseRevalidating}
                   onChangePathFilter={setPathFilter}
@@ -672,7 +673,11 @@ export const App: React.FC = () => {
 
               {/* 2.2 Idempotent LiteLLM / NewAPI Gateway Bootstrapper */}
               {activeTab === "gateways" && (
-                <GatewaysBootstrapView gateways={gateways} onRefreshGateways={refreshGatewaysOnly} />
+                <GatewaysBootstrapView
+                  gateways={gateways}
+                  resources={inventory.resources}
+                  onRefreshGateways={refreshGatewaysOnly}
+                />
               )}
 
               {/* 2.3 Dedicated Codex Fleet Parameter Center */}
@@ -732,6 +737,8 @@ export const App: React.FC = () => {
               {(activeTab === "ledger" || activeTab === "copilot_acr") && (
                 <UnifiedLedgerHubView
                   principals={principals}
+                  scopeKey={scopeKey}
+                  availableRegions={Array.from(new Set(inventory.resources.map((r) => r.region)))}
                   availableSubscriptions={
                     inventory.accounts?.flatMap((a) => a.discovered_subscriptions) || []
                   }

@@ -207,12 +207,14 @@ export interface CloudAccount {
   id: string;
   alias: string;
   cloud_env: "AzureCloud" | "AzureChinaCloud";
-  auth_type: "host_az_cli" | "isolated_az_profile" | "service_principal" | "bearer_token";
+  auth_type: "host_az_cli" | "isolated_az_profile" | "managed_identity" | "service_principal" | "bearer_token";
   az_config_dir: string;
   tenant_id: string;
   client_id: string;
   has_client_secret: boolean;
   has_bearer_token: boolean;
+  auth_ready?: boolean;
+  pkce_login_cli?: string;
   selected_subscriptions: string[];
   user_principal: string;
   enabled: number;
@@ -434,6 +436,8 @@ export interface Principal {
   virtual_key_masked: string;
   allowed_regions: string[];
   allowed_models: string[];
+  allowed_resources?: string[];
+  allowed_ips?: string[];
   rpm_limit: number;
   tpm_limit: number;
   daily_budget_usd: number;

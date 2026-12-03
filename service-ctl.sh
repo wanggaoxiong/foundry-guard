@@ -9,11 +9,6 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DATA_DIR="${REPO_DIR}/.foundry-guard-data"
-LOG_DIR="${DATA_DIR}/logs"
-LOG_FILE="${LOG_DIR}/server.log"
-PID_FILE="${DATA_DIR}/server.pid"
-ENV_FILE="${DATA_DIR}/foundry-guard.env"
 
 ACTION="${1:-status}"
 shift || true
@@ -53,7 +48,7 @@ Full-Lifecycle Commands:
 
 Options:
   --host <ip>  Bind address (default: 127.0.0.1; use 0.0.0.0 on Linux/Mac servers)
-  --port <num> Bind port (default: 8787)
+  --port <num> Bind port (default: 8787; non-8787 ports isolate into .foundry-guard-data-<port>)
   --force      Automatically reclaim port if occupied by a leftover foreground uvicorn
   --system     Install system-wide /etc/systemd/system unit on Linux (requires sudo/root)
 EOF
@@ -62,6 +57,18 @@ EOF
     *) echo "Unknown argument: $1" >&2; exit 1 ;;
   esac
 done
+
+if [[ -n "${FG_DATA_DIR:-}" ]]; then
+  DATA_DIR="${FG_DATA_DIR}"
+elif [[ "${PORT}" == "8787" ]]; then
+  DATA_DIR="${REPO_DIR}/.foundry-guard-data"
+else
+  DATA_DIR="${REPO_DIR}/.foundry-guard-data-${PORT}"
+fi
+LOG_DIR="${DATA_DIR}/logs"
+LOG_FILE="${LOG_DIR}/server.log"
+PID_FILE="${DATA_DIR}/server.pid"
+ENV_FILE="${DATA_DIR}/foundry-guard.env"
 
 mkdir -p "$DATA_DIR" "$LOG_DIR"
 chmod 700 "$DATA_DIR" 2>/dev/null || true
@@ -340,6 +347,7 @@ case "$ACTION" in
 </dict>
 </plist>
 EOF
+      chmod 600 "$MAC_PLIST" 2>/dev/null || true
       launchctl bootout "gui/$(id -u)" "$MAC_PLIST" >/dev/null 2>&1 || true
       launchctl bootstrap "gui/$(id -u)" "$MAC_PLIST"
       launchctl kickstart -k "gui/$(id -u)/${MAC_LABEL}" >/dev/null 2>&1 || true

@@ -20,7 +20,9 @@ import { AccessAndKeysView, GatewaysBootstrapView } from "./components/GatewaysA
 import { FleetAndGuardrailsView } from "./components/LedgerAndGuardrailsView";
 import { LocalRadarAndVaultView, SettingsAndOnboardingView } from "./components/LocalAndSettingsView";
 import { ArchitectureAndConsentView } from "./components/ArchitectureAndConsentView";
+import { EcosystemHarnessesHubView, EmployeeSelfServicePortal } from "./components/EcosystemAndPersonalView";
 import { CapabilityCompassStrip } from "./components/LiveTopologyDiagram";
+import { SentinelDefenseView } from "./components/SentinelDefenseView";
 import { UnifiedLedgerHubView } from "./components/UnifiedLedgerHubView";
 import { MaskedSecretInput } from "./components/ActionPrimitives";
 import type {
@@ -66,6 +68,7 @@ const DOMAIN_TREE: Array<{
     children: [
       { id: "settings", label: "云账号、订阅与语音" },
       { id: "gateways", label: "LiteLLM / NewAPI 代理" },
+      { id: "harnesses", label: "全生态工具与一链入网" },
       { id: "codex", label: "Codex 终端参数" },
     ],
   },
@@ -78,6 +81,7 @@ const DOMAIN_TREE: Array<{
       { id: "benchmark", label: "测速与月费沙盘" },
       { id: "access", label: "权限与密钥轮换" },
       { id: "guardrails", label: "防盗刷与告警归档" },
+      { id: "sentinel", label: "AI 哨兵与蜜罐反制" },
     ],
   },
   {
@@ -373,9 +377,17 @@ export const App: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [buildScopeQuery, scopeKey]);
 
+  const urlParams = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+  const standaloneJoinToken = urlParams?.get("join") || "";
+  const isStandaloneMePortal = Boolean(standaloneJoinToken) || urlParams?.get("portal") === "me";
+
   useEffect(() => {
+    if (isStandaloneMePortal) {
+      setLoading(false);
+      return;
+    }
     void refreshAll();
-  }, [refreshAll]);
+  }, [isStandaloneMePortal, refreshAll]);
 
   // 0ms SWR effect ONLY for pathFilter & windowHours!
   const didInitRef = useRef(false);
@@ -438,6 +450,10 @@ export const App: React.FC = () => {
       ? "mx-auto max-w-[820px] border-x border-black/15 shadow-2xl min-h-screen bg-[#F5F5F7]"
       : "min-h-screen flex flex-col";
 
+  if (isStandaloneMePortal) {
+    return <EmployeeSelfServicePortal initialJoinToken={standaloneJoinToken} />;
+  }
+
   return (
     <div className={viewportWrapperCls}>
       {/* Apple Frosted Glass Header — Responsive 2-Row Mobile + Always-Visible Live/Demo Status Pill */}
@@ -449,7 +465,7 @@ export const App: React.FC = () => {
             </div>
             <div>
               <div className="text-[14px] font-semibold tracking-tight text-[#1D1D1F]">Foundry Guard</div>
-              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance · v5.4.1</div>
+              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance · v6.0.0</div>
             </div>
           </div>
 
@@ -592,10 +608,14 @@ export const App: React.FC = () => {
       )}
 
       {/* Main Layout: Unified 4-Domain Collapsible Tree Sidebar + Clean Single-Focus Canvas */}
-      <div className="mx-auto flex w-full max-w-[1440px] flex-1 flex-col gap-5 px-4 py-5 sm:px-5 lg:flex-row">
-        <aside className="w-full shrink-0 lg:w-52">
+      <div
+        className={`mx-auto flex w-full max-w-[1440px] flex-1 flex-col gap-5 px-4 py-5 sm:px-5 ${
+          devViewport === "desktop" ? "lg:flex-row" : ""
+        }`}
+      >
+        <aside className={`w-full shrink-0 ${devViewport === "desktop" ? "lg:w-52" : ""}`}>
           {/* Mobile / Tablet Compact Horizontal Sub-Item Scroller */}
-          <nav className="flex gap-1.5 overflow-x-auto snap-x pb-1 lg:hidden">
+          <nav className={`flex gap-1.5 overflow-x-auto snap-x pb-1 ${devViewport === "desktop" ? "lg:hidden" : ""}`}>
             {DOMAIN_TREE.flatMap((d) => d.children).map((sub) => {
               const selected = activeTab === sub.id;
               return (
@@ -616,7 +636,7 @@ export const App: React.FC = () => {
           </nav>
 
           {/* Desktop 4-Domain Collapsible Hierarchy */}
-          <nav className="hidden lg:flex lg:flex-col lg:gap-2">
+          <nav className={devViewport === "desktop" ? "hidden lg:flex lg:flex-col lg:gap-2" : "hidden"}>
             {DOMAIN_TREE.map((domain) => {
               const Icon = domain.icon;
               const isExpanded = expandedDomains[domain.id];
@@ -735,6 +755,9 @@ export const App: React.FC = () => {
                 />
               )}
 
+              {/* 2.2B Universal Global & Domestic AI Harnesses + WeChat/URL 1-Link Onboarding + Personal /me */}
+              {activeTab === "harnesses" && <EcosystemHarnessesHubView />}
+
               {/* 2.3 Dedicated Codex Fleet Parameter Center */}
               {activeTab === "codex" && (
                 <FleetAndGuardrailsView
@@ -789,6 +812,9 @@ export const App: React.FC = () => {
                   onRefresh={refreshCodexAndAlertsOnly}
                 />
               )}
+
+              {/* 3.5 Platform Self-Defense AI Sentinel & Honey-Stream Tarpit */}
+              {activeTab === "sentinel" && <SentinelDefenseView availableModels={availableModels} />}
 
               {/* 4.1 & 4.2 Unified 5D 4D Ledger vs Dedicated Zero-Config GitHub Copilot & ACR Hub */}
               {(activeTab === "ledger" || activeTab === "copilot_acr") && (

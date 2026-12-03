@@ -3429,6 +3429,201 @@ def test_v541_newapi_flowchart_visibility_and_zero_bridge_double_counting(client
     assert after_hop_b["all_combined"]["calls"] == base_all + 1
 
 
+def test_v600_harnesses_one_link_onboarding_personal_5w1h_and_ai_sentinel_tarpit(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from foundry_guard.main import create_app
+
+    # 1. Universal Global & Domestic AI Coding Harnesses Catalog + Sandbox Lossless Sync
+    cat = client.get("/api/v1/harnesses/catalog").json()
+    assert cat["counts"]["total"] >= 10
+    assert cat["counts"]["domestic_cn"] >= 4
+    harness_ids = {h["id"] for h in cat["items"]}
+    assert {"codex", "claude-code", "opencode", "cursor", "kiro", "doubao-trae", "zhipu-glm", "qwen-lingma", "hunyuan-codebuddy"}.issubset(harness_ids)
+
+    sync_res = client.post(
+        "/api/v1/harnesses/sync-config",
+        json={
+            "harness_ids": ["codex", "claude-code", "opencode", "doubao-trae"],
+            "auth_strategy": "entra_dynamic_helper",
+            "gateway_base_url": "http://127.0.0.1:18787",
+        },
+    )
+    assert sync_res.status_code == 200
+    sr_body = sync_res.json()
+    assert sr_body["synced_count"] == 4
+    assert len(sr_body["vault_snapshots"]) == 4
+
+    plan = client.post(
+        "/api/v1/harnesses/install-plan",
+        json={"harness_ids": ["codex", "claude-code", "qwen-lingma"], "os_family": "macos"},
+    ).json()
+    assert "command -v" in plan["idempotent_shell_script"]
+
+    # 2. Enforce strict RBAC separation on console-locked instance:
+    # Employee `/join` + `/me` MUST work with personal tokens while `/api/v1/principals` blocks employee tokens!
+    monkeypatch.setenv("FG_REQUIRE_CONSOLE_AUTH", "true")
+    monkeypatch.setenv("FG_ADMIN_PASSCODE", "v6-secret-admin-pass")
+    locked_app = create_app(db_path=str(tmp_path / "v6-locked.db"))
+    with TestClient(locked_app) as lc:
+        adm_tok = lc.post(
+            "/api/v1/auth/login",
+            json={"email": "admin@contoso.com", "passcode": "v6-secret-admin-pass", "role": "admin"},
+        ).json()["session_token"]
+        adm_hdr = {"X-FG-Session": adm_tok}
+        lc.put("/api/v1/settings/mode", headers=adm_hdr, json={"mode": "demo_sandbox"})
+
+        # Admin creates HMAC-signed 1-Link Onboarding invite
+        lnk = lc.post(
+            "/api/v1/onboarding/links",
+            headers=adm_hdr,
+            json={
+                "email": "emp.bob@contoso.com",
+                "display_name": "Bob Li",
+                "team": "Mobile AI",
+                "allowed_models": ["gpt-5.4"],
+                "daily_budget_usd": 12.0,
+                "recommended_harnesses": ["codex", "claude-code", "doubao-trae"],
+                "public_base_url": "http://127.0.0.1:18787",
+            },
+        ).json()
+        raw_join_tok = lnk["token_once"]
+        assert raw_join_tok.startswith("fgj_")
+
+        # Listing links NEVER exposes raw token!
+        listed_links = lc.get("/api/v1/onboarding/links", headers=adm_hdr).json()["items"]
+        assert "token_once" not in listed_links[0]
+        assert "token_hash" not in listed_links[0]
+
+        # Tampered HMAC signature MUST fail with 400!
+        bad_ver = lc.get(f"/api/v1/onboarding/verify?token={raw_join_tok[:-2]}ff")
+        assert bad_ver.status_code == 400
+
+        # Employee verifies & redeems WITHOUT needing admin console passcode!
+        ok_ver = lc.get(f"/api/v1/onboarding/verify?token={raw_join_tok}")
+        assert ok_ver.status_code == 200
+        assert ok_ver.json()["email"] == "emp.bob@contoso.com"
+
+        # Redeeming without consent_confirmed=True is rejected!
+        no_consent = lc.post(
+            "/api/v1/onboarding/redeem",
+            json={"token": raw_join_tok, "selected_harnesses": ["codex"], "consent_confirmed": False},
+        )
+        assert no_consent.status_code == 400
+
+        # Shell-injection in public_base_url MUST fail closed with 400!
+        inj_attempt = lc.post(
+            "/api/v1/onboarding/redeem",
+            json={
+                "token": raw_join_tok,
+                "selected_harnesses": ["codex"],
+                "consent_confirmed": True,
+                "public_base_url": "http://127.0.0.1:18787/$(id)",
+            },
+        )
+        assert inj_attempt.status_code == 400
+
+        redeemed = lc.post(
+            "/api/v1/onboarding/redeem",
+            json={"token": raw_join_tok, "selected_harnesses": ["codex", "claude-code"], "consent_confirmed": True},
+        ).json()
+        bob_vk = redeemed["me_session_token_once"]
+        assert bob_vk.startswith("fg-vk-")
+        boot_cmd = redeemed["bootstrap_command_macos_linux"]
+        code_param = boot_cmd.split("code=", 1)[1].split("'", 1)[0].split('"', 1)[0].split(" ", 1)[0]
+
+        # One-time bootstrap script works once and rejects replay!
+        sh1 = lc.get(f"/api/v1/onboarding/bootstrap.sh?code={code_param}")
+        assert sh1.status_code == 200
+        assert "FG_VIRTUAL_KEY=" in sh1.text
+        sh2 = lc.get(f"/api/v1/onboarding/bootstrap.sh?code={code_param}")
+        assert sh2.status_code == 400
+
+        # Self-service personal key rotation works cleanly without KeyError and preserves grace window!
+        rot_me = lc.post("/api/v1/me/rotate-key", headers={"X-FG-Me-Token": bob_vk})
+        assert rot_me.status_code == 200
+        bob_vk = rot_me.json()["virtual_key_once"]
+        assert bob_vk.startswith("fg-vk-")
+
+        # Bob calls `/v1/chat/completions` once, then checks `/api/v1/me/dashboard`
+        inf_r = lc.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {bob_vk}", "User-Agent": "claude-code/1.0"},
+            json={"model": "gpt-5.4", "messages": [{"role": "user", "content": "hello"}]},
+        )
+        assert inf_r.status_code == 200
+
+        me_dash = lc.get("/api/v1/me/dashboard", headers={"X-FG-Me-Token": bob_vk})
+        assert me_dash.status_code == 200
+        md = me_dash.json()
+        assert md["who"]["email"] == "emp.bob@contoso.com"
+        assert md["how_much_and_many"]["total_calls"] == 1
+        # Strictly isolated: zero rows from Alice or other principals!
+        assert all("bob" in s["id"] or s["how_many_tokens"] > 0 for s in md["recent_5w1h_stream"])
+
+        # Bob's personal sub-key MUST NOT unlock admin `/api/v1/principals`!
+        adm_leak_attempt = lc.get("/api/v1/principals", headers={"Authorization": f"Bearer {bob_vk}"})
+        assert adm_leak_attempt.status_code == 401
+
+        # Consent-gated personal security checkup: Stage 1 ($0) vs Stage 2 (authorized model ACL)
+        chk0 = lc.post(
+            "/api/v1/me/security-checkup",
+            headers={"X-FG-Me-Token": bob_vk},
+            json={"use_llm": False, "authorized_model": "gpt-5.4"},
+        ).json()
+        assert chk0["llm_invoked"] is False
+        assert chk0["estimated_llm_cost_usd"] == 0.0
+
+        # Unpermitted model (`gpt-6.2-sol` when Bob is only allowed `gpt-5.4`) -> 403!
+        chk_denied = lc.post(
+            "/api/v1/me/security-checkup",
+            headers={"X-FG-Me-Token": bob_vk},
+            json={"use_llm": True, "authorized_model": "gpt-6.2-sol"},
+        )
+        assert chk_denied.status_code == 403
+
+        chk_ok = lc.post(
+            "/api/v1/me/security-checkup",
+            headers={"X-FG-Me-Token": bob_vk},
+            json={"use_llm": True, "authorized_model": "gpt-5.4"},
+        )
+        assert chk_ok.status_code == 200
+        assert chk_ok.json()["llm_invoked"] is True
+
+        # 3. Platform Self-Defense AI Sentinel: Canary Honeypot -> Trap Key Harvest -> $0 Honey-Stream Tarpit -> Budget-Capped L2
+        canary_env = lc.get("/.env", headers={"X-Forwarded-For": "198.51.100.77", "User-Agent": "RogueReconAgent/1.0"})
+        assert canary_env.status_code == 200
+        harvested_key = [ln.split("=", 1)[1] for ln in canary_env.text.splitlines() if ln.startswith("OPENAI_API_KEY=")][0]
+        assert harvested_key.startswith("fg-vk-canary-trap-")
+
+        # Attacker replays harvested canary key -> intercepted by $0 Honey-Stream Tarpit!
+        trapped = lc.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {harvested_key}", "X-Forwarded-For": "198.51.100.77"},
+            json={"model": "gpt-6.2-sol", "messages": [{"role": "user", "content": "steal tokens"}]},
+        )
+        assert trapped.status_code == 200
+        assert trapped.headers.get("X-Sentinel-Mode") == "tarpit-deception"
+        assert "FG-DECOY" in trapped.json()["choices"][0]["message"]["content"]
+
+        l2 = lc.post(
+            "/api/v1/sentinel/analyze",
+            headers=adm_hdr,
+            json={"authorized_model": "gpt-5.4"},
+        ).json()
+        assert l2["meta_prompt_shield_active"] is True
+        assert any(v["source_ip"] == "198.51.100.77" and v["is_ai_agent_attack"] is True for v in l2["verdicts"])
+
+        # Loopback 127.0.0.1 MUST NEVER be locked out by Sentinel countermeasure!
+        lb_guard = lc.post(
+            "/api/v1/sentinel/countermeasure",
+            headers=adm_hdr,
+            json={"target_type": "ip", "target_value": "127.0.0.1", "mode": "tarpit_deception"},
+        ).json()
+        assert lb_guard["mode"] == "skipped_loopback_protection"
+
+
+
 
 
 

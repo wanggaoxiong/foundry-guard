@@ -17,16 +17,18 @@ from typing import Any, AsyncIterator
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__
+from .ai_sentinel import PlatformAISentinelEngine
 from .alerts_and_guardrails import AlertAndGuardrailEngine
 from .az_cli_manager import AzCliManager
 from .benchmark_and_arena import BenchmarkAndFinOpsEngine
 from .crypto_and_redaction import mask_webhook_url, redact_sensitive_text
 from .database import Database, hash_virtual_key, utc_now_iso
 from .github_copilot_governance import GitHubCopilotGovernanceEngine
+from .harness_and_onboarding import EcosystemHarnessAndOnboardingEngine
 from .ledger_and_topology import UnifiedLedgerAndTopologyEngine
 from .local_radar_and_vault import LocalRadarAndConfigVault
 from .multi_account_and_consent import MultiAccountAndConsentEngine
@@ -54,10 +56,15 @@ from .schemas import (
     GatewayUpstreamResourcesUpdateRequest,
     GitHubCopilotConfigUpdate,
     GovernanceStageUpdateRequest,
+    HarnessInstallPlanRequest,
+    HarnessSyncConfigRequest,
     KeyHygieneApproveRequest,
     LocalHardenRequest,
     LocalScanRequest,
+    MeSecurityCheckupRequest,
     NotificationChannelConfig,
+    OnboardingLinkCreateRequest,
+    OnboardingRedeemRequest,
     PricingUpsertRequest,
     PrincipalCreateRequest,
     PrincipalPatchRequest,
@@ -65,6 +72,10 @@ from .schemas import (
     ResourceAuthMigrationRequest,
     ResourceConnectivityProbeRequest,
     SecurityModeUpdateRequest,
+    SentinelAnalyzeRequest,
+    SentinelCountermeasureRequest,
+    SentinelPolicyUpdateRequest,
+    SentinelSimulateAttackRequest,
     TelemetryBusinessEventRequest,
     TelemetryIngestRequest,
     VaultRollbackRequest,
@@ -87,6 +98,8 @@ class WorkspaceBundle:
     collector: OmniTelemetryCollector
     gh_copilot: GitHubCopilotGovernanceEngine
     ledger_hub: UnifiedLedgerAndTopologyEngine
+    ecosystem: EcosystemHarnessAndOnboardingEngine
+    sentinel: PlatformAISentinelEngine
 
 
 def _build_bundle(db: Database, az_mgr: AzCliManager, local_vault: LocalRadarAndConfigVault, state_dir: Path) -> WorkspaceBundle:
@@ -95,12 +108,15 @@ def _build_bundle(db: Database, az_mgr: AzCliManager, local_vault: LocalRadarAnd
     azure_ctl = AzureFoundryControlEngine(db, az_manager=az_mgr, multi_acct=multi_acct)
     alerts = AlertAndGuardrailEngine(db, azure_ctl)
     voice = FoundryVoiceCopilot(db, azure_ctl, telemetry, alerts)
+    sentinel = PlatformAISentinelEngine(db, telemetry)
+    ecosystem = EcosystemHarnessAndOnboardingEngine(db, azure_ctl, telemetry, local_vault)
     proxy = GovernedInferenceProxy(
         db,
         telemetry,
         alerts,
         token_provider=azure_ctl.get_cognitive_bearer_token,
         azure_ctl=azure_ctl,
+        sentinel=sentinel,
     )
     benchmark = BenchmarkAndFinOpsEngine(db, telemetry, local_vault, token_provider=azure_ctl.get_cognitive_bearer_token)
     collector = OmniTelemetryCollector(db, azure_ctl, telemetry, alerts)
@@ -118,6 +134,8 @@ def _build_bundle(db: Database, az_mgr: AzCliManager, local_vault: LocalRadarAnd
         collector=collector,
         gh_copilot=gh_copilot,
         ledger_hub=ledger_hub,
+        ecosystem=ecosystem,
+        sentinel=sentinel,
     )
 
 
@@ -173,7 +191,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     app.state.live_bundle = live_bundle
     app.state.demo_bundle = demo_bundle
 
-    default_cors = "http://127.0.0.1:8787,http://localhost:8787,http://127.0.0.1:5173,http://localhost:5173"
+    default_cors = "http://127.0.0.1:8787,http://localhost:8787,http://127.0.0.1:18787,http://localhost:18787,http://127.0.0.1:5173,http://localhost:5173"
     origins = [o.strip() for o in os.environ.get("FG_CORS_ORIGINS", default_cors).split(",") if o.strip()]
     app.add_middleware(
         CORSMiddleware,
@@ -183,9 +201,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
-    # Fail-Closed Console Auth: automatically enabled on non-loopback 0.0.0.0 binds unless explicitly overridden
+    # Fail-Closed Console Auth: automatically enabled on any non-loopback bind unless explicitly overridden
     bind_host = os.environ.get("FG_HOST", "127.0.0.1").strip()
-    is_non_loopback = bind_host in ("0.0.0.0", "::", "*") and os.environ.get("FG_ALLOW_UNAUTH_LAN", "false").lower() != "true"
+    is_non_loopback = bind_host not in ("127.0.0.1", "localhost", "::1") and os.environ.get("FG_ALLOW_UNAUTH_LAN", "false").lower() != "true"
     require_console_auth = os.environ.get("FG_REQUIRE_CONSOLE_AUTH", "false").lower() == "true" or is_non_loopback
     admin_passcode = (os.environ.get("FG_ADMIN_PASSCODE") or os.environ.get("FG_ADMIN_TOKEN") or "").strip()
     webhook_secret = os.environ.get("FG_WEBHOOK_SECRET", "").strip()
@@ -230,7 +248,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
             resp.headers["X-Trace-Id"] = trace_id
             return resp
 
-        if require_console_auth and path.startswith("/api/v1/") and not path.startswith(("/api/v1/health", "/api/v1/auth/")):
+        is_employee_or_canary_api = (
+            path in ("/api/v1/onboarding/verify", "/api/v1/onboarding/redeem", "/api/v1/onboarding/bootstrap.sh", "/api/v1/debug/secrets")
+            or path.startswith("/api/v1/me/")
+        )
+        if require_console_auth and path.startswith("/api/v1/") and not path.startswith(("/api/v1/health", "/api/v1/auth/")) and not is_employee_or_canary_api:
             tok = request.headers.get("X-FG-Session", "") or request.headers.get("Authorization", "").replace("Bearer ", "")
             if not tok:
                 return JSONResponse(status_code=401, content={"detail": "Console authentication required", "code": "auth_required"})
@@ -248,7 +270,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 (path == "/api/v1/codex/profile" and request.query_params.get("preview_only", "false").lower() != "true")
                 or (path.startswith("/api/v1/gateways/") and path.endswith("/credentials"))
                 or (path.startswith("/api/v1/principals/") and path.endswith("/copy-key"))
-                or path == "/api/v1/security/key-hygiene"
+                or path in ("/api/v1/security/key-hygiene", "/api/v1/onboarding/links", "/api/v1/sentinel/overview")
             )
             if (request.method in ("POST", "PUT", "PATCH", "DELETE") or is_sensitive_get) and sess["role"] != "admin":
                 return JSONResponse(status_code=403, content={"detail": "Admin role required for mutating or credential-export operations", "code": "forbidden_role"})
@@ -1880,6 +1902,135 @@ def create_app(db_path: str | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- 8B. v6.0 Universal AI Coding Harnesses, 1-Link Onboarding, Personal `/me` 5W1H & Platform AI Sentinel ---
+    def _require_employee_principal(request: Request) -> dict[str, Any]:
+        raw_vk = (
+            request.headers.get("X-FG-Me-Token", "")
+            or request.headers.get("Authorization", "").replace("Bearer ", "")
+        ).strip()
+        if not raw_vk:
+            raise HTTPException(status_code=401, detail="Personal sub-key (fg-vk-*) required")
+        p = ctx().db.find_principal_by_virtual_key(raw_vk)
+        if not p or int(p.get("is_system_bridge") or 0) == 1:
+            raise HTTPException(status_code=401, detail="Invalid or expired personal sub-key")
+        if p.get("status") != "active":
+            raise HTTPException(status_code=403, detail="Personal sub-key is currently frozen")
+        return p
+
+    @app.get("/api/v1/harnesses/catalog")
+    def get_harnesses_catalog_api() -> dict[str, Any]:
+        return ctx().ecosystem.list_harness_catalog()
+
+    @app.post("/api/v1/harnesses/sync-config")
+    def sync_harnesses_config_api(req: HarnessSyncConfigRequest) -> dict[str, Any]:
+        try:
+            return ctx().ecosystem.sync_harness_configs(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/harnesses/install-plan")
+    def build_harnesses_install_plan_api(req: HarnessInstallPlanRequest) -> dict[str, Any]:
+        return ctx().ecosystem.build_install_plan(req)
+
+    @app.get("/api/v1/onboarding/links")
+    def list_onboarding_links_api() -> dict[str, Any]:
+        return {"items": ctx().ecosystem.list_onboarding_links()}
+
+    @app.post("/api/v1/onboarding/links")
+    def create_onboarding_link_api(req: OnboardingLinkCreateRequest, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return ctx().ecosystem.create_onboarding_link(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/onboarding/verify")
+    def verify_onboarding_token_api(token: str = Query(..., min_length=8)) -> dict[str, Any]:
+        try:
+            return ctx().ecosystem.verify_onboarding_token(token)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/onboarding/redeem")
+    def redeem_onboarding_token_api(req: OnboardingRedeemRequest, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return ctx().ecosystem.redeem_onboarding_token(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/onboarding/bootstrap.sh")
+    def render_onboarding_bootstrap_script_api(request: Request, code: str = Query(..., min_length=8)) -> PlainTextResponse:
+        base_u = f"{request.url.scheme}://{request.url.netloc}" if request.url.netloc else ""
+        try:
+            txt = ctx().ecosystem.consume_and_render_bootstrap_script(code, public_base_url=base_u)
+            return PlainTextResponse(content=txt, headers={"Cache-Control": "no-store"})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/me/dashboard")
+    def get_employee_personal_dashboard_api(request: Request, response: Response, window_hours: int = 168) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        p = _require_employee_principal(request)
+        return ctx().ecosystem.get_personal_5w1h_dashboard(p, window_hours=window_hours)
+
+    @app.post("/api/v1/me/rotate-key")
+    def rotate_employee_personal_key_api(request: Request, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        b = ctx()
+        p = _require_employee_principal(request)
+        rot = b.db.rotate_principal_virtual_key(str(p["id"]), grace_hours=24)
+        new_vk = str(rot["one_time_virtual_key"])
+        sync_keys = dict(b.db.get_setting("codex_sync_keys") or {})
+        sync_keys[str(p["id"])] = b.db.encrypt_secret(new_vk)
+        b.db.set_setting("codex_sync_keys", sync_keys)
+        return {
+            "principal_id": p["id"],
+            "email": p["email"],
+            "virtual_key_once": new_vk,
+            "virtual_key_masked": rot["virtual_key_masked"],
+            "prev_key_expires_at": rot["grace_expires_at"],
+        }
+
+    @app.post("/api/v1/me/security-checkup")
+    def run_employee_security_checkup_api(request: Request, req: MeSecurityCheckupRequest) -> dict[str, Any]:
+        p = _require_employee_principal(request)
+        try:
+            return ctx().ecosystem.run_personal_security_checkup(p, req)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @app.get("/api/v1/sentinel/overview")
+    def get_sentinel_overview_api() -> dict[str, Any]:
+        return ctx().sentinel.get_dashboard_overview()
+
+    @app.put("/api/v1/sentinel/policy")
+    def update_sentinel_policy_api(req: SentinelPolicyUpdateRequest) -> dict[str, Any]:
+        return ctx().sentinel.update_policy(req)
+
+    @app.post("/api/v1/sentinel/analyze")
+    def run_sentinel_l2_analysis_api(req: SentinelAnalyzeRequest) -> dict[str, Any]:
+        return ctx().sentinel.run_l2_ai_threat_analysis(req)
+
+    @app.post("/api/v1/sentinel/countermeasure")
+    def apply_sentinel_countermeasure_api(req: SentinelCountermeasureRequest) -> dict[str, Any]:
+        return ctx().sentinel.apply_countermeasure(req)
+
+    @app.post("/api/v1/sentinel/simulate-attack")
+    def simulate_sentinel_attack_api(req: SentinelSimulateAttackRequest) -> dict[str, Any]:
+        return ctx().sentinel.simulate_ai_attack_drill(req)
+
+    # Zero-False-Positive L1 Canary Honeypot Traps (Never touched by legitimate clients!)
+    @app.get("/.env", include_in_schema=False, response_model=None)
+    @app.get("/.git/config", include_in_schema=False, response_model=None)
+    @app.get("/v1/admin/keys", include_in_schema=False, response_model=None)
+    @app.get("/api/v1/debug/secrets", include_in_schema=False, response_model=None)
+    def canary_honeypot_trap_endpoint(request: Request) -> PlainTextResponse | JSONResponse:
+        b = ctx()
+        c_ip = b.proxy._extract_client_ip(request)
+        ua = request.headers.get("User-Agent", "")
+        return b.sentinel.handle_canary_honeypot_hit(request.url.path, c_ip, ua)
 
     # --- 9. Production Full-Protocol Data-Plane Proxy (/v1/models, /responses, /chat/completions, /embeddings, /messages) ---
     @app.get("/v1/models", response_model=None)

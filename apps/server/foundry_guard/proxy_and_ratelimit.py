@@ -128,12 +128,14 @@ class GovernedInferenceProxy:
         alerts: AlertAndGuardrailEngine,
         token_provider: Any,
         azure_ctl: Any = None,
+        sentinel: Any = None,
     ) -> None:
         self.db = db
         self.telemetry = telemetry
         self.alerts = alerts
         self.token_provider = token_provider
         self.azure_ctl = azure_ctl
+        self.sentinel = sentinel
         self.limiter = SlidingWindowRateLimiter()
         self._http_client: httpx.AsyncClient | None = None
         self._client_lock = threading.Lock()
@@ -326,8 +328,25 @@ class GovernedInferenceProxy:
         is_stream = bool(body.get("stream", False)) and wire_api != "embeddings"
         target_region = request.headers.get("X-Foundry-Region")
 
+        # Sentinel L1 Pre-Auth Interception: Canary Trap Keys (`fg-vk-canary-*`) & Active IP Tarpit / Quarantine ($0 Foundry spend!)
+        if self.sentinel is not None:
+            early_intercept = self.sentinel.maybe_intercept_with_countermeasure(
+                client_ip=client_ip,
+                bearer=bearer,
+                principal_email="",
+                endpoint=request.url.path,
+                user_agent=user_agent,
+                requested_model=requested_model,
+                wire_api=wire_api,
+                is_stream=is_stream,
+            )
+            if early_intercept is not None:
+                return early_intercept
+
         principal = self.db.find_principal_by_virtual_key(bearer)
         if not principal:
+            if self.sentinel is not None:
+                self.sentinel.observe_auth_failure(client_ip, request.url.path, user_agent, bearer[:12])
             inv = self.telemetry.record_invocation(
                 principal_email="unknown-caller",
                 team="Unauthenticated",
@@ -375,6 +394,29 @@ class GovernedInferenceProxy:
             return JSONResponse(
                 status_code=403,
                 content={"error": {"message": f"Principal {principal['email']} is frozen by Foundry Guard security policy.", "code": "principal_frozen"}},
+            )
+
+        # Sentinel Post-Auth Inspection: Principal-scoped Tarpit + Prompt-Injection / Distillation Sweep Detection
+        if self.sentinel is not None:
+            p_intercept = self.sentinel.maybe_intercept_with_countermeasure(
+                client_ip=client_ip,
+                bearer=bearer,
+                principal_email=str(principal["email"]),
+                endpoint=request.url.path,
+                user_agent=user_agent,
+                requested_model=requested_model,
+                wire_api=wire_api,
+                is_stream=is_stream,
+            )
+            if p_intercept is not None:
+                return p_intercept
+            self.sentinel.inspect_inference_metadata(
+                client_ip=client_ip,
+                principal_email=str(principal["email"]),
+                endpoint=request.url.path,
+                user_agent=user_agent,
+                requested_model=requested_model,
+                body=body if isinstance(body, dict) else {},
             )
 
         # Enforce Principal CIDR / IP Allowlist when configured

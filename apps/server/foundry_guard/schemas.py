@@ -365,5 +365,69 @@ class AlertRetentionPolicyUpdate(BaseModel):
     max_benchmark_runs_keep: int = Field(default=30, ge=5, le=500)
 
 
+class HarnessSyncConfigRequest(BaseModel):
+    harness_ids: list[str] = Field(default_factory=lambda: ["codex", "claude-code", "opencode"])
+    principal_email: str = "admin@local.foundry"
+    auth_strategy: Literal["fg_bridge_subkey", "entra_dynamic_helper", "key_vault_rotated"] = "fg_bridge_subkey"
+    gateway_base_url: str = ""
+    sandbox_only: bool = True
+
+
+class HarnessInstallPlanRequest(BaseModel):
+    harness_ids: list[str] = Field(default_factory=list)
+    os_family: Literal["auto", "macos", "linux", "windows"] = "auto"
+    execute_approved_local: bool = False
+
+
+class OnboardingLinkCreateRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=120)
+    display_name: str = Field(default="研发成员", min_length=1, max_length=80)
+    team: str = Field(default="Engineering", min_length=1, max_length=80)
+    allowed_models: list[str] = Field(default_factory=lambda: ["*"])
+    allowed_resources: list[str] = Field(default_factory=lambda: ["*"])
+    daily_budget_usd: float = Field(default=10.0, ge=0.5, le=10000.0)
+    recommended_harnesses: list[str] = Field(default_factory=lambda: ["codex", "claude-code", "opencode"])
+    ttl_hours: int = Field(default=72, ge=1, le=720)
+    max_uses: int = Field(default=3, ge=1, le=20)
+    public_base_url: str = ""
+
+
+class OnboardingRedeemRequest(BaseModel):
+    token: str = Field(min_length=8, max_length=256)
+    selected_harnesses: list[str] = Field(default_factory=lambda: ["codex", "claude-code", "opencode"])
+    consent_confirmed: bool = True
+    public_base_url: str = ""
+
+
+class MeSecurityCheckupRequest(BaseModel):
+    use_llm: bool = False
+    authorized_model: str = "gpt-5.4"
+    scan_scope: Literal["sandbox", "home_summary"] = "sandbox"
+
+
+class SentinelAnalyzeRequest(BaseModel):
+    authorized_model: str = "gpt-5.4"
+    auto_engage_tarpit_on_high: bool = False
+
+
+class SentinelCountermeasureRequest(BaseModel):
+    target_type: Literal["ip", "principal"] = "ip"
+    target_value: str = Field(min_length=2, max_length=160)
+    mode: Literal["tarpit_deception", "block_403", "release"] = "tarpit_deception"
+    reason: str = "Manual security governance action"
+    ttl_hours: int = Field(default=24, ge=1, le=720)
+
+
+class SentinelPolicyUpdateRequest(BaseModel):
+    daily_ai_budget_usd: float = Field(default=0.50, ge=0.05, le=100.0)
+    auto_tarpit_on_canary: bool = True
+    tarpit_chunk_delay_ms: int = Field(default=180, ge=10, le=2000)
+
+
+class SentinelSimulateAttackRequest(BaseModel):
+    scenario: Literal["canary_recon_chain", "prompt_injection_matrix", "distillation_scraping"] = "canary_recon_chain"
+
+
+
 
 

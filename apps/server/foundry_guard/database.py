@@ -27,6 +27,8 @@ SENSITIVE_SETTINGS_FIELDS: dict[str, tuple[str, ...]] = {
     "connection_settings": ("client_secret", "bearer_token"),
     "notification_channels": ("sms_webhook_url", "teams_webhook_url", "smtp_password"),
     "github_copilot_settings": ("github_token",),
+    "onboarding_hmac_secret": ("secret",),
+    "sentinel_canary_secret": ("secret",),
 }
 
 DEFAULT_MODEL_PRICING = [
@@ -645,12 +647,71 @@ class Database:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS onboarding_links (
+                    id TEXT PRIMARY KEY,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    token_masked TEXT NOT NULL,
+                    email TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    team TEXT NOT NULL,
+                    allowed_models_json TEXT NOT NULL DEFAULT '["*"]',
+                    allowed_resources_json TEXT NOT NULL DEFAULT '["*"]',
+                    daily_budget_usd REAL NOT NULL DEFAULT 10.0,
+                    harnesses_json TEXT NOT NULL DEFAULT '["codex","claude-code","opencode"]',
+                    max_uses INTEGER NOT NULL DEFAULT 3,
+                    used_count INTEGER NOT NULL DEFAULT 0,
+                    expires_at TEXT NOT NULL,
+                    redeemed_principal_id TEXT NOT NULL DEFAULT '',
+                    created_by TEXT NOT NULL DEFAULT 'admin',
+                    created_at TEXT NOT NULL,
+                    revoked_at TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS onboarding_redeem_codes (
+                    code_hash TEXT PRIMARY KEY,
+                    link_id TEXT NOT NULL,
+                    principal_id TEXT NOT NULL,
+                    harnesses_json TEXT NOT NULL DEFAULT '[]',
+                    enc_virtual_key TEXT NOT NULL DEFAULT '',
+                    expires_at TEXT NOT NULL,
+                    consumed_at TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS sentinel_security_events (
+                    id TEXT PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    layer TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    source_ip TEXT NOT NULL,
+                    principal_email TEXT NOT NULL DEFAULT '',
+                    endpoint TEXT NOT NULL,
+                    user_agent TEXT NOT NULL DEFAULT '',
+                    detail TEXT NOT NULL,
+                    ai_verdict_json TEXT NOT NULL DEFAULT '{}',
+                    countermeasure TEXT NOT NULL DEFAULT 'observed',
+                    status TEXT NOT NULL DEFAULT 'open'
+                );
+
+                CREATE TABLE IF NOT EXISTS sentinel_countermeasures (
+                    target_key TEXT PRIMARY KEY,
+                    target_type TEXT NOT NULL,
+                    target_value TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    hits_trapped INTEGER NOT NULL DEFAULT 0,
+                    tokens_saved_est INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL DEFAULT ''
+                );
+
                 -- Composite Secondary Indexes for Sub-Millisecond Lookups
                 CREATE INDEX IF NOT EXISTS idx_ledger_ts ON request_ledger(timestamp DESC);
                 CREATE INDEX IF NOT EXISTS idx_ledger_principal_ts ON request_ledger(principal_email, timestamp DESC);
                 CREATE INDEX IF NOT EXISTS idx_direct_res_ts ON cloud_direct_metrics(resource_name, bucket_timestamp DESC);
                 CREATE INDEX IF NOT EXISTS idx_ext_logs_ingested ON ingested_external_logs(ingested_at);
                 CREATE INDEX IF NOT EXISTS idx_alerts_created ON alert_events(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_sentinel_events_ts ON sentinel_security_events(timestamp DESC);
                 """
             )
 

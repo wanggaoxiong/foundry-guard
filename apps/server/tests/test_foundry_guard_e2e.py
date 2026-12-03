@@ -3917,22 +3917,37 @@ def test_v610_jml_lifecycle_rootless_bootstrap_burst_hitl_and_6surface_offboard(
             json={"target_type": "local", "engine": "litellm", "port": 59688, "dry_run": True},
         ).json()
         nid_coloc = gw_coloc["node_id"]
-        # Simulate `:8787` owning the real container key in a sibling directory while `:18787` had a stale random key
+        # Simulate `:8787` owning the real container key while `:18787` has BOTH a stale `client_key_enc` in SQLite
+        # AND an incomplete `FG_BRIDGE_VIRTUAL_KEY=` env file without `GATEWAY_ADMIN_KEY=`!
         primary_8787_dir = tmp_path / "fg-8787-data" / "gateway-litellm-59688"
         primary_8787_dir.mkdir(parents=True)
         (primary_8787_dir / "gateway-credentials.env").write_text(
-            "GATEWAY_ADMIN_KEY=sk-fg-real8787masterkey\nLITELLM_CLIENT_KEY=sk-litellm-real8787client\n",
+            "LITELLM_MASTER_KEY=sk-fg-real8787masterkey\n",
             encoding="utf-8",
         )
-        # Remove `:18787`'s dry-run env so `_resolve_local_gateway_dir` adopts `:8787`'s authoritative env
         for f_rm in (tmp_path / "gateway-litellm-59688").glob("*"):
             f_rm.unlink()
+        (tmp_path / "gateway-litellm-59688" / "gateway-credentials.env").write_text(
+            "FG_BRIDGE_VIRTUAL_KEY=fg-vk-partial-only\n",
+            encoding="utf-8",
+        )
+        with app.state.demo_bundle.db.connect() as conn:
+            conn.execute(
+                "UPDATE gateway_node_credentials SET client_key_enc = ?, client_key_masked = 'sk-stale••••' WHERE node_id = ?",
+                (app.state.demo_bundle.db.encrypt_secret("sk-stale-wrong-client-key"), nid_coloc),
+            )
 
-        orig_resolve = app.state.demo_bundle.azure_ctl._resolve_local_gateway_dir
+        monkeypatch.setenv("FG_PORT", "18787")
+        assert (
+            app.state.demo_bundle.azure_ctl._resolve_effective_bridge_url("local", "http://host.docker.internal:8787/v1")
+            == "http://host.docker.internal:18787/v1"
+        )
+
+        orig_disc = app.state.demo_bundle.azure_ctl._discover_authoritative_local_gateway_secrets
         monkeypatch.setattr(
             app.state.demo_bundle.azure_ctl,
-            "_resolve_local_gateway_dir",
-            lambda eng, prt, sb, extra_search_dirs=None: orig_resolve(eng, prt, sb, [primary_8787_dir]),
+            "_discover_authoritative_local_gateway_secrets",
+            lambda eng, prt, sb, extra_search_dirs=None: orig_disc(eng, prt, sb, [primary_8787_dir]),
         )
 
         class _ColocResp:
@@ -3954,9 +3969,14 @@ def test_v610_jml_lifecycle_rootless_bootstrap_burst_hitl_and_6surface_offboard(
             def __exit__(self, *a: object) -> None:
                 return None
 
+            def get(self, url: str, headers: dict | None = None, **kw: object) -> _ColocResp:
+                return _ColocResp(200, {"data": []})
+
             def post(self, url: str, headers: dict | None = None, json: dict | None = None, **kw: object) -> _ColocResp:  # noqa: A002
+                if url.endswith("/model/new") or url.endswith("/model/delete"):
+                    return _ColocResp(200, {"status": "ok"})
                 auth_v = (headers or {}).get("Authorization", "")
-                if "sk-litellm-real8787client" in auth_v:
+                if "sk-fg-real8787masterkey" in auth_v:
                     return _ColocResp(200, {"choices": [{"message": {"content": "200 OK via adopted :8787 container key!"}}]})
                 return _ColocResp(401, {"error": {"message": "Authentication Error, Invalid proxy server token passed"}})
 

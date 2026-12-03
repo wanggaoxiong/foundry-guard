@@ -937,7 +937,12 @@ export const GatewaysBootstrapView: React.FC<{
                           : `可同步 ${boundModels.length} 个模型`}
                       </span>
                       <span>· 已归集 {gw.ingested_count ?? 0} 条日志</span>
-                      <span>· {gw.upstream_mode === "azure_direct" ? "直连热推令牌" : ":8787 免密桥接"}</span>
+                      <span>
+                        ·{" "}
+                        {gw.upstream_mode === "azure_direct"
+                          ? "直连热推令牌"
+                          : `:${(gw.fg_bridge_url || "").match(/:(\d+)\//)?.[1] || window.location.port || "8787"} 免密桥接`}
+                      </span>
                     </div>
                   </div>
 

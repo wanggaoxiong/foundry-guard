@@ -2801,17 +2801,25 @@ class AzureFoundryControlEngine:
     @staticmethod
     def _resolve_effective_bridge_url(target_type: str, raw_bridge_url: str) -> str:
         """
-        Prevents the classic Docker 127.0.0.1 loopback deadlock:
-        Inside a Dockerized LiteLLM / NewAPI container on Ubuntu/macOS (`target_type == 'local'`),
-        `127.0.0.1` resolves to the container itself rather than the host `:8787` control plane!
-        Automatically rewrites default loopback bridge URLs to `http://host.docker.internal:<port>/v1`.
+        Prevents the classic Docker 127.0.0.1 loopback deadlock AND secondary-port (:18787) bridge mismatch:
+        1) Inside Dockerized LiteLLM / NewAPI (`target_type == 'local'`), rewrites loopback to `host.docker.internal`.
+        2) When this Foundry Guard instance runs on a custom `FG_PORT` (e.g. `18787`) and the caller passed the
+           default `:8787` bridge URL, automatically aligns the bridge port to `FG_PORT` so `bridge_vk` minted in
+           this instance's SQLite DB is authenticated by this exact instance!
         """
-        local_port = os.environ.get("FG_PORT", "8787")
+        local_port = os.environ.get("FG_PORT", "8787").strip() or "8787"
         clean = (raw_bridge_url or f"http://127.0.0.1:{local_port}/v1").strip().rstrip("/")
-        if target_type == "local" and any(h in clean for h in ("//127.0.0.1:", "//localhost:")):
-            parsed = urlparse(clean)
-            p_num = parsed.port or int(local_port)
-            return f"{parsed.scheme or 'http'}://host.docker.internal:{p_num}{parsed.path or '/v1'}"
+        if target_type == "local":
+            if local_port != "8787" and clean in (
+                "http://host.docker.internal:8787/v1",
+                "http://127.0.0.1:8787/v1",
+                "http://localhost:8787/v1",
+            ):
+                return f"http://host.docker.internal:{local_port}/v1"
+            if any(h in clean for h in ("//127.0.0.1:", "//localhost:")):
+                parsed = urlparse(clean)
+                p_num = parsed.port or int(local_port)
+                return f"{parsed.scheme or 'http'}://host.docker.internal:{p_num}{parsed.path or '/v1'}"
         return clean
 
     @staticmethod
@@ -3134,6 +3142,28 @@ class AzureFoundryControlEngine:
             ]
 
         admin_key = self.db.decrypt_secret(str(node.get("admin_key") or ""))
+        if node.get("target_type") == "local" and self.mode != "twin":
+            sb_sync0 = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
+            live_sec = self._discover_authoritative_local_gateway_secrets(str(node["engine"]), int(node["port"]), sb_sync0)
+            if live_sec["admin_key"] and live_sec["admin_key"] != admin_key:
+                admin_key = live_sec["admin_key"]
+                d_cli_sync = live_sec["client_key"]
+                with self.db.connect() as conn:
+                    conn.execute(
+                        """
+                        UPDATE gateway_node_credentials
+                        SET admin_key = ?,
+                            client_key_enc = ?,
+                            client_key_masked = ?
+                        WHERE node_id = ?
+                        """,
+                        (
+                            self.db.encrypt_secret(admin_key),
+                            self.db.encrypt_secret(d_cli_sync) if d_cli_sync else "",
+                            _mask_secret(d_cli_sync) if d_cli_sync else "",
+                            node_id,
+                        ),
+                    )
         endpoint = str(node["endpoint"]).rstrip("/")
         up_mode = str(node.get("upstream_mode") or "fg_bridge")
         selected_res = self.parse_gateway_selected_resources(
@@ -3166,7 +3196,7 @@ class AzureFoundryControlEngine:
                     else (Path.cwd() / ".foundry-guard-data")
                 )
                 local_dir_sync = state_base_sync / f"gateway-{node['engine']}-{node['port']}"
-                if local_dir_sync.is_dir():
+                if (local_dir_sync / "gateway-credentials.env").is_file():
                     self._upsert_env_kv(
                         local_dir_sync / "gateway-credentials.env",
                         {"FG_BRIDGE_VIRTUAL_KEY": bridge_vk, "AZURE_API_KEY": bridge_vk},
@@ -3862,6 +3892,153 @@ class AzureFoundryControlEngine:
             "sync_result": sync_res,
         }
 
+    @staticmethod
+    def _parse_gateway_cred_env_file(env_file: Path, engine: str) -> dict[str, str]:
+        out = {"admin_key": "", "client_key": "", "root_password": ""}
+        if not env_file.is_file():
+            return out
+        try:
+            for ln in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ln.startswith("GATEWAY_ADMIN_KEY=") and not out["admin_key"]:
+                    out["admin_key"] = ln.split("=", 1)[1].strip()
+                elif ln.startswith("LITELLM_MASTER_KEY=") and not out["admin_key"]:
+                    out["admin_key"] = ln.split("=", 1)[1].strip()
+                elif ln.startswith("INITIAL_ROOT_TOKEN=") and not out["admin_key"]:
+                    out["admin_key"] = ln.split("=", 1)[1].strip()
+                elif ln.startswith("NEWAPI_ROOT_PASSWORD="):
+                    out["root_password"] = ln.split("=", 1)[1].strip()
+                elif ln.startswith("NEWAPI_CLIENT_KEY=") and engine == "newapi":
+                    out["client_key"] = ln.split("=", 1)[1].strip()
+                elif ln.startswith("LITELLM_CLIENT_KEY=") and engine == "litellm":
+                    out["client_key"] = ln.split("=", 1)[1].strip()
+        except Exception:
+            pass
+        return out
+
+    def _discover_authoritative_local_gateway_secrets(
+        self,
+        engine: str,
+        port: int,
+        state_base: Path,
+        extra_search_dirs: list[Path] | None = None,
+    ) -> dict[str, str]:
+        """
+        Discovers the REAL live credentials of an already-running local LiteLLM / NewAPI gateway:
+        1) Directly inspects the live Docker container's `Config.Env` (`LITELLM_MASTER_KEY` / `GATEWAY_ADMIN_KEY`)
+           and `com.docker.compose.project.working_dir` via `docker ps` + `docker inspect` (works even when bound
+           to `127.0.0.1:4000->4000/tcp` or when `:18787` runs as `root` via `sudo`!).
+        2) Falls back across sibling Foundry Guard directories (`state_base.parent.parent`, `/home/*`, `/var/lib`).
+        """
+        result = {"admin_key": "", "client_key": "", "root_password": "", "working_dir": ""}
+        docker_wdir = ""
+
+        if self.mode != "twin" and "pytest" not in str(state_base):
+            dk_prefix = self._docker_cmd_prefix()
+            if dk_prefix:
+                try:
+                    ps_p = subprocess.run(
+                        [*dk_prefix, "ps", "--format", "{{.ID}}|{{.Names}}|{{.Image}}|{{.Ports}}"],
+                        capture_output=True,
+                        text=True,
+                        timeout=4,
+                        check=False,
+                    )
+                    matched_cid = ""
+                    default_p = 4000 if engine == "litellm" else 3000
+                    for ln in ps_p.stdout.splitlines():
+                        parts = ln.strip().split("|", 3)
+                        if len(parts) < 4:
+                            continue
+                        cid, cname, cimg, cports = parts
+                        low_meta = f"{cname} {cimg}".lower()
+                        if "postgres" in low_meta or "redis" in low_meta:
+                            continue
+                        port_hit = f":{port}->" in cports
+                        name_hit = port == default_p and (
+                            ("litellm" in low_meta) if engine == "litellm" else any(k in low_meta for k in ("new-api", "newapi", "one-api"))
+                        )
+                        if port_hit or name_hit:
+                            matched_cid = cid.strip()
+                            break
+
+                    if matched_cid:
+                        insp = subprocess.run(
+                            [*dk_prefix, "inspect", matched_cid],
+                            capture_output=True,
+                            text=True,
+                            timeout=4,
+                            check=False,
+                        )
+                        if insp.returncode == 0 and insp.stdout.strip():
+                            arr = json.loads(insp.stdout)
+                            if isinstance(arr, list) and arr:
+                                cfg = (arr[0].get("Config") or {}) if isinstance(arr[0], dict) else {}
+                                labels = cfg.get("Labels") or {}
+                                docker_wdir = str(labels.get("com.docker.compose.project.working_dir") or "").strip()
+                                env_map: dict[str, str] = {}
+                                for kv in cfg.get("Env") or []:
+                                    if isinstance(kv, str) and "=" in kv:
+                                        ek, ev = kv.split("=", 1)
+                                        env_map[ek] = ev.strip()
+                                result["admin_key"] = (
+                                    env_map.get("LITELLM_MASTER_KEY")
+                                    or env_map.get("GATEWAY_ADMIN_KEY")
+                                    or env_map.get("INITIAL_ROOT_TOKEN")
+                                    or ""
+                                )
+                                result["client_key"] = (
+                                    env_map.get("NEWAPI_CLIENT_KEY" if engine == "newapi" else "LITELLM_CLIENT_KEY") or ""
+                                )
+                                result["root_password"] = env_map.get("NEWAPI_ROOT_PASSWORD") or ""
+                                if docker_wdir:
+                                    result["working_dir"] = docker_wdir
+                except Exception:
+                    pass
+
+        candidates: list[Path] = []
+        if docker_wdir:
+            candidates.append(Path(docker_wdir))
+        if extra_search_dirs:
+            candidates.extend(extra_search_dirs)
+
+        primary = state_base / f"gateway-{engine}-{port}"
+        if (primary / "docker-compose.yml").is_file():
+            candidates.append(primary)
+
+        if self.mode != "twin" and "pytest" not in str(state_base):
+            user_root = state_base.parent.parent
+            candidates.extend(
+                [
+                    user_root / "foundry-guard" / ".foundry-guard-data" / f"gateway-{engine}-{port}",
+                    user_root / ".foundry-guard-data" / f"gateway-{engine}-{port}",
+                    Path.home() / "foundry-guard" / ".foundry-guard-data" / f"gateway-{engine}-{port}",
+                    Path.home() / ".foundry-guard-data" / f"gateway-{engine}-{port}",
+                    Path("/var/lib/foundry-guard") / f"gateway-{engine}-{port}",
+                ]
+            )
+            try:
+                for p_cand in sorted(Path("/home").glob(f"*/foundry-guard/.foundry-guard-data/gateway-{engine}-{port}")):
+                    candidates.append(p_cand)
+                for p_cand2 in sorted(Path("/home").glob(f"*/.foundry-guard-data/gateway-{engine}-{port}")):
+                    candidates.append(p_cand2)
+            except Exception:
+                pass
+
+        for cand in candidates:
+            parsed_env = self._parse_gateway_cred_env_file(cand / "gateway-credentials.env", engine)
+            if parsed_env["admin_key"] or parsed_env["client_key"]:
+                if not result["admin_key"] and parsed_env["admin_key"]:
+                    result["admin_key"] = parsed_env["admin_key"]
+                if not result["client_key"] and parsed_env["client_key"]:
+                    result["client_key"] = parsed_env["client_key"]
+                if not result["root_password"] and parsed_env["root_password"]:
+                    result["root_password"] = parsed_env["root_password"]
+                if not result["working_dir"]:
+                    result["working_dir"] = str(cand)
+                break
+
+        return result
+
     def _resolve_local_gateway_dir(
         self,
         engine: str,
@@ -3869,47 +4046,10 @@ class AzureFoundryControlEngine:
         state_base: Path,
         extra_search_dirs: list[Path] | None = None,
     ) -> Path:
-        """
-        Resolves the authoritative local gateway directory. If a secondary Foundry Guard instance (e.g. `:18787`
-        branch preview) adopts an already-running container provisioned by `:8787`, automatically discovers the
-        running container's `gateway-credentials.env` so `:18787` reuses the real keys instead of hitting HTTP 401!
-        """
         primary = state_base / f"gateway-{engine}-{port}"
-        if (primary / "gateway-credentials.env").is_file() and (primary / "docker-compose.yml").is_file():
-            return primary
-
-        candidates: list[Path] = []
-        if extra_search_dirs:
-            candidates.extend(extra_search_dirs)
-
-        if self.mode != "twin" and "pytest" not in str(state_base):
-            dk_prefix = self._docker_cmd_prefix()
-            if dk_prefix:
-                try:
-                    ps_p = subprocess.run(
-                        [*dk_prefix, "ps", "--filter", f"publish={port}", "--format", '{{.Label "com.docker.compose.project.working_dir"}}'],
-                        capture_output=True,
-                        text=True,
-                        timeout=3,
-                        check=False,
-                    )
-                    for ln in ps_p.stdout.splitlines():
-                        wdir = ln.strip()
-                        if wdir:
-                            candidates.append(Path(wdir))
-                except Exception:
-                    pass
-            candidates.extend(
-                [
-                    Path.home() / "foundry-guard" / ".foundry-guard-data" / f"gateway-{engine}-{port}",
-                    Path.home() / ".foundry-guard-data" / f"gateway-{engine}-{port}",
-                    Path("/var/lib/foundry-guard") / f"gateway-{engine}-{port}",
-                ]
-            )
-
-        for cand in candidates:
-            if (cand / "gateway-credentials.env").is_file():
-                return cand
+        disc = self._discover_authoritative_local_gateway_secrets(engine, port, state_base, extra_search_dirs)
+        if disc["working_dir"]:
+            return Path(disc["working_dir"])
         return primary
 
     def get_gateway_credentials(self, node_id: str, reveal_raw: bool = False) -> dict[str, Any]:
@@ -3948,16 +4088,14 @@ class AzureFoundryControlEngine:
         )
         cred_env = local_dir / "gateway-credentials.env"
 
-        if node["target_type"] == "local" and cred_env.is_file():
-            for line in cred_env.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if line.startswith("GATEWAY_ADMIN_KEY=") and not admin_key:
-                    admin_key = line.split("=", 1)[1].strip()
-                elif line.startswith("NEWAPI_ROOT_PASSWORD="):
-                    newapi_root_pw = line.split("=", 1)[1].strip()
-                elif line.startswith("NEWAPI_CLIENT_KEY=") and not client_key and node["engine"] == "newapi":
-                    client_key = line.split("=", 1)[1].strip()
-                elif line.startswith("LITELLM_CLIENT_KEY=") and not client_key and node["engine"] == "litellm":
-                    client_key = line.split("=", 1)[1].strip()
+        if node["target_type"] == "local":
+            live_disc = self._discover_authoritative_local_gateway_secrets(str(node["engine"]), int(node["port"]), state_base)
+            if live_disc["admin_key"] and not admin_key:
+                admin_key = live_disc["admin_key"]
+            if live_disc["client_key"] and not client_key:
+                client_key = live_disc["client_key"]
+            if live_disc["root_password"]:
+                newapi_root_pw = live_disc["root_password"]
 
         endpoint = str(node["endpoint"]).rstrip("/")
 
@@ -4142,10 +4280,12 @@ class AzureFoundryControlEngine:
                         "max_tokens": 32,
                     },
                 )
-            # Co-Located Multi-Port Self-Heal (e.g. `:18787` adopting `:8787`'s running LiteLLM/NewAPI container):
-            # If `:18787` previously generated a mismatched random key and hit HTTP 401, automatically adopt the
-            # authoritative `gateway-credentials.env` from the running container's working directory and retry!
-            if resp.status_code == 401:
+            # Co-Located Multi-Port Self-Heal (e.g. `:18787` running as `root` adopting `:8787`'s running LiteLLM/NewAPI container):
+            # Inspects live Docker `Config.Env` + sibling directories, overwrites stale DB keys, re-syncs upstream channels, and retries!
+            needs_coloc_heal = resp.status_code == 401 or (
+                resp.status_code >= 500 and any(k in resp.text for k in ("AuthenticationError", "Invalid", "401", "Connection"))
+            )
+            if needs_coloc_heal:
                 with self.db.connect() as conn:
                     g_row = conn.execute(
                         "SELECT engine, target_type, port FROM gateway_nodes WHERE id = ? LIMIT 1",
@@ -4153,52 +4293,57 @@ class AzureFoundryControlEngine:
                     ).fetchone()
                 if g_row and str(g_row["target_type"]) == "local":
                     sb = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
-                    coloc_env = self._resolve_local_gateway_dir(str(g_row["engine"]), int(g_row["port"]), sb) / "gateway-credentials.env"
-                    if coloc_env.is_file():
-                        d_adm = ""
-                        d_cli = ""
-                        for ln in coloc_env.read_text(encoding="utf-8", errors="ignore").splitlines():
-                            if ln.startswith("GATEWAY_ADMIN_KEY="):
-                                d_adm = ln.split("=", 1)[1].strip()
-                            elif ln.startswith("NEWAPI_CLIENT_KEY=") and str(g_row["engine"]) == "newapi":
-                                d_cli = ln.split("=", 1)[1].strip()
-                            elif ln.startswith("LITELLM_CLIENT_KEY=") and str(g_row["engine"]) == "litellm":
-                                d_cli = ln.split("=", 1)[1].strip()
-                        healed_inf = d_cli or d_adm
-                        if healed_inf and healed_inf != inf_key:
-                            with self.db.connect() as conn:
-                                conn.execute(
-                                    """
-                                    UPDATE gateway_node_credentials
-                                    SET admin_key = CASE WHEN ? != '' THEN ? ELSE admin_key END,
-                                        client_key_enc = CASE WHEN ? != '' THEN ? ELSE client_key_enc END,
-                                        client_key_masked = CASE WHEN ? != '' THEN ? ELSE client_key_masked END
-                                    WHERE node_id = ?
-                                    """,
-                                    (
-                                        d_adm,
-                                        self.db.encrypt_secret(d_adm) if d_adm else "",
-                                        d_cli,
-                                        self.db.encrypt_secret(d_cli) if d_cli else "",
-                                        d_cli,
-                                        _mask_secret(d_cli) if d_cli else "",
-                                        node_id,
-                                    ),
-                                )
-                            cred = self.get_gateway_credentials(node_id, reveal_raw=True)
-                            inf_key = str(cred.get("inference_api_key") or healed_inf)
-                            inf_masked = str(cred.get("inference_api_key_masked") or _mask_secret(inf_key))
-                            curl_cmd_masked = (
-                                f"curl -sS {endpoint}/v1/chat/completions \\\n"
-                                f'  -H "Authorization: Bearer {inf_masked}" \\\n'
-                                '  -H "Content-Type: application/json" \\\n'
-                                f'  -d \'{{"model":"{chosen_model}","messages":[{{"role":"user","content":"Ping via {cred["engine"].upper()}"}}]}}\''
+                    disc_heal = self._discover_authoritative_local_gateway_secrets(str(g_row["engine"]), int(g_row["port"]), sb)
+                    d_adm = disc_heal["admin_key"]
+                    d_cli = disc_heal["client_key"]
+                    if d_adm or d_cli:
+                        with self.db.connect() as conn:
+                            conn.execute(
+                                """
+                                UPDATE gateway_node_credentials
+                                SET admin_key = CASE WHEN ? != '' THEN ? ELSE admin_key END,
+                                    client_key_enc = ?,
+                                    client_key_masked = ?
+                                WHERE node_id = ?
+                                """,
+                                (
+                                    d_adm,
+                                    self.db.encrypt_secret(d_adm) if d_adm else "",
+                                    self.db.encrypt_secret(d_cli) if d_cli else "",
+                                    _mask_secret(d_cli) if d_cli else "",
+                                    node_id,
+                                ),
                             )
-                            t0 = time.perf_counter()
-                            with build_resilient_http_client() as http_heal:
+                        try:
+                            self.sync_channels_to_gateway(node_id)
+                        except Exception:
+                            pass
+                        cred = self.get_gateway_credentials(node_id, reveal_raw=True)
+                        inf_key = str(cred.get("inference_api_key") or d_cli or d_adm)
+                        inf_masked = str(cred.get("inference_api_key_masked") or _mask_secret(inf_key))
+                        curl_cmd_masked = (
+                            f"curl -sS {endpoint}/v1/chat/completions \\\n"
+                            f'  -H "Authorization: Bearer {inf_masked}" \\\n'
+                            '  -H "Content-Type: application/json" \\\n'
+                            f'  -d \'{{"model":"{chosen_model}","messages":[{{"role":"user","content":"Ping via {cred["engine"].upper()}"}}]}}\''
+                        )
+                        t0 = time.perf_counter()
+                        with build_resilient_http_client() as http_heal:
+                            resp = http_heal.post(
+                                f"{endpoint}/v1/chat/completions",
+                                headers={"Authorization": f"Bearer {inf_key}", "Content-Type": "application/json"},
+                                json={
+                                    "model": chosen_model,
+                                    "messages": [{"role": "user", "content": prompt_text}],
+                                    "max_tokens": 32,
+                                },
+                            )
+                            if resp.status_code == 401 and str(g_row["engine"]) == "litellm" and d_adm and d_adm != inf_key:
+                                inf_key = d_adm
+                                inf_masked = _mask_secret(d_adm)
                                 resp = http_heal.post(
                                     f"{endpoint}/v1/chat/completions",
-                                    headers={"Authorization": f"Bearer {inf_key}", "Content-Type": "application/json"},
+                                    headers={"Authorization": f"Bearer {d_adm}", "Content-Type": "application/json"},
                                     json={
                                         "model": chosen_model,
                                         "messages": [{"role": "user", "content": prompt_text}],
@@ -4890,13 +5035,8 @@ class AzureFoundryControlEngine:
         existing_db_key = self.db.decrypt_secret(str(cred_row["admin_key"])) if (cred_row and cred_row["admin_key"]) else ""
         existing_disk_key = ""
         if req.target_type == "local":
-            resolved_env_dir = self._resolve_local_gateway_dir(req.engine, port, state_base)
-            cred_env_path = resolved_env_dir / "gateway-credentials.env"
-            if cred_env_path.is_file():
-                for line in cred_env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    if line.startswith("GATEWAY_ADMIN_KEY="):
-                        existing_disk_key = line.split("=", 1)[1].strip()
-                        break
+            live_boot_sec = self._discover_authoritative_local_gateway_secrets(req.engine, port, state_base)
+            existing_disk_key = live_boot_sec["admin_key"]
 
         raw_requested_boot = self.parse_gateway_selected_resources(json.dumps(req.upstream_resource_names), req.upstream_resource_name)
         invalid_boot = [r for r in raw_requested_boot if r not in res_by_name]

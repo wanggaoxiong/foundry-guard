@@ -36,12 +36,25 @@ def resolve_geo_location(ip_str: str, explicit_geo: str | None = None) -> str:
     return f"Global Edge · {ip_str.split('.')[0]}.x"
 
 
-def classify_client_tool(user_agent: str) -> str:
+def classify_client_tool(user_agent: str, principal_email: str = "") -> str:
+    pe_low = (principal_email or "").lower()
+    if pe_low.endswith("@gateway-bridge.local"):
+        if "newapi" in pe_low:
+            return "newapi-bridge"
+        return "litellm-bridge"
     ua = (user_agent or "").lower()
+    if "claude-code" in ua or "anthropic-cli" in ua or "claude/" in ua:
+        return "claude-code"
+    if "opencode" in ua:
+        return "opencode-cli"
     if "codex" in ua:
         return "codex-cli"
     if "cursor" in ua:
         return "cursor-ide"
+    if "trae" in ua or "marscode" in ua:
+        return "doubao-trae"
+    if "kiro" in ua:
+        return "kiro-ide"
     if "litellm" in ua:
         return "litellm-proxy"
     if "new-api" in ua or "one-api" in ua:
@@ -49,6 +62,124 @@ def classify_client_tool(user_agent: str) -> str:
     if "python" in ua or "httpx" in ua:
         return "python-sdk"
     return user_agent[:28] if user_agent else "openai-sdk"
+
+
+def resolve_ledger_gateway_path(principal_email: str, client_tool: str) -> tuple[str, bool]:
+    """
+    Returns `(path_kind, is_bridge_hop)`:
+      - `path_kind` in `("builtin", "litellm", "newapi")`
+      - `is_bridge_hop` is True when the row is an internal `:8787` upstream hop initiated by a managed LiteLLM/NewAPI gateway.
+        Bridge hops NEVER belong to Path 2 (`builtin`); they merge 1:1 with external gateway logs or stand in for unpolled calls!
+    """
+    pe_low = (principal_email or "").strip().lower()
+    ct_low = (client_tool or "").strip().lower()
+    if pe_low.endswith("@gateway-bridge.local") or ct_low in ("litellm-bridge", "newapi-bridge"):
+        if "newapi" in pe_low or ct_low == "newapi-bridge":
+            return "newapi", True
+        return "litellm", True
+    if ct_low == "newapi-gateway":
+        return "newapi", False
+    if ct_low == "litellm-proxy":
+        return "litellm", False
+    return "builtin", False
+
+
+def _iso_epoch_sec(iso_str: str) -> float:
+    if not iso_str:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return 0.0
+
+
+def deduplicate_bridge_ledger_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Eliminates 200% double-counting when LiteLLM (:4000) or NewAPI (:3000) routes upstream via Foundry Guard (:8787):
+      1. Pairs each `@gateway-bridge.local` (`*-bridge`) hop with its corresponding ingested external gateway log
+         (`litellm-proxy` / `newapi-gateway`) of the same engine (preferring same model/deployment within ±3600s,
+         falling back to same engine within ±900s to handle gateway model aliases or clock skew).
+      2. Transfers exact Foundry `resource_name` / `region` from the `:8787` bridge hop onto the external log if needed,
+         then drops the duplicate internal bridge hop (`1 + 1 -> 1`).
+      3. Any NOT-YET-POLLED bridge hop (`t=0s` right after invocation, or when external `/api/log` is offline) is promoted
+         directly to `newapi-gateway` (Path 4) or `litellm-proxy` (Path 3) so Flowchart & Totals update in 0s without ever
+         inflating Path 2 (`:8787` direct)!
+    """
+    ext_indices_by_engine: dict[str, list[int]] = {"litellm": [], "newapi": []}
+    for idx, r in enumerate(rows):
+        p_kind, is_br = resolve_ledger_gateway_path(str(r.get("principal_email") or ""), str(r.get("client_tool") or ""))
+        if not is_br and p_kind in ("litellm", "newapi") and int(r.get("status_code") or 200) < 400:
+            ext_indices_by_engine[p_kind].append(idx)
+
+    consumed_ext: set[int] = set()
+    kept_rows: list[dict[str, Any]] = []
+
+    for r in rows:
+        p_kind, is_br = resolve_ledger_gateway_path(str(r.get("principal_email") or ""), str(r.get("client_tool") or ""))
+        if not is_br:
+            kept_rows.append(r)
+            continue
+
+        if int(r.get("status_code") or 200) < 400 and p_kind in ("litellm", "newapi"):
+            br_ts = _iso_epoch_sec(str(r.get("timestamp") or ""))
+            br_models = {
+                str(r.get("deployment_name") or "").lower(),
+                str(r.get("model_name") or "").lower(),
+            } - {""}
+            candidates = [i for i in ext_indices_by_engine.get(p_kind, []) if i not in consumed_ext]
+            matched_idx: int | None = None
+
+            # Pass 1: Same model/deployment within ±3600s (closest timestamp wins)
+            best_dt = 3601.0
+            for c_idx in candidates:
+                ext_r = rows[c_idx]
+                ext_models = {
+                    str(ext_r.get("deployment_name") or "").lower(),
+                    str(ext_r.get("model_name") or "").lower(),
+                } - {""}
+                if br_models and ext_models and (br_models & ext_models):
+                    dt_abs = abs(_iso_epoch_sec(str(ext_r.get("timestamp") or "")) - br_ts) if br_ts > 0 else 0.0
+                    if dt_abs <= 3600.0 and dt_abs < best_dt:
+                        best_dt = dt_abs
+                        matched_idx = c_idx
+
+            # Pass 2: Alias/model-group rewrite fallback within ±900s
+            if matched_idx is None and br_ts > 0:
+                best_dt2 = 901.0
+                for c_idx in candidates:
+                    ext_r = rows[c_idx]
+                    dt_abs = abs(_iso_epoch_sec(str(ext_r.get("timestamp") or "")) - br_ts)
+                    if dt_abs <= 900.0 and dt_abs < best_dt2:
+                        best_dt2 = dt_abs
+                        matched_idx = c_idx
+
+            if matched_idx is not None:
+                consumed_ext.add(matched_idx)
+                ext_target = rows[matched_idx]
+                if str(ext_target.get("resource_name") or "").startswith(("newapi:", "litellm", "external")) and r.get("resource_name"):
+                    ext_target["resource_name"] = r["resource_name"]
+                    if r.get("region"):
+                        ext_target["region"] = r["region"]
+                continue
+
+        # Unpaired bridge hop -> attribute immediately to Path 3 (LiteLLM) or Path 4 (NewAPI), NEVER Path 2 (:8787)!
+        promoted = dict(r)
+        if p_kind == "newapi":
+            promoted["client_tool"] = "newapi-gateway"
+            if str(promoted.get("principal_email") or "").endswith("@gateway-bridge.local"):
+                promoted["principal_email"] = "newapi-client@newapi.gateway"
+                promoted["team"] = "NewAPI (:3000 免密桥接)"
+        else:
+            promoted["client_tool"] = "litellm-proxy"
+            if str(promoted.get("principal_email") or "").endswith("@gateway-bridge.local"):
+                promoted["principal_email"] = "litellm-client@litellm.gateway"
+                promoted["team"] = "LiteLLM (:4000 免密桥接)"
+        kept_rows.append(promoted)
+
+    return kept_rows
 
 
 def extract_4d_tokens(usage: dict[str, Any]) -> dict[str, int]:
@@ -328,7 +459,7 @@ class TelemetryEngine:
         req_id = f"req-{secrets.token_hex(6)}"
         ts = override_timestamp or utc_now_iso()
         resolved_geo = resolve_geo_location(client_ip, geo_location)
-        tool = classify_client_tool(user_agent)
+        tool = classify_client_tool(user_agent, principal_email=principal_email)
         clean_preview = redact_sensitive_text(prompt_preview)[:240]
 
         with self.db.connect() as conn:
@@ -592,15 +723,15 @@ class TelemetryEngine:
 
         # Filter by Account / Subscription scope & normalize external gateway upstream resource mapping
         raw_normalized: list[dict[str, Any]] = []
-        ext_bridge_credits: dict[tuple[str, str], int] = {}
         for r in raw_ledger:
             r = dict(r)
             if str(r["resource_name"]).startswith("newapi:"):
                 nid = str(r["resource_name"]).split("newapi:", 1)[1]
                 gn = gw_nodes.get(nid, {})
-                if gn.get("upstream_resource_name"):
-                    r["resource_name"] = gn["upstream_resource_name"]
-                    if gn.get("upstream_region"):
+                gn_up = str(gn.get("upstream_resource_name") or "").strip()
+                if gn_up and gn_up in res_by_name:
+                    r["resource_name"] = gn_up
+                    if gn.get("upstream_region") and gn.get("upstream_region") != "multi-region":
                         r["region"] = gn["upstream_region"]
                 elif r["deployment_name"] in dep_default_res:
                     r["resource_name"], r["region"] = dep_default_res[r["deployment_name"]]
@@ -611,24 +742,14 @@ class TelemetryEngine:
 
             if scoped and r["resource_name"] not in res_by_name:
                 continue
-            if (
-                r["client_tool"] in ("litellm-proxy", "newapi-gateway")
-                and not str(r["principal_email"]).endswith("@gateway-bridge.local")
-                and int(r["status_code"]) < 400
-            ):
-                bk = (str(r["model_name"]), str(r["timestamp"])[:13])
-                ext_bridge_credits[bk] = ext_bridge_credits.get(bk, 0) + 1
             raw_normalized.append(r)
 
-        # Eliminate 200% Double-Counting when LiteLLM/NewAPI routes via `:8787/v1` (`@gateway-bridge.local`):
-        # once the external gateway's end-user log is ingested, suppress the matching internal `@gateway-bridge.local` hop!
+        # Eliminate 200% Double-Counting when LiteLLM/NewAPI routes via `:8787/v1` (`@gateway-bridge.local`)
+        # AND promote any unpolled bridge hops directly into Path 3 / Path 4 (never Path 2 :8787)!
+        deduped_normalized = deduplicate_bridge_ledger_rows(raw_normalized)
+
         ledger_rows: list[dict[str, Any]] = []
-        for r in raw_normalized:
-            if str(r["principal_email"]).endswith("@gateway-bridge.local") and int(r["status_code"]) < 400:
-                bk = (str(r["model_name"]), str(r["timestamp"])[:13])
-                if ext_bridge_credits.get(bk, 0) > 0:
-                    ext_bridge_credits[bk] -= 1
-                    continue
+        for r in deduped_normalized:
             resolved_sku = dep_sku_map.get((r["resource_name"], r["deployment_name"]), "GlobalStandard")
             if int(r["status_code"]) < 400:
                 c_live = self.calculate_cost(

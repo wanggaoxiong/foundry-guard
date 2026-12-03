@@ -3367,6 +3367,69 @@ def test_v540_multi_resource_gateways_pinned_proxy_and_copilot_multi_account_sco
     assert summary_free_only["checked_aggregate"]["quota"]["credits_used"] == 0
 
 
+def test_v541_newapi_flowchart_visibility_and_zero_bridge_double_counting(client: TestClient) -> None:
+    base_pulse = client.get("/api/v1/pulse").json()["three_path_sources"]
+    base_builtin = base_pulse["builtin_gateway"]["calls"]
+    base_newapi = base_pulse["newapi_gateway"]["calls"]
+    base_litellm = base_pulse["litellm_gateway"]["calls"]
+    base_all = base_pulse["all_combined"]["calls"]
+
+    res_name = client.get("/api/v1/foundry/inventory").json()["resources"][0]["name"]
+
+    # 1. Mint a NewAPI bridge principal (`gw-newapi-localhost-3000-...`) and invoke `:8787` with Go-http-client UA
+    live_bundle = client.app.state.demo_bundle  # type: ignore[attr-defined]
+    client.put("/api/v1/settings/mode", json={"mode": "demo_sandbox"})
+    base_pulse = client.get("/api/v1/pulse").json()["three_path_sources"]
+    base_builtin = base_pulse["builtin_gateway"]["calls"]
+    base_newapi = base_pulse["newapi_gateway"]["calls"]
+    base_litellm = base_pulse["litellm_gateway"]["calls"]
+    base_all = base_pulse["all_combined"]["calls"]
+
+    newapi_bridge_vk = live_bundle.db.ensure_service_bridge_principal(
+        alias_tag="gw-newapi-localhost",
+        allowed_resources=["*"],
+        owner_node_id="gw-newapi-localhost-3000",
+    )
+    r_na = client.post(
+        f"/res/{res_name}/v1/chat/completions",
+        headers={"Authorization": f"Bearer {newapi_bridge_vk}", "User-Agent": "Go-http-client/1.1"},
+        json={"model": "gpt-5.4", "messages": [{"role": "user", "content": "test from newapi"}]},
+    )
+    assert r_na.status_code == 200
+
+    # BEFORE external `/api/log` polling runs (`t=0s`):
+    # NewAPI call MUST appear immediately in `newapi_gateway` (Path 4) and MUST NOT inflate `builtin_gateway` (Path 2 :8787)!
+    after_hop_a = client.get("/api/v1/pulse").json()["three_path_sources"]
+    assert after_hop_a["newapi_gateway"]["calls"] == base_newapi + 1
+    assert after_hop_a["builtin_gateway"]["calls"] == base_builtin
+    assert after_hop_a["all_combined"]["calls"] == base_all + 1
+
+    # AFTER external NewAPI `/api/log` ingests the matching end-user log:
+    # Total NewAPI calls MUST stay `+1` (1 + 1 -> 1, ZERO double counting!) with rich end-user identity!
+    live_bundle.collector._ingest_newapi_log_items(
+        [
+            {
+                "id": 99001,
+                "username": "eric",
+                "token_name": "foundry-guard-client",
+                "model_name": "gpt-5.4",
+                "prompt_tokens": 120,
+                "completion_tokens": 60,
+                "channel_name": f"fg-bridge-{res_name}",
+                "ip": "127.0.0.1",
+                "use_time": 0.9,
+            }
+        ],
+        node_id="gw-newapi-localhost-3000",
+    )
+    after_hop_b = client.get("/api/v1/pulse").json()["three_path_sources"]
+    assert after_hop_b["newapi_gateway"]["calls"] == base_newapi + 1
+    assert after_hop_b["builtin_gateway"]["calls"] == base_builtin
+    assert after_hop_b["litellm_gateway"]["calls"] == base_litellm
+    assert after_hop_b["all_combined"]["calls"] == base_all + 1
+
+
+
 
 
 

@@ -369,16 +369,22 @@ export const PulseView: React.FC<{
                 <span>账本库 {pulse.daemon.host_health.sqlite_size_mb}MB</span>
               </div>
               <span
-                className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-medium ${
+                className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[10.5px] font-medium ${
                   pulse.daemon.host_health.imds_docker_isolated
                     ? "bg-emerald-500/10 text-emerald-800"
                     : "bg-amber-500/15 text-amber-900"
                 }`}
-                title="防止同机 LiteLLM/NewAPI 容器越权直连 169.254.169.254 窃取宿主机 Azure VM 托管身份令牌"
               >
-                {pulse.daemon.host_health.imds_docker_isolated
-                  ? "✓ 同机容器 IMDS 免密隔离已生效"
-                  : "提示：同机混跑建议运行 install-ubuntu.sh 启用容器 IMDS 隔离"}
+                <span>
+                  {pulse.daemon.host_health.imds_docker_isolated
+                    ? "✓ 同机容器云令牌隔离已生效"
+                    : "提示：同机部署网关容器建议开启云令牌隔离"}
+                </span>
+                <HelpTip
+                  term="什么是「同机混跑」与「容器云令牌隔离 (IMDS)」？"
+                  what="当同一台云服务器同时运行 Foundry Guard (:8787) 与 LiteLLM/NewAPI Docker 容器时，Linux 默认允许容器直接访问云主机隐藏令牌接口 (169.254.169.254)。开启隔离后，容器只能经 :8787 受控网关调用模型，无法越权偷取整机 Azure 托管身份令牌。"
+                  basis="在 Ubuntu 服务器执行一次 sudo bash deploy/install-ubuntu.sh --host 0.0.0.0 --port 8787 即可自动写入防火墙隔离规则（不影响任何现有数据与容器）。"
+                />
               </span>
             </div>
           )}

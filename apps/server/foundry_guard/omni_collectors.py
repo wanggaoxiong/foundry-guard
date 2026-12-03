@@ -484,12 +484,17 @@ class OmniTelemetryCollector:
                             status_note = f"http_{resp.status_code}"
                     else:
                         headers["New-Api-User"] = "1"
+                        http_ok_newapi = False
                         for page_idx in range(5):
                             resp = http.get(f"{endpoint}/api/log/?p={page_idx}&size=100&type=2", headers=headers)
                             if resp.status_code != 200:
                                 status_note = f"http_{resp.status_code}"
                                 break
                             body = resp.json()
+                            if isinstance(body, dict) and body.get("success") is False:
+                                status_note = f"api_rejected:{str(body.get('message') or 'unauthenticated')[:48]}"
+                                break
+                            http_ok_newapi = True
                             data_obj = body.get("data")
                             items = data_obj.get("items", []) if isinstance(data_obj, dict) else (data_obj if isinstance(data_obj, list) else [])
                             if not items:
@@ -503,6 +508,48 @@ class OmniTelemetryCollector:
                             node_ingested += page_added
                             if hit_existing or len(items) < 100:
                                 break
+
+                        # QuantumNous NewAPI v0.11+ fallback: when /api/log/ requires browser session cookie (returns 200 + success:false),
+                        # read `logs LEFT JOIN channels` directly from the local NewAPI Postgres container!
+                        if not http_ok_newapi and node.get("target_type") == "local" and self.azure_ctl.mode != "twin":
+                            state_base = (
+                                Path(self.db.db_path).resolve().parent
+                                if self.db.db_path != ":memory:"
+                                else (Path.cwd() / ".foundry-guard-data")
+                            )
+                            local_dir = state_base / f"gateway-newapi-{node['port']}"
+                            dk_prefix = self.azure_ctl._docker_cmd_prefix()
+                            if (local_dir / "docker-compose.yml").is_file() and dk_prefix:
+                                pg_log_sql = (
+                                    "SELECT COALESCE(json_agg(t), '[]'::json) FROM ("
+                                    "SELECT l.id, l.created_at, l.type, l.username, l.token_name, l.model_name, "
+                                    "l.prompt_tokens, l.completion_tokens, l.channel, COALESCE(c.name, '') AS channel_name, "
+                                    "l.other, l.ip, l.use_time "
+                                    "FROM logs l LEFT JOIN channels c ON l.channel = c.id "
+                                    "WHERE l.type = 2 ORDER BY l.id DESC LIMIT 200"
+                                    ") t;"
+                                )
+                                pg_proc = subprocess.run(
+                                    [*dk_prefix, "compose", "exec", "-T", "postgres", "psql", "-U", "newapi", "-d", "newapi", "-t", "-A", "-c", pg_log_sql],
+                                    cwd=str(local_dir),
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=8,
+                                    check=False,
+                                )
+                                if pg_proc.returncode == 0 and (pg_proc.stdout or "").strip():
+                                    raw_lines = [ln.strip() for ln in pg_proc.stdout.splitlines() if ln.strip().startswith("[")]
+                                    if raw_lines:
+                                        pg_items = json.loads(raw_lines[-1])
+                                        if isinstance(pg_items, list) and pg_items:
+                                            pg_added, _ = self._ingest_newapi_log_items(
+                                                pg_items,
+                                                nid,
+                                                upstream_res=str(node.get("upstream_resource_name") or ""),
+                                                upstream_reg=str(node.get("upstream_region") or ""),
+                                            )
+                                            node_ingested += pg_added
+                                        status_note = "ok"
                 except httpx.HTTPError as exc:
                     status_note = f"unreachable:{exc.__class__.__name__}"
                 except Exception as exc:

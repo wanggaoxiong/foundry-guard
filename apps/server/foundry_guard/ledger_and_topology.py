@@ -6,7 +6,7 @@ from typing import Any
 
 from .crypto_and_redaction import redact_sensitive_text
 from .database import Database, utc_now_iso
-from .pricing_and_telemetry import TelemetryEngine
+from .pricing_and_telemetry import TelemetryEngine, deduplicate_bridge_ledger_rows
 
 
 def is_simulated_row(row: dict[str, Any]) -> bool:
@@ -166,7 +166,6 @@ class UnifiedLedgerAndTopologyEngine:
 
         simulated_count = sum(1 for r in raw_ledger if is_simulated_row(r))
         pre_ledger: list[dict[str, Any]] = []
-        ext_bridge_credits: dict[tuple[str, str], int] = {}
         for r in raw_ledger:
             is_sim = is_simulated_row(r)
             if not include_simulated and is_sim:
@@ -176,9 +175,10 @@ class UnifiedLedgerAndTopologyEngine:
             if str(r["resource_name"]).startswith("newapi:"):
                 nid = str(r["resource_name"]).split("newapi:", 1)[1]
                 gn = gw_nodes.get(nid, {})
-                if gn.get("upstream_resource_name"):
-                    r["resource_name"] = gn["upstream_resource_name"]
-                    if gn.get("upstream_region"):
+                gn_up = str(gn.get("upstream_resource_name") or "").strip()
+                if gn_up and gn_up in all_resources:
+                    r["resource_name"] = gn_up
+                    if gn.get("upstream_region") and gn.get("upstream_region") != "multi-region":
                         r["region"] = gn["upstream_region"]
                 elif r["deployment_name"] in dep_res_fallback:
                     r["resource_name"], r["region"] = dep_res_fallback[r["deployment_name"]]
@@ -190,23 +190,12 @@ class UnifiedLedgerAndTopologyEngine:
                 continue
             if model_filter and r["model_name"] != model_filter and r["deployment_name"] != model_filter:
                 continue
-            if (
-                r["client_tool"] in ("litellm-proxy", "newapi-gateway")
-                and not str(r["principal_email"]).endswith("@gateway-bridge.local")
-                and int(r["status_code"]) < 400
-            ):
-                bk = (str(r["model_name"]), str(r["timestamp"])[:13])
-                ext_bridge_credits[bk] = ext_bridge_credits.get(bk, 0) + 1
             pre_ledger.append(r)
 
-        filtered_ledger: list[dict[str, Any]] = []
-        for r in pre_ledger:
-            if str(r["principal_email"]).endswith("@gateway-bridge.local") and int(r["status_code"]) < 400:
-                bk = (str(r["model_name"]), str(r["timestamp"])[:13])
-                if ext_bridge_credits.get(bk, 0) > 0:
-                    ext_bridge_credits[bk] -= 1
-                    continue
+        deduped_pre = deduplicate_bridge_ledger_rows(pre_ledger)
 
+        filtered_ledger: list[dict[str, Any]] = []
+        for r in deduped_pre:
             sku = dep_sku_map.get((r["resource_name"], r["deployment_name"]), "GlobalStandard")
             if int(r["status_code"]) < 400:
                 c_calc = self.telemetry.calculate_cost(
@@ -841,28 +830,20 @@ class UnifiedLedgerAndTopologyEngine:
                 ).fetchall()
                 if int(r["status_code"]) < 400
             ]
-            topo_ext_credits: dict[tuple[str, str], int] = {}
-            for lr in raw_topo_ledger:
-                if lr["client_tool"] in ("litellm-proxy", "newapi-gateway") and not str(lr["principal_email"]).endswith("@gateway-bridge.local"):
-                    bk = (str(lr["model_name"]), str(lr["timestamp"])[:13])
-                    topo_ext_credits[bk] = topo_ext_credits.get(bk, 0) + 1
+            deduped_topo_ledger = deduplicate_bridge_ledger_rows(raw_topo_ledger)
 
             topo_direct_dedup: dict[tuple[str, str, str], dict[str, int]] = {}
-            for lr in raw_topo_ledger:
-                if str(lr["principal_email"]).endswith("@gateway-bridge.local"):
-                    bk = (str(lr["model_name"]), str(lr["timestamp"])[:13])
-                    if topo_ext_credits.get(bk, 0) > 0:
-                        topo_ext_credits[bk] -= 1
-                        continue
+            for lr in deduped_topo_ledger:
                 r_name = str(lr["resource_name"])
                 if r_name.startswith("newapi:"):
                     nid = r_name.split("newapi:", 1)[1]
-                    r_name = gw_map.get(nid, {}).get("upstream_resource_name") or dep_res_map.get(lr["deployment_name"], r_name)
+                    gn_up = str(gw_map.get(nid, {}).get("upstream_resource_name") or "").strip()
+                    r_name = (gn_up if gn_up and "," not in gn_up else "") or dep_res_map.get(lr["deployment_name"], r_name)
                 elif r_name == "litellm-external":
                     r_name = dep_res_map.get(lr["deployment_name"], r_name)
-                if lr["client_tool"] == "litellm-proxy" and not str(lr["principal_email"]).endswith("@gateway-bridge.local"):
+                if lr["client_tool"] == "litellm-proxy":
                     p_kind = "litellm"
-                elif lr["client_tool"] == "newapi-gateway" and not str(lr["principal_email"]).endswith("@gateway-bridge.local"):
+                elif lr["client_tool"] == "newapi-gateway":
                     p_kind = "newapi"
                 else:
                     p_kind = "builtin"

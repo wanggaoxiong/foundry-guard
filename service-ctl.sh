@@ -192,9 +192,16 @@ wait_for_health() {
 }
 
 OS_KERNEL="$(uname -s)"
-MAC_PLIST="${HOME}/Library/LaunchAgents/com.foundryguard.server.plist"
-LINUX_USER_UNIT="${HOME}/.config/systemd/user/foundry-guard.service"
-LINUX_SYS_UNIT="/etc/systemd/system/foundry-guard.service"
+if [[ "${PORT}" == "8787" ]]; then
+  MAC_LABEL="com.foundryguard.server"
+  LINUX_UNIT_NAME="foundry-guard.service"
+else
+  MAC_LABEL="com.foundryguard.server.${PORT}"
+  LINUX_UNIT_NAME="foundry-guard-${PORT}.service"
+fi
+MAC_PLIST="${HOME}/Library/LaunchAgents/${MAC_LABEL}.plist"
+LINUX_USER_UNIT="${HOME}/.config/systemd/user/${LINUX_UNIT_NAME}"
+LINUX_SYS_UNIT="/etc/systemd/system/${LINUX_UNIT_NAME}"
 
 is_pid_running() {
   if [[ -f "$PID_FILE" ]]; then
@@ -293,7 +300,7 @@ case "$ACTION" in
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.foundryguard.server</string>
+  <string>${MAC_LABEL}</string>
   <key>WorkingDirectory</key>
   <string>${REPO_DIR}</string>
   <key>ProgramArguments</key>
@@ -335,7 +342,7 @@ case "$ACTION" in
 EOF
       launchctl bootout "gui/$(id -u)" "$MAC_PLIST" >/dev/null 2>&1 || true
       launchctl bootstrap "gui/$(id -u)" "$MAC_PLIST"
-      launchctl kickstart -k "gui/$(id -u)/com.foundryguard.server" >/dev/null 2>&1 || true
+      launchctl kickstart -k "gui/$(id -u)/${MAC_LABEL}" >/dev/null 2>&1 || true
       wait_for_health "$HOST" || true
       echo "[foundry-guard] Installed & started macOS launchd service (KeepAlive + AutoStart) -> http://${HOST}:${PORT}"
       echo "[foundry-guard] Plist: ${MAC_PLIST}"
@@ -379,22 +386,22 @@ StandardError=append:${LOG_FILE}
 WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo multi-user.target; else echo default.target; fi)
 "
       if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then
-        systemctl --user disable --now foundry-guard.service >/dev/null 2>&1 || true
+        systemctl --user disable --now "${LINUX_UNIT_NAME}" >/dev/null 2>&1 || true
         printf '%s' "$UNIT_CONTENT" | sudo tee "$LINUX_SYS_UNIT" >/dev/null
         sudo systemctl daemon-reload
-        sudo systemctl enable --now foundry-guard.service
-        sudo systemctl restart foundry-guard.service
+        sudo systemctl enable --now "${LINUX_UNIT_NAME}"
+        sudo systemctl restart "${LINUX_UNIT_NAME}"
         wait_for_health "$HOST" || true
-        echo "[foundry-guard] Installed & started system-wide Linux systemd service (User=${RUN_USER}) -> http://${HOST}:${PORT}"
+        echo "[foundry-guard] Installed & started system-wide Linux systemd service (${LINUX_UNIT_NAME}, User=${RUN_USER}) -> http://${HOST}:${PORT}"
       elif systemctl --user daemon-reload >/dev/null 2>&1; then
         mkdir -p "$(dirname "$LINUX_USER_UNIT")"
         printf '%s' "$UNIT_CONTENT" > "$LINUX_USER_UNIT"
         systemctl --user daemon-reload
-        systemctl --user enable --now foundry-guard.service
-        systemctl --user restart foundry-guard.service
+        systemctl --user enable --now "${LINUX_UNIT_NAME}"
+        systemctl --user restart "${LINUX_UNIT_NAME}"
         command -v loginctl >/dev/null 2>&1 && loginctl enable-linger "$(whoami)" >/dev/null 2>&1 || true
         wait_for_health "$HOST" || true
-        echo "[foundry-guard] Installed & started user-level Linux systemd service -> http://${HOST}:${PORT}"
+        echo "[foundry-guard] Installed & started user-level Linux systemd service (${LINUX_UNIT_NAME}) -> http://${HOST}:${PORT}"
       else
         start_detached_pid
       fi
@@ -407,15 +414,15 @@ WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo mult
     if [[ "$OS_KERNEL" == "Darwin" && -f "$MAC_PLIST" ]]; then
       launchctl bootout "gui/$(id -u)" "$MAC_PLIST" >/dev/null 2>&1 || true
       rm -f "$MAC_PLIST"
-      echo "[foundry-guard] Uninstalled macOS launchd service."
+      echo "[foundry-guard] Uninstalled macOS launchd service (${MAC_LABEL})."
     fi
     if [[ "$OS_KERNEL" == "Linux" ]] && command -v systemctl >/dev/null 2>&1; then
       if [[ -f "$LINUX_USER_UNIT" ]]; then
-        systemctl --user disable --now foundry-guard.service >/dev/null 2>&1 || true
+        systemctl --user disable --now "${LINUX_UNIT_NAME}" >/dev/null 2>&1 || true
         rm -f "$LINUX_USER_UNIT"
       fi
       if [[ -f "$LINUX_SYS_UNIT" ]]; then
-        sudo systemctl disable --now foundry-guard.service >/dev/null 2>&1 || true
+        sudo systemctl disable --now "${LINUX_UNIT_NAME}" >/dev/null 2>&1 || true
         sudo rm -f "$LINUX_SYS_UNIT"
       fi
     fi
@@ -426,27 +433,27 @@ WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo mult
     if [[ "$OS_KERNEL" == "Darwin" && -f "$MAC_PLIST" ]]; then
       check_port_conflict || true
       launchctl bootstrap "gui/$(id -u)" "$MAC_PLIST" >/dev/null 2>&1 || true
-      launchctl enable "gui/$(id -u)/com.foundryguard.server" >/dev/null 2>&1 || true
-      launchctl kickstart -k "gui/$(id -u)/com.foundryguard.server"
+      launchctl enable "gui/$(id -u)/${MAC_LABEL}" >/dev/null 2>&1 || true
+      launchctl kickstart -k "gui/$(id -u)/${MAC_LABEL}"
       if ! wait_for_health "$HOST"; then
         echo "[foundry-guard] ERROR: Health probe failed after macOS launchd start. Check ${LOG_FILE}" >&2
         exit 1
       fi
-      echo "[foundry-guard] Started via macOS launchd -> http://${HOST}:${PORT}"
+      echo "[foundry-guard] Started via macOS launchd (${MAC_LABEL}) -> http://${HOST}:${PORT}"
     elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_SYS_UNIT" ]]; then
-      sudo systemctl start foundry-guard.service
+      sudo systemctl start "${LINUX_UNIT_NAME}"
       if ! wait_for_health "$HOST"; then
         echo "[foundry-guard] ERROR: Health probe failed after systemd (system) start. Check ${LOG_FILE}" >&2
         exit 1
       fi
-      echo "[foundry-guard] Started via Linux systemd (system) -> http://${HOST}:${PORT}"
+      echo "[foundry-guard] Started via Linux systemd (${LINUX_UNIT_NAME}) -> http://${HOST}:${PORT}"
     elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_USER_UNIT" ]]; then
-      systemctl --user start foundry-guard.service
+      systemctl --user start "${LINUX_UNIT_NAME}"
       if ! wait_for_health "$HOST"; then
         echo "[foundry-guard] ERROR: Health probe failed after systemd (user) start. Check ${LOG_FILE}" >&2
         exit 1
       fi
-      echo "[foundry-guard] Started via Linux systemd (user) -> http://${HOST}:${PORT}"
+      echo "[foundry-guard] Started via Linux systemd (${LINUX_UNIT_NAME}) -> http://${HOST}:${PORT}"
     else
       start_detached_pid
     fi
@@ -455,13 +462,13 @@ WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo mult
   stop)
     if [[ "$OS_KERNEL" == "Darwin" && -f "$MAC_PLIST" ]]; then
       launchctl bootout "gui/$(id -u)" "$MAC_PLIST" >/dev/null 2>&1 || true
-      echo "[foundry-guard] Stopped macOS launchd service (run './service-ctl.sh start' anytime to resume)."
+      echo "[foundry-guard] Stopped macOS launchd service (${MAC_LABEL})."
     elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_SYS_UNIT" ]]; then
-      sudo systemctl stop foundry-guard.service
-      echo "[foundry-guard] Stopped Linux systemd service (system)."
+      sudo systemctl stop "${LINUX_UNIT_NAME}"
+      echo "[foundry-guard] Stopped Linux systemd service (${LINUX_UNIT_NAME})."
     elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_USER_UNIT" ]]; then
-      systemctl --user stop foundry-guard.service
-      echo "[foundry-guard] Stopped Linux systemd service (user)."
+      systemctl --user stop "${LINUX_UNIT_NAME}"
+      echo "[foundry-guard] Stopped Linux systemd service (${LINUX_UNIT_NAME})."
     fi
     stop_detached_pid
     ;;
@@ -519,13 +526,13 @@ WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo mult
 
   enable)
     if [[ "$OS_KERNEL" == "Darwin" && -f "$MAC_PLIST" ]]; then
-      launchctl enable "gui/$(id -u)/com.foundryguard.server"
+      launchctl enable "gui/$(id -u)/${MAC_LABEL}"
       launchctl bootstrap "gui/$(id -u)" "$MAC_PLIST" >/dev/null 2>&1 || true
-      echo "[foundry-guard] Enabled macOS launchd auto-start."
+      echo "[foundry-guard] Enabled macOS launchd auto-start (${MAC_LABEL})."
     elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_SYS_UNIT" ]]; then
-      sudo systemctl enable foundry-guard.service
+      sudo systemctl enable "${LINUX_UNIT_NAME}"
     elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_USER_UNIT" ]]; then
-      systemctl --user enable foundry-guard.service
+      systemctl --user enable "${LINUX_UNIT_NAME}"
     else
       echo "[foundry-guard] Run './service-ctl.sh install' first to register OS auto-start." >&2
       exit 1
@@ -535,12 +542,12 @@ WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo mult
   disable)
     if [[ "$OS_KERNEL" == "Darwin" && -f "$MAC_PLIST" ]]; then
       launchctl bootout "gui/$(id -u)" "$MAC_PLIST" >/dev/null 2>&1 || true
-      launchctl disable "gui/$(id -u)/com.foundryguard.server"
+      launchctl disable "gui/$(id -u)/${MAC_LABEL}"
       echo "[foundry-guard] Disabled macOS launchd auto-start (plist retained; run './service-ctl.sh enable' to restore)."
     elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_SYS_UNIT" ]]; then
-      sudo systemctl disable foundry-guard.service
+      sudo systemctl disable "${LINUX_UNIT_NAME}"
     elif [[ "$OS_KERNEL" == "Linux" && -f "$LINUX_USER_UNIT" ]]; then
-      systemctl --user disable foundry-guard.service
+      systemctl --user disable "${LINUX_UNIT_NAME}"
     fi
     ;;
 

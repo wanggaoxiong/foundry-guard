@@ -755,6 +755,24 @@ class Database:
                 """
             )
 
+            # Self-heal historical gateway-bridge hops so NewAPI/LiteLLM -> :8787 bridge calls never masquerade as direct :8787 callers
+            conn.execute(
+                """
+                UPDATE request_ledger
+                SET client_tool = 'newapi-bridge'
+                WHERE principal_email LIKE '%newapi%@gateway-bridge.local'
+                  AND client_tool NOT IN ('newapi-gateway', 'newapi-bridge')
+                """
+            )
+            conn.execute(
+                """
+                UPDATE request_ledger
+                SET client_tool = 'litellm-bridge'
+                WHERE principal_email LIKE '%litellm%@gateway-bridge.local'
+                  AND client_tool NOT IN ('litellm-proxy', 'litellm-bridge')
+                """
+            )
+
             # Backfill hashes & migrate any legacy plaintext secrets to encrypted envelopes
             for row in conn.execute("SELECT id, virtual_key, virtual_key_hash, gateway_token_id FROM principals").fetchall():
                 if not row["virtual_key_hash"] and row["virtual_key"] and not row["virtual_key"].startswith("["):

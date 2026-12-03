@@ -332,7 +332,14 @@ def fetch_remote_profile(server_url: str, token: str, principal_email: str | Non
     url = f"{server_url.rstrip('/')}/api/v1/codex/profile"
     if principal_email:
         url += f"?email={urllib.parse.quote(principal_email)}"
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "User-Agent": "FoundryGuard-CLI/6.2.1 (Codex-Governance)",
+        },
+    )
     with urllib.request.urlopen(req, timeout=10) as resp:
         return json.loads(resp.read().decode("utf-8"))
 

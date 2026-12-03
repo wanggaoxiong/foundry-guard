@@ -1938,7 +1938,7 @@ install_npm_cli_rootless() {
         lines = [
             "#!/usr/bin/env bash",
             "set -uo pipefail",
-            f"echo {shlex.quote(f'=== Foundry Guard v6.2.0 Zero-Root Idempotent Setup ({safe_email}) ===')}",
+            f"echo {shlex.quote(f'=== Foundry Guard v6.2.1 Zero-Root Idempotent Setup ({safe_email}) ===')}",
             'mkdir -p "$HOME/.foundry-guard/backups" "$HOME/.local/bin"',
             'chmod 700 "$HOME/.foundry-guard"',
             'HOST_STR="$(hostname 2>/dev/null || echo workstation)"',
@@ -2138,57 +2138,68 @@ if not vk.startswith("fg-vk-") and not vk.startswith("sk-"):
     print("[fg-ctl] Credential helper did not return a valid sub-key", file=sys.stderr)
     sys.exit(1)
 
+FG_UA = "FoundryGuard-CLI/6.2.1 (Codex-Governance)"
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise urllib.error.HTTPError(req.full_url, code, f"Refusing untrusted redirect ({code}) with credentials", headers, fp)
 
 opener = urllib.request.build_opener(_NoRedirect)
+opener.addheaders = [("User-Agent", FG_UA)]
 
-# 2. Fetch manifest to resolve primary Codex-compatible model
-m_req = urllib.request.Request(f"{origin}/api/v1/me/client-manifest", headers={"X-FG-Me-Token": vk})
-manifest = json.loads(opener.open(m_req, timeout=10).read().decode("utf-8"))
-target_model = manifest.get("primary_codex_model") or (manifest.get("models") or ["gpt-5.4"])[0]
-probe_tag = f"fg-verify-{secrets.token_hex(4)}"
+try:
+    # 2. Fetch manifest to resolve primary Codex-compatible model (explicit User-Agent prevents Cloudflare 1010 403!)
+    m_req = urllib.request.Request(f"{origin}/api/v1/me/client-manifest", headers={"X-FG-Me-Token": vk, "User-Agent": FG_UA})
+    manifest = json.loads(opener.open(m_req, timeout=10).read().decode("utf-8"))
+    target_model = manifest.get("primary_codex_model") or (manifest.get("models") or ["gpt-5.4"])[0]
+    probe_tag = f"fg-verify-{secrets.token_hex(4)}"
 
-# 3. Optional real Codex CLI binary execution in isolated ephemeral CODEX_HOME
-codex_bin = shutil.which("codex") or str(home / ".local" / "bin" / "codex")
-if extra_flag == "--codex-cli" and pathlib.Path(codex_bin).is_file():
-    with tempfile.TemporaryDirectory(prefix="fg-codex-e2e-") as td:
-        td_p = pathlib.Path(td)
-        cat_src = home / ".codex" / "models-foundry-guard.json"
-        if cat_src.is_file():
-            shutil.copy2(cat_src, td_p / "models.json")
-        (td_p / "config.toml").write_text(
-            f'model = "{target_model}"\\nmodel_provider = "foundry_guard"\\n'
-            + (f'model_catalog_json = "{td_p / "models.json"}"\\n\\n' if (td_p / "models.json").is_file() else "\\n")
-            + f'[model_providers.foundry_guard]\\nname = "Foundry Guard"\\nbase_url = "{origin}/v1"\\nwire_api = "responses"\\n\\n'
-            + f'[model_providers.foundry_guard.auth]\\ncommand = "{helper_sh}"\\nargs = []\\ntimeout_ms = 5000\\n',
-            encoding="utf-8",
+    # 3. Optional real Codex CLI binary execution in isolated ephemeral CODEX_HOME
+    codex_bin = shutil.which("codex") or str(home / ".local" / "bin" / "codex")
+    if extra_flag == "--codex-cli" and pathlib.Path(codex_bin).is_file():
+        with tempfile.TemporaryDirectory(prefix="fg-codex-e2e-") as td:
+            td_p = pathlib.Path(td)
+            cat_src = home / ".codex" / "models-foundry-guard.json"
+            if cat_src.is_file():
+                shutil.copy2(cat_src, td_p / "models.json")
+            (td_p / "config.toml").write_text(
+                f'model = "{target_model}"\\nmodel_provider = "foundry_guard"\\n'
+                + (f'model_catalog_json = "{td_p / "models.json"}"\\n\\n' if (td_p / "models.json").is_file() else "\\n")
+                + f'[model_providers.foundry_guard]\\nname = "Foundry Guard"\\nbase_url = "{origin}/v1"\\nwire_api = "responses"\\n\\n'
+                + f'[model_providers.foundry_guard.auth]\\ncommand = "{helper_sh}"\\nargs = []\\ntimeout_ms = 5000\\n',
+                encoding="utf-8",
+            )
+            c_env = {"HOME": str(home), "CODEX_HOME": str(td_p), "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+            subprocess.run(
+                [codex_bin, "exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-m", target_model, f"Reply with the single word OK ({probe_tag})"],
+                env=c_env,
+                check=True,
+                timeout=60,
+            )
+    else:
+        # Real `/v1/responses` protocol invocation (NOT metadata-only `/v1/models`!)
+        r_body = json.dumps({"model": target_model, "input": f"Reply OK ({probe_tag})", "max_output_tokens": 16}).encode("utf-8")
+        r_req = urllib.request.Request(
+            f"{origin}/v1/responses",
+            data=r_body,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {vk}", "User-Agent": "codex-cli/fg-verify"},
+            method="POST",
         )
-        c_env = {"HOME": str(home), "CODEX_HOME": str(td_p), "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
-        subprocess.run(
-            [codex_bin, "exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-m", target_model, f"Reply with the single word OK ({probe_tag})"],
-            env=c_env,
-            check=True,
-            timeout=45,
-        )
-else:
-    # Real `/v1/responses` protocol invocation (NOT metadata-only `/v1/models`!)
-    r_body = json.dumps({"model": target_model, "input": f"Reply OK ({probe_tag})", "max_output_tokens": 16}).encode("utf-8")
-    r_req = urllib.request.Request(
-        f"{origin}/v1/responses",
-        data=r_body,
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {vk}", "User-Agent": "codex-cli/fg-verify"},
-        method="POST",
-    )
-    resp_raw = opener.open(r_req, timeout=30).read().decode("utf-8")
-    resp_obj = json.loads(resp_raw)
-    if resp_obj.get("error"):
-        raise RuntimeError(f"Responses error: {resp_obj['error']}")
+        resp_raw = opener.open(r_req, timeout=35).read().decode("utf-8")
+        resp_obj = json.loads(resp_raw)
+        if resp_obj.get("error"):
+            raise RuntimeError(f"Responses error: {resp_obj['error']}")
 
-# 4. Read-After-Write Ledger Verification in `/api/v1/me/dashboard`
-d_req = urllib.request.Request(f"{origin}/api/v1/me/dashboard?window_hours=1", headers={"X-FG-Me-Token": vk})
-dash = json.loads(opener.open(d_req, timeout=10).read().decode("utf-8"))
+    # 4. Read-After-Write Ledger Verification in `/api/v1/me/dashboard`
+    d_req = urllib.request.Request(f"{origin}/api/v1/me/dashboard?window_hours=1", headers={"X-FG-Me-Token": vk, "User-Agent": FG_UA})
+    dash = json.loads(opener.open(d_req, timeout=10).read().decode("utf-8"))
+except urllib.error.HTTPError as he:
+    detail = he.read().decode("utf-8", errors="ignore")[:200]
+    print(f"[fg-ctl] Verify HTTP {he.code} on {he.url}: {detail}", file=sys.stderr)
+    sys.exit(1)
+except Exception as exc:
+    print(f"[fg-ctl] Verify error: {exc}", file=sys.stderr)
+    sys.exit(1)
 stream = dash.get("recent_5w1h_stream") or []
 matched = [r for r in stream if int(r.get("status_code") or 0) == 200 and int(r.get("how_many_tokens") or 0) > 0]
 if not matched:
@@ -2229,27 +2240,38 @@ kv = dict(ln.split("=", 1) for ln in cred_txt.splitlines() if "=" in ln and not 
 vk = kv.get("FG_VIRTUAL_KEY", "").strip()
 cur_issuer = kv.get("FG_ISSUER_ID", "").strip()
 
+FG_UA = "FoundryGuard-CLI/6.2.1 (Codex-Governance)"
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise urllib.error.HTTPError(req.full_url, code, f"Blocked redirect ({code}) to {newurl}", headers, fp)
 
 opener = urllib.request.build_opener(_NoRedirect)
+opener.addheaders = [("User-Agent", FG_UA)]
 
-# Step 1: Unauthenticated Signed Discovery Check (ZERO Virtual Key sent!)
-disc_req = urllib.request.Request(f"{new_raw}/api/v1/discovery/manifest")
-disc = json.loads(opener.open(disc_req, timeout=10).read().decode("utf-8"))
-now_iso = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
-if str(disc.get("expires_at") or "") <= now_iso or not disc.get("signature"):
-    print("[fg-ctl] Discovery manifest expired or unsigned; aborting migration.", file=sys.stderr)
-    sys.exit(1)
-remote_issuer = str(disc.get("issuer") or "")
-if cur_issuer and remote_issuer != cur_issuer and not trust_new:
-    print(f"[fg-ctl] Issuer mismatch ({remote_issuer} != {cur_issuer})! Refusing to send Virtual Key (pass --trust-new-issuer if intentional).", file=sys.stderr)
-    sys.exit(1)
+try:
+    # Step 1: Unauthenticated Signed Discovery Check (ZERO Virtual Key sent, custom UA avoids Cloudflare 1010!)
+    disc_req = urllib.request.Request(f"{new_raw}/api/v1/discovery/manifest", headers={"User-Agent": FG_UA})
+    disc = json.loads(opener.open(disc_req, timeout=10).read().decode("utf-8"))
+    now_iso = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
+    if str(disc.get("expires_at") or "") <= now_iso or not disc.get("signature"):
+        print("[fg-ctl] Discovery manifest expired or unsigned; aborting migration.", file=sys.stderr)
+        sys.exit(1)
+    remote_issuer = str(disc.get("issuer") or "")
+    if cur_issuer and remote_issuer != cur_issuer and not trust_new:
+        print(f"[fg-ctl] Issuer mismatch ({remote_issuer} != {cur_issuer})! Refusing to send Virtual Key (pass --trust-new-issuer if intentional).", file=sys.stderr)
+        sys.exit(1)
 
-# Step 2: Verify Account & Key on New Origin (No-Redirect!)
-cm_req = urllib.request.Request(f"{new_raw}/api/v1/me/client-manifest", headers={"X-FG-Me-Token": vk})
-opener.open(cm_req, timeout=10).read()
+    # Step 2: Verify Account & Key on New Origin (No-Redirect!)
+    cm_req = urllib.request.Request(f"{new_raw}/api/v1/me/client-manifest", headers={"X-FG-Me-Token": vk, "User-Agent": FG_UA})
+    opener.open(cm_req, timeout=10).read()
+except urllib.error.HTTPError as he:
+    detail = he.read().decode("utf-8", errors="ignore")[:200]
+    print(f"[fg-ctl] Migration pre-check HTTP {he.code}: {detail}", file=sys.stderr)
+    sys.exit(1)
+except Exception as exc:
+    print(f"[fg-ctl] Migration pre-check failed: {exc}", file=sys.stderr)
+    sys.exit(1)
 
 # Check if top-level Codex provider was already active so we preserve active state
 was_active = False
@@ -2370,7 +2392,7 @@ for port, eng in ((11434, "ollama"), (1234, "lm-studio")):
 score = max(40, 100 - len(findings) * 15)
 dev_fp = hashlib.sha256(f"{platform.node()}-{platform.machine()}-{os.getuid()}".encode()).hexdigest()[:24]
 body = json.dumps({"device_fp": dev_fp, "hostname": platform.node(), "os_family": platform.system().lower(), "posture_score": score, "findings_count": len(findings), "redacted_findings": findings, "lan_exposed_ports": exposed}).encode()
-req = urllib.request.Request(f"{origin}/api/v1/me/posture-attestation", data=body, headers={"Content-Type": "application/json", "X-FG-Me-Token": vk}, method="POST")
+req = urllib.request.Request(f"{origin}/api/v1/me/posture-attestation", data=body, headers={"Content-Type": "application/json", "X-FG-Me-Token": vk, "User-Agent": "FoundryGuard-CLI/6.2.1 (Codex-Governance)"}, method="POST")
 urllib.request.urlopen(req, timeout=5).read()
 print(f"[fg-ctl] Uploaded zero-secret redacted endpoint posture (score={score}/100) -> {origin}/?portal=me")
 PY
@@ -2390,10 +2412,15 @@ FG_CTL_EOF""",
             'echo "[step 2/3] Checking installed AI tools (skipping existing) & installing missing CLIs in ~/.local..."',
             plan["idempotent_shell_script"],
             f"echo {shlex.quote(f'[step 3/3] Running real E2E Responses inference & 5W1H ledger readback ({primary_model})...')}",
-            f'if "$HOME/.local/bin/fg-ctl" verify || curl -fsS {q_models_url} -H "Authorization: Bearer ${{FG_VK}}" >/dev/null; then',
+            'if "$HOME/.local/bin/fg-ctl" verify; then',
             '  "$HOME/.local/bin/fg-ctl" doctor >/dev/null 2>&1 || true',
             f'  curl -fsS -X POST {q_ack_url} -H "Content-Type: application/json" -d "{{\\"code\\":\\"{safe_code}\\",\\"device_fp\\":\\"$DEV_FP\\",\\"hostname\\":\\"$HOST_STR\\",\\"os_family\\":\\"$OS_STR\\",\\"installed_harnesses\\":{harnesses_bash_json}}}" >/dev/null || true',
-            "  echo '✓ Connected to Enterprise Azure Foundry Pool (Command-Backed Auth + Honest Model Catalog Ready)!'",
+            "  echo '✓ Connected & E2E Verified: Enterprise Azure Foundry Pool (Command-Backed Auth + Honest Model Catalog + 5W1H Ledger Confirmed)!'",
+            "  echo '✓ Switch Codex default anytime: ~/.local/bin/fg-ctl activate  |  Rollback anytime: ~/.local/bin/fg-ctl rollback'",
+            f'elif curl -fsS {q_models_url} -H "Authorization: Bearer ${{FG_VK}}" >/dev/null; then',
+            '  "$HOME/.local/bin/fg-ctl" doctor >/dev/null 2>&1 || true',
+            f'  curl -fsS -X POST {q_ack_url} -H "Content-Type: application/json" -d "{{\\"code\\":\\"{safe_code}\\",\\"device_fp\\":\\"$DEV_FP\\",\\"hostname\\":\\"$HOST_STR\\",\\"os_family\\":\\"$OS_STR\\",\\"installed_harnesses\\":{harnesses_bash_json}}}" >/dev/null || true',
+            "  echo '✓ Credentials & Model Catalog Ready (Note: live inference probe did not complete; run ~/.local/bin/fg-ctl verify anytime).'",
             "  echo '✓ Switch Codex default anytime: ~/.local/bin/fg-ctl activate  |  Rollback anytime: ~/.local/bin/fg-ctl rollback'",
             "else",
             "  echo '[warn] Connectivity probe did not complete; you can safely re-run this exact command within 30 minutes.'",

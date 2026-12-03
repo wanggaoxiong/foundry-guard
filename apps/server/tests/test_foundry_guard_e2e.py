@@ -4224,13 +4224,30 @@ def test_v620_codex_command_auth_honest_catalog_cloudflare_domain_migrate_and_4g
     orig_toml_sha = hashlib.sha256(orig_config_toml.encode("utf-8")).hexdigest()
     (fake_home / ".codex" / "config.toml").write_text(orig_config_toml, encoding="utf-8")
 
-    # Spin up real background Uvicorn server so `fg-ctl sync / activate / verify / migrate` talk over real HTTP sockets!
+    # Spin up real background Uvicorn server wrapped with exact Cloudflare 1010 User-Agent WAF simulation
+    # (blocks `Python-urllib/*` with HTTP 403 error code: 1010 so every `fg-ctl` command is proven Cloudflare-safe!)
+    async def _cf_waf_sim_app(scope: dict, receive: object, send: object) -> None:
+        if scope.get("type") == "http":
+            hdr_map = {k.decode("latin1").lower(): v.decode("latin1") for k, v in (scope.get("headers") or [])}
+            ua_val = hdr_map.get("user-agent", "")
+            if not ua_val or ua_val.startswith("Python-urllib"):
+                await send(  # type: ignore[operator]
+                    {
+                        "type": "http.response.start",
+                        "status": 403,
+                        "headers": [(b"content-type", b"text/plain")],
+                    }
+                )
+                await send({"type": "http.response.body", "body": b"error code: 1010"})  # type: ignore[operator]
+                return
+        await client.app(scope, receive, send)  # type: ignore[arg-type]
+
     import socket
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_sock:
         s_sock.bind(("127.0.0.1", 0))
         live_port = s_sock.getsockname()[1]
 
-    uv_cfg = uvicorn.Config(client.app, host="127.0.0.1", port=live_port, log_level="error")
+    uv_cfg = uvicorn.Config(_cf_waf_sim_app, host="127.0.0.1", port=live_port, log_level="error")
     uv_srv = uvicorn.Server(uv_cfg)
     srv_thread = threading.Thread(target=uv_srv.run, daemon=True)
     srv_thread.start()
@@ -4282,10 +4299,12 @@ def test_v620_codex_command_auth_honest_catalog_cloudflare_domain_migrate_and_4g
         assert f'model_catalog_json = "{fake_home}/.codex/models-foundry-guard.json"' in head_lines
         assert "[model_providers.azure-gaoxi-6-astra-sts]" in active_toml
 
-        # 2C. Real `fg-ctl verify` -> executes `get-governed-key.sh` with zero env vars, calls `/v1/responses`, and reads back `/api/v1/me/dashboard`!
+        # 2C. Real `fg-ctl verify` & `fg-ctl doctor` -> pass Cloudflare 1010 WAF check, call `/v1/responses`, and read back `/api/v1/me/dashboard`!
         ver = subprocess.run(["bash", str(fg_ctl), "verify"], env=run_env, capture_output=True, text=True, check=True)
         assert "E2E Verified:" in ver.stdout
         assert "status=200" in ver.stdout
+        doc_run = subprocess.run(["bash", str(fg_ctl), "doctor"], env=run_env, capture_output=True, text=True, check=True)
+        assert "Uploaded zero-secret redacted endpoint posture" in doc_run.stdout
 
         # 2D. `fg-ctl migrate`: blocks non-HTTPS public URL, blocks 302 redirect (zero key leak!), and succeeds on valid local endpoint!
         bad_http = subprocess.run(

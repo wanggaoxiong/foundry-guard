@@ -516,6 +516,7 @@ WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo mult
       "${REPO_DIR}/.venv/bin/python" -c "import sqlite3; s=sqlite3.connect('${DATA_DIR}/foundry_guard_live.db'); d=sqlite3.connect('${DATA_DIR}/foundry_guard_live.db.pre-upgrade'); s.backup(d); d.close(); s.close()" || true
     fi
     echo "[foundry-guard] Pulling latest updates from git remote..."
+    git -C "$REPO_DIR" checkout -- apps/web/package-lock.json 2>/dev/null || true
     git -C "$REPO_DIR" pull --ff-only
     repair_repo_ownership
     NEW_SHA="$(git -C "$REPO_DIR" rev-parse HEAD)"

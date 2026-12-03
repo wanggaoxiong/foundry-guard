@@ -106,7 +106,11 @@ HARNESS_CATALOG: list[dict[str, Any]] = [
         "protocol": "OpenAI Responses API (/v1/responses)",
         "binary_candidates": ["codex"],
         "npm_pkg": "@openai/codex",
-        "app_paths_mac": [],
+        "app_paths_mac": [
+            "/Applications/Codex.app/Contents/Resources/codex",
+            "/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex",
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+        ],
         "config_rel_path": ".codex/config.toml",
         "install_macos": "install_npm_cli_rootless codex @openai/codex",
         "install_linux": "install_npm_cli_rootless codex @openai/codex",
@@ -123,9 +127,13 @@ HARNESS_CATALOG: list[dict[str, Any]] = [
         "protocol": "共用 ~/.codex/config.toml 免密配置",
         "binary_candidates": [],
         "npm_pkg": "",
-        "app_paths_mac": ["/Applications/Codex.app"],
+        "app_paths_mac": [
+            "/Applications/Codex.app",
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app",
+            "/opt/homebrew/Caskroom/codex",
+        ],
         "config_rel_path": ".codex/config.toml",
-        "install_macos": "brew install --cask codex || echo '[info] Codex.app 可从官方下载，已共享 ~/.codex/config.toml'",
+        "install_macos": "if [ -d '/Applications/Codex.app' ] || [ -d '/Applications/ChatGPT.app/Contents/Resources/codex-cli' ] || [ -d '/opt/homebrew/Caskroom/codex' ]; then echo '[skip] OpenAI Codex App already present on macOS'; else brew install --cask codex || echo '[info] Codex.app 可从官方下载，已共享 ~/.codex/config.toml'; fi",
         "install_linux": "echo '[skip] Codex 桌面 App 仅限 macOS，Linux 已自动配置 Codex CLI'",
         "install_windows": "echo '[skip] Codex Desktop App is macOS-only; Codex CLI configured'",
         "supports_dynamic_entra": True,
@@ -401,8 +409,8 @@ class EcosystemHarnessAndOnboardingEngine:
     def _detect_harness_installed(item: dict[str, Any]) -> tuple[bool, str]:
         for b in item.get("binary_candidates") or []:
             found = shutil.which(b)
-            if found:
-                return True, found
+            if found and Path(found).exists():
+                return True, str(Path(found).resolve())
         if platform.system() == "Darwin":
             for ap in item.get("app_paths_mac") or []:
                 if Path(ap).exists():
@@ -648,10 +656,24 @@ class EcosystemHarnessAndOnboardingEngine:
 
     @staticmethod
     def _rootless_npm_helper_bash() -> str:
-        return """# Zero-Sudo Rootless User-Space NPM CLI Installer (Eliminates /usr/lib/node_modules EACCES on Linux/macOS!)
+        return """# Zero-Sudo Rootless User-Space NPM CLI Installer + macOS App Bundle Sniffer & Anti-Alpha Tag Guard
 ensure_local_bin_path() {
   mkdir -p "$HOME/.local/bin"
-  export PATH="$HOME/.local/bin:$PATH"
+  for extra_d in "$HOME/.local/bin" "/opt/homebrew/bin" "/usr/local/bin" "$HOME/.volta/bin" "$HOME/.bun/bin" "$HOME/.cargo/bin" "$HOME/.npm-global/bin"; do
+    if [ -d "$extra_d" ]; then
+      case ":$PATH:" in
+        *":$extra_d:"*) ;;
+        *) export PATH="$extra_d:$PATH" ;;
+      esac
+    fi
+  done
+  if [ -d "$HOME/.nvm/versions/node" ]; then
+    local latest_nvm
+    latest_nvm="$(ls -1d "$HOME/.nvm/versions/node"/*/bin 2>/dev/null | tail -n 1 || true)"
+    if [ -n "$latest_nvm" ] && [ -d "$latest_nvm" ]; then
+      export PATH="$latest_nvm:$PATH"
+    fi
+  fi
   for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
     if [ -f "$rc" ] && ! grep -q 'foundry-guard-local-bin' "$rc" 2>/dev/null; then
       printf '\\n# foundry-guard-local-bin\\nexport PATH="$HOME/.local/bin:$PATH"\\n' >> "$rc"
@@ -659,33 +681,94 @@ ensure_local_bin_path() {
   done
 }
 
+detect_or_heal_cli_binary() {
+  local bin_name="$1"
+  ensure_local_bin_path
+  local resolved
+  resolved="$(command -v "$bin_name" 2>/dev/null || true)"
+  if [ -n "$resolved" ] && [ -e "$resolved" ] && [ -x "$resolved" ]; then
+    echo "[skip] $bin_name already installed ($resolved)"
+    return 0
+  fi
+  if [ "$bin_name" = "codex" ]; then
+    for bundle_bin in \\
+      "/Applications/Codex.app/Contents/Resources/codex" \\
+      "/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex" \\
+      "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex" \\
+      "/Applications/ChatGPT.app/Contents/Resources/codex" \\
+      "$HOME/Applications/Codex.app/Contents/Resources/codex" \\
+      "$HOME/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"; do
+      if [ -f "$bundle_bin" ] && [ -x "$bundle_bin" ]; then
+        ln -sfn "$bundle_bin" "$HOME/.local/bin/codex" 2>/dev/null || true
+        echo "[skip] codex already installed via macOS App Bundle ($bundle_bin -> ~/.local/bin/codex)"
+        return 0
+      fi
+    done
+  elif [ "$bin_name" = "cursor" ]; then
+    if [ -x "/Applications/Cursor.app/Contents/Resources/app/bin/cursor" ]; then
+      echo "[skip] cursor already installed (/Applications/Cursor.app)"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+resolve_safe_npm_spec() {
+  local pkg="$1"
+  local latest_ver
+  latest_ver="$(npm view "$pkg" dist-tags.latest 2>/dev/null | tr -d '[:space:]\"' || true)"
+  if [ -n "$latest_ver" ] && printf '%s' "$latest_ver" | grep -Eq '(-win32|-linux|-darwin|-alpha|-beta|-rc|-canary)'; then
+    local stable_ver
+    stable_ver="$(npm view "$pkg" versions --json 2>/dev/null | python3 -c '
+import json, re, sys
+try:
+    vs = json.load(sys.stdin)
+    if isinstance(vs, str):
+        vs = [vs]
+    pure = [v for v in vs if isinstance(v, str) and re.fullmatch(r"\\d+\\.\\d+\\.\\d+", v)]
+    print(pure[-1] if pure else "")
+except Exception:
+    print("")
+' 2>/dev/null || true)"
+    if [ -n "$stable_ver" ]; then
+      printf '%s@%s' "$pkg" "$stable_ver"
+      return 0
+    fi
+  fi
+  printf '%s' "$pkg"
+}
+
 install_npm_cli_rootless() {
   local bin_name="$1"
   local pkg_name="$2"
-  ensure_local_bin_path
-  if command -v "$bin_name" >/dev/null 2>&1; then
-    echo "[skip] $bin_name already installed ($(command -v "$bin_name"))"
+  if detect_or_heal_cli_binary "$bin_name"; then
     return 0
   fi
   if ! command -v npm >/dev/null 2>&1; then
     echo "[warn] npm not found on this host; skipping optional binary $pkg_name (config already synced)."
     return 0
   fi
+  local target_spec
+  target_spec="$(resolve_safe_npm_spec "$pkg_name")"
+  if [ "$target_spec" != "$pkg_name" ]; then
+    echo "[info] Registry latest tag contains pre-release/OS suffix; pinned cross-platform stable release $target_spec"
+  fi
   local cur_prefix
   cur_prefix="$(npm config get prefix 2>/dev/null || echo '/usr')"
   if [ ! -w "$cur_prefix" ] || [ "$cur_prefix" = "/usr" ] || [ "$cur_prefix" = "/usr/local" ]; then
     local user_npm_dir="$HOME/.local"
     mkdir -p "$user_npm_dir/bin" "$user_npm_dir/lib"
-    echo "[install] Rootless user-space install $pkg_name -> $user_npm_dir/bin/$bin_name ..."
-    NPM_CONFIG_PREFIX="$user_npm_dir" npm install -g --no-audit --no-fund "$pkg_name" || echo "[warn] $pkg_name install skipped (network/registry); config remains ready."
+    echo "[install] Rootless user-space install $target_spec -> $user_npm_dir/bin/$bin_name ..."
+    NPM_CONFIG_PREFIX="$user_npm_dir" npm install -g --no-audit --no-fund "$target_spec" || echo "[warn] $target_spec install skipped (network/registry); config remains ready."
   else
-    echo "[install] Installing $pkg_name ..."
-    npm install -g --no-audit --no-fund "$pkg_name" || echo "[warn] $pkg_name install skipped; config remains ready."
+    echo "[install] Installing $target_spec ..."
+    npm install -g --no-audit --no-fund "$target_spec" || echo "[warn] $target_spec install skipped; config remains ready."
   fi
 }
 """
 
     def build_install_plan(self, req: HarnessInstallPlanRequest) -> dict[str, Any]:
+        dynamic_client_os = req.os_family == "auto"
         sys_os = req.os_family
         if sys_os == "auto":
             p_low = platform.system().lower()
@@ -702,7 +785,7 @@ install_npm_cli_rootless() {
         steps: list[dict[str, Any]] = []
         script_lines = [
             "#!/usr/bin/env bash",
-            "# Foundry Guard Idempotent Rootless AI Harness Installer (Skip if already installed, zero sudo EACCES!)",
+            "# Foundry Guard Idempotent Rootless AI Harness Installer (Skip if already installed, Mac M2/Linux cross-OS safe!)",
             self._rootless_npm_helper_bash(),
         ]
         for hid in ids:
@@ -710,17 +793,46 @@ install_npm_cli_rootless() {
             installed, path_str = self._detect_harness_installed(meta)
             cmd_key = f"install_{sys_os}" if f"install_{sys_os}" in meta else "install_linux"
             install_cmd = str(meta[cmd_key])
-            bin_check = (meta["binary_candidates"] or [hid])[0]
+            cmd_mac = str(meta.get("install_macos") or install_cmd)
+            cmd_lin = str(meta.get("install_linux") or install_cmd)
+            bin_candidates = meta.get("binary_candidates") or []
+            bin_check = bin_candidates[0] if bin_candidates else ""
+
             if meta.get("npm_pkg"):
-                script_lines.append(install_cmd)
+                script_lines.append(cmd_mac if sys_os == "macos" else install_cmd)
             else:
-                script_lines.append(
-                    f'if command -v {shlex.quote(bin_check)} >/dev/null 2>&1; then\n'
-                    f'  echo "[skip] {meta["name"]} already installed ($(command -v {shlex.quote(bin_check)}))"\n'
-                    f"else\n"
-                    f"  {install_cmd}\n"
-                    f"fi"
+                os_dispatched_cmd = (
+                    f'if [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then\n    {cmd_mac}\n  else\n    {cmd_lin}\n  fi'
+                    if (dynamic_client_os and cmd_mac != cmd_lin)
+                    else install_cmd
                 )
+                app_checks = " || ".join(f"[ -e {shlex.quote(ap)} ]" for ap in (meta.get("app_paths_mac") or []))
+                if bin_check and app_checks:
+                    script_lines.append(
+                        f'if detect_or_heal_cli_binary {shlex.quote(bin_check)} || ( [ "$(uname -s 2>/dev/null)" = "Darwin" ] && ( {app_checks} ) ); then\n'
+                        f'  echo "[skip] {meta["name"]} already installed"\n'
+                        f"else\n"
+                        f"  {os_dispatched_cmd}\n"
+                        f"fi"
+                    )
+                elif bin_check:
+                    script_lines.append(
+                        f"if detect_or_heal_cli_binary {shlex.quote(bin_check)}; then\n"
+                        f"  :\n"
+                        f"else\n"
+                        f"  {os_dispatched_cmd}\n"
+                        f"fi"
+                    )
+                elif app_checks:
+                    script_lines.append(
+                        f'if [ "$(uname -s 2>/dev/null)" = "Darwin" ] && ( {app_checks} ); then\n'
+                        f'  echo "[skip] {meta["name"]} already installed on macOS"\n'
+                        f"else\n"
+                        f"  {os_dispatched_cmd}\n"
+                        f"fi"
+                    )
+                else:
+                    script_lines.append(os_dispatched_cmd)
             steps.append(
                 {
                     "harness_id": hid,
@@ -1567,7 +1679,7 @@ install_npm_cli_rootless() {
         lines = [
             "#!/usr/bin/env bash",
             "set -uo pipefail",
-            f"echo {shlex.quote(f'=== Foundry Guard v6.1 Zero-Root Idempotent Setup ({safe_email}) ===')}",
+            f"echo {shlex.quote(f'=== Foundry Guard v6.1.2 Zero-Root Idempotent Setup ({safe_email}) ===')}",
             'mkdir -p "$HOME/.foundry-guard/backups" "$HOME/.local/bin"',
             'chmod 700 "$HOME/.foundry-guard"',
             'HOST_STR="$(hostname 2>/dev/null || echo workstation)"',
@@ -1580,32 +1692,123 @@ install_npm_cli_rootless() {
             'chmod 600 "$HOME/.foundry-guard/credentials.env"',
             "cat > \"$HOME/.foundry-guard/get-governed-key.sh\" <<'FG_EOF'\n#!/usr/bin/env bash\nsed -n 's/^FG_VIRTUAL_KEY=//p' \"$HOME/.foundry-guard/credentials.env\" | head -n 1 | tr -d '\\r\\n'\nFG_EOF",
             'chmod 700 "$HOME/.foundry-guard/get-governed-key.sh"',
-            # Install lightweight local helper `fg-ctl` (`sync` | `doctor` | `me` | `clean`)
+            # Install lightweight local helper `fg-ctl` (`sync` | `rollback` | `backups` | `doctor` | `me` | `clean`)
             """cat > "$HOME/.local/bin/fg-ctl" <<'FG_CTL_EOF'
 #!/usr/bin/env bash
 set -uo pipefail
-. "$HOME/.foundry-guard/credentials.env"
+CRED_FILE="$HOME/.foundry-guard/credentials.env"
+if [ -f "$CRED_FILE" ]; then
+  . "$CRED_FILE"
+fi
 CMD="${1:-sync}"
+ARG2="${2:-}"
 if [ "$CMD" = "sync" ]; then
+  if [ -z "${FG_GATEWAY_ORIGIN:-}" ] || [ -z "${FG_VIRTUAL_KEY:-}" ]; then
+    echo "[fg-ctl] Missing ~/.foundry-guard/credentials.env; re-run bootstrap command from /?portal=me" >&2
+    exit 1
+  fi
   MANIFEST="$(curl -fsSL "${FG_GATEWAY_ORIGIN}/api/v1/me/client-manifest" -H "X-FG-Me-Token: ${FG_VIRTUAL_KEY}")"
   python3 - "$MANIFEST" <<'PY'
-import json, os, pathlib, re, shutil, sys, time
+import datetime, hashlib, json, os, pathlib, re, shutil, sys, time
 m = json.loads(sys.argv[1])
 home = pathlib.Path.home()
-bk = home / ".foundry-guard" / "backups" / str(int(time.time()))
+backups_root = home / ".foundry-guard" / "backups"
+snap_id = datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + f"-{int(time.time())}"
+bk = backups_root / snap_id
 bk.mkdir(parents=True, exist_ok=True)
+manifest_items = []
 for rel_p, content in (m.get("rendered_configs") or {}).items():
     tp = home / rel_p
     tp.parent.mkdir(parents=True, exist_ok=True)
     if tp.is_file():
-        shutil.copy2(tp, bk / tp.name)
+        old_bytes = tp.read_bytes()
+        sha_before = hashlib.sha256(old_bytes).hexdigest()
+        bk_file = bk / rel_p
+        bk_file.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(tp, bk_file)
+        manifest_items.append({"rel_path": rel_p, "existed_before": True, "sha256_before": sha_before})
         if rel_p.endswith("config.toml"):
-            old = tp.read_text(encoding="utf-8", errors="ignore")
+            old = old_bytes.decode("utf-8", errors="ignore")
             cleaned = re.sub(r"# >>> foundry-guard managed >>>.*?# <<< foundry-guard managed <<<\\n?", "", old, flags=re.S).rstrip()
             blk = content[content.index("# >>> foundry-guard managed >>>"):] if "# >>> foundry-guard managed >>>" in content else content
             content = (cleaned + "\\n\\n" + blk) if cleaned else content
+    else:
+        manifest_items.append({"rel_path": rel_p, "existed_before": False, "sha256_before": ""})
     tp.write_text(content, encoding="utf-8")
+    try:
+        os.chmod(tp, 0o600)
+    except OSError:
+        pass
+(bk / "manifest.json").write_text(json.dumps({"snapshot_id": snap_id, "created_at": snap_id, "files": manifest_items}, indent=2), encoding="utf-8")
+(backups_root / "latest.txt").write_text(snap_id, encoding="utf-8")
+print(f"[backup] Pre-sync snapshot saved: ~/.foundry-guard/backups/{snap_id} (rollback anytime: ~/.local/bin/fg-ctl rollback)")
 print(f"[fg-ctl] Synced {len(m.get('models', []))} governed Foundry models (rev v{m.get('policy_revision', 1)}).")
+PY
+elif [ "$CMD" = "backups" ]; then
+  python3 - <<'PY'
+import json, pathlib
+root = pathlib.Path.home() / ".foundry-guard" / "backups"
+if not root.is_dir():
+    print("[fg-ctl] No local backups found yet.")
+else:
+    latest = (root / "latest.txt").read_text(encoding="utf-8").strip() if (root / "latest.txt").is_file() else ""
+    dirs = sorted([d for d in root.iterdir() if d.is_dir()], key=lambda p: p.stat().st_mtime, reverse=True)
+    for d in dirs[:15]:
+        tag = " (latest)" if d.name == latest else ""
+        mf = d / "manifest.json"
+        if mf.is_file():
+            files = [x["rel_path"] for x in json.loads(mf.read_text(encoding="utf-8")).get("files", [])]
+            print(f"  - {d.name}{tag}: {', '.join(files)}")
+        else:
+            files = [p.name for p in d.iterdir() if p.is_file()]
+            print(f"  - {d.name}{tag} [legacy]: {', '.join(files)}")
+PY
+elif [ "$CMD" = "rollback" ]; then
+  python3 - "$ARG2" <<'PY'
+import hashlib, json, pathlib, shutil, sys
+target_id = sys.argv[1].strip()
+home = pathlib.Path.home()
+root = home / ".foundry-guard" / "backups"
+if not root.is_dir():
+    print("[fg-ctl] Error: ~/.foundry-guard/backups does not exist.", file=sys.stderr)
+    sys.exit(1)
+if not target_id and (root / "latest.txt").is_file():
+    target_id = (root / "latest.txt").read_text(encoding="utf-8").strip()
+if not target_id:
+    dirs = sorted([d for d in root.iterdir() if d.is_dir()], key=lambda p: p.stat().st_mtime, reverse=True)
+    target_id = dirs[0].name if dirs else ""
+snap_dir = root / target_id if target_id else None
+if not snap_dir or not snap_dir.is_dir():
+    print(f"[fg-ctl] Error: backup snapshot '{target_id}' not found.", file=sys.stderr)
+    sys.exit(1)
+mf = snap_dir / "manifest.json"
+restored = []
+if mf.is_file():
+    data = json.loads(mf.read_text(encoding="utf-8"))
+    for item in data.get("files", []):
+        rel_p = item["rel_path"]
+        dest = home / rel_p
+        if item.get("existed_before"):
+            src = snap_dir / rel_p
+            if src.is_file():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dest)
+                actual_sha = hashlib.sha256(dest.read_bytes()).hexdigest()
+                assert not item.get("sha256_before") or actual_sha == item["sha256_before"], f"SHA mismatch on {rel_p}"
+                restored.append(f"restored ~/{rel_p} (SHA-256 verified)")
+        else:
+            if dest.is_file():
+                dest.unlink()
+                restored.append(f"removed newly-added ~/{rel_p}")
+else:
+    legacy_map = {"config.toml": ".codex/config.toml", "settings.json": ".claude/settings.json", "opencode.json": ".config/opencode/opencode.json"}
+    for f in snap_dir.iterdir():
+        if f.is_file() and f.name in legacy_map:
+            dest = home / legacy_map[f.name]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f, dest)
+            restored.append(f"restored ~/{legacy_map[f.name]}")
+print(f"[fg-ctl] ✓ Rollback from snapshot '{snap_dir.name}' complete: " + (", ".join(restored) or "nothing to restore"))
 PY
 elif [ "$CMD" = "doctor" ]; then
   python3 - "${FG_GATEWAY_ORIGIN}" "${FG_VIRTUAL_KEY}" <<'PY'
@@ -1628,28 +1831,32 @@ for port, eng in ((11434, "ollama"), (1234, "lm-studio")):
     s.close()
 score = max(40, 100 - len(findings) * 15)
 dev_fp = hashlib.sha256(f"{platform.node()}-{platform.machine()}-{os.getuid()}".encode()).hexdigest()[:24]
-body = json.dumps({"device_fp": dev_fp, "hostname": platform.node(), "os_family": platform.system().lower(), "posture_score": score, "redacted_findings": findings, "lan_exposed_ports": exposed}).encode()
+body = json.dumps({"device_fp": dev_fp, "hostname": platform.node(), "os_family": platform.system().lower(), "posture_score": score, "findings_count": len(findings), "redacted_findings": findings, "lan_exposed_ports": exposed}).encode()
 req = urllib.request.Request(f"{origin}/api/v1/me/posture-attestation", data=body, headers={"Content-Type": "application/json", "X-FG-Me-Token": vk}, method="POST")
 urllib.request.urlopen(req, timeout=5).read()
 print(f"[fg-ctl] Uploaded zero-secret redacted endpoint posture (score={score}/100) -> {origin}/?portal=me")
 PY
 elif [ "$CMD" = "me" ]; then
-  echo "Personal 5W1H Portal: ${FG_GATEWAY_ORIGIN}/?portal=me"
+  echo "Personal 5W1H Portal: ${FG_GATEWAY_ORIGIN:-}/?portal=me"
 elif [ "$CMD" = "clean" ]; then
+  "$0" rollback 2>/dev/null || true
   rm -f "$HOME/.foundry-guard/credentials.env"
-  echo "[fg-ctl] Removed local Foundry Guard credentials."
+  echo "[fg-ctl] Rolled back local configs and removed Foundry Guard credentials."
+else
+  echo "Usage: fg-ctl <sync | rollback [snapshot_id] | backups | doctor | me | clean>"
 fi
 FG_CTL_EOF""",
             'chmod 755 "$HOME/.local/bin/fg-ctl"',
-            'echo "[step 1/3] Writing lossless governed model configs BEFORE binary install..."',
+            'echo "[step 1/3] Backing up existing configs & writing lossless governed model configs..."',
             '"$HOME/.local/bin/fg-ctl" sync || true',
-            'echo "[step 2/3] Checking & installing selected AI coding CLIs in user-space (~/.local)..."',
+            'echo "[step 2/3] Checking installed AI tools (skipping existing) & installing missing CLIs in ~/.local..."',
             plan["idempotent_shell_script"],
             f"echo {shlex.quote(f'[step 3/3] Verifying live Foundry model connectivity ({primary_model})...')}",
             f'if curl -fsS {q_models_url} -H "Authorization: Bearer ${{FG_VK}}" >/dev/null; then',
             '  "$HOME/.local/bin/fg-ctl" doctor >/dev/null 2>&1 || true',
             f'  curl -fsS -X POST {q_ack_url} -H "Content-Type: application/json" -d "{{\\"code\\":\\"{safe_code}\\",\\"device_fp\\":\\"$DEV_FP\\",\\"hostname\\":\\"$HOST_STR\\",\\"os_family\\":\\"$OS_STR\\",\\"installed_harnesses\\":{harnesses_bash_json}}}" >/dev/null || true',
             "  echo '✓ Connected to Enterprise Azure Foundry Pool (Zero-Root & Lossless Config Ready)!'",
+            "  echo '✓ One-click local config rollback anytime: ~/.local/bin/fg-ctl rollback'",
             "else",
             "  echo '[warn] Connectivity probe did not complete; you can safely re-run this exact command within 30 minutes.'",
             "fi",

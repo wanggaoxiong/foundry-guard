@@ -3991,6 +3991,136 @@ def test_v610_jml_lifecycle_rootless_bootstrap_burst_hitl_and_6surface_offboard(
         assert "adopted :8787" in healed_tr["reply_preview"]
 
 
+def test_v612_mac_m2_bundle_sniffer_anti_alpha_npm_and_fg_ctl_rollback(
+    client: TestClient, tmp_path: Path
+) -> None:
+    import hashlib
+    import os
+    from foundry_guard.harness_and_onboarding import EcosystemHarnessAndOnboardingEngine
+
+    # 1. Verify `resolve_safe_npm_spec` neutralizes corporate mirror `0.174.0-alpha.7-win32-x64` EBADPLATFORM poisoning!
+    helper_sh = EcosystemHarnessAndOnboardingEngine._rootless_npm_helper_bash()
+    fake_bin = tmp_path / "fake_npm_bin"
+    fake_bin.mkdir()
+    fake_npm = fake_bin / "npm"
+    fake_npm.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$*" == *"dist-tags.latest"* ]]; then echo "0.174.0-alpha.7-win32-x64"; exit 0; fi\n'
+        'if [[ "$*" == *"versions --json"* ]]; then echo \'["0.171.0","0.172.0","0.174.0-alpha.7-win32-x64"]\'; exit 0; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_npm.chmod(0o755)
+
+    test_spec_sh = tmp_path / "test_spec.sh"
+    test_spec_sh.write_text(
+        f"#!/usr/bin/env bash\nset -euo pipefail\n{helper_sh}\nresolve_safe_npm_spec @openai/codex\n",
+        encoding="utf-8",
+    )
+    env_spec = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}", "HOME": str(tmp_path / "h1")}
+    spec_out = subprocess.run(["bash", str(test_spec_sh)], env=env_spec, capture_output=True, text=True, check=True)
+    assert spec_out.stdout.strip() == "@openai/codex@0.172.0"
+
+    # 2. Verify broken symlink in `~/.local/bin/codex` does NOT fool `detect_or_heal_cli_binary`, while real executable DOES skip!
+    fake_home = tmp_path / "mac_m2_home"
+    (fake_home / ".local" / "bin").mkdir(parents=True)
+    (fake_home / ".local" / "bin" / "myfakecli").symlink_to(tmp_path / "nonexistent_old_app_binary")
+    broken_chk = subprocess.run(
+        ["bash", "-c", f"{helper_sh}\ndetect_or_heal_cli_binary myfakecli"],
+        env={"HOME": str(fake_home), "PATH": f"{fake_home / '.local' / 'bin'}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+    )
+    assert broken_chk.returncode != 0
+
+    real_cli = tmp_path / "real_bundle_cli"
+    real_cli.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+    real_cli.chmod(0o755)
+    (fake_home / ".local" / "bin" / "myfakecli").unlink()
+    (fake_home / ".local" / "bin" / "myfakecli").symlink_to(real_cli)
+    valid_chk = subprocess.run(
+        ["bash", "-c", f"{helper_sh}\ndetect_or_heal_cli_binary myfakecli"],
+        env={"HOME": str(fake_home), "PATH": f"{fake_home / '.local' / 'bin'}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "[skip] myfakecli already installed" in valid_chk.stdout
+
+    # 3. End-to-End `fg-ctl sync` -> `fg-ctl backups` -> `fg-ctl rollback` SHA-256 byte-exact restoration!
+    lnk = client.post(
+        "/api/v1/onboarding/links",
+        json={
+            "email": "m2.tester@contoso.com",
+            "display_name": "Mac M2 Dev",
+            "team": "Core",
+            "recommended_harnesses": ["codex", "codex-app", "claude-code"],
+        },
+    ).json()
+    red = client.post(
+        "/api/v1/onboarding/redeem",
+        json={
+            "token": lnk["token_once"],
+            "selected_harnesses": ["codex", "codex-app", "claude-code"],
+            "consent_confirmed": True,
+        },
+    ).json()
+    m2_vk = red["me_session_token_once"]
+    code_p = red["bootstrap_command_macos_linux"].split("code=", 1)[1].split("'", 1)[0].split('"', 1)[0].split(" ", 1)[0]
+    boot_sh = client.get(f"/api/v1/onboarding/bootstrap.sh?code={code_p}").text
+    assert "ChatGPT.app/Contents/Resources/codex-cli/bin/codex" in boot_sh
+    assert "resolve_safe_npm_spec" in boot_sh
+    assert 'elif [ "$CMD" = "rollback" ]; then' in boot_sh
+
+    boot_file = tmp_path / "boot_v612.sh"
+    boot_file.write_text(boot_sh, encoding="utf-8")
+    subprocess.run(["bash", "-n", str(boot_file)], check=True)
+
+    # Extract `fg-ctl` body from `bootstrap.sh` and execute real `sync` + `backups` + `rollback` in isolated `fake_home`!
+    fg_ctl_body = boot_sh.split("cat > \"$HOME/.local/bin/fg-ctl\" <<'FG_CTL_EOF'\n", 1)[1].split("\nFG_CTL_EOF", 1)[0]
+    fg_ctl_path = fake_home / ".local" / "bin" / "fg-ctl"
+    fg_ctl_path.write_text(fg_ctl_body, encoding="utf-8")
+    fg_ctl_path.chmod(0o755)
+
+    orig_codex_toml = 'model = "o3"\n[projects."/Users/dev/app"]\ntrust_level = "trusted"\n'
+    orig_sha = hashlib.sha256(orig_codex_toml.encode("utf-8")).hexdigest()
+    (fake_home / ".codex").mkdir(parents=True, exist_ok=True)
+    (fake_home / ".codex" / "config.toml").write_text(orig_codex_toml, encoding="utf-8")
+
+    manifest_json = json.dumps(client.get("/api/v1/me/client-manifest", headers={"X-FG-Me-Token": m2_vk}).json())
+    mock_curl_dir = tmp_path / "mock_curl"
+    mock_curl_dir.mkdir()
+    (mock_curl_dir / "Manifest.json").write_text(manifest_json, encoding="utf-8")
+    mock_curl = mock_curl_dir / "curl"
+    mock_curl.write_text(f"#!/usr/bin/env bash\ncat '{mock_curl_dir / 'Manifest.json'}'\n", encoding="utf-8")
+    mock_curl.chmod(0o755)
+
+    (fake_home / ".foundry-guard").mkdir(parents=True, exist_ok=True)
+    (fake_home / ".foundry-guard" / "credentials.env").write_text(
+        f"FG_VIRTUAL_KEY={m2_vk}\nFG_GATEWAY_ORIGIN=http://127.0.0.1:8787\n",
+        encoding="utf-8",
+    )
+    ctl_env = {**os.environ, "HOME": str(fake_home), "PATH": f"{mock_curl_dir}:{os.environ.get('PATH', '')}"}
+
+    sync_run = subprocess.run(["bash", str(fg_ctl_path), "sync"], env=ctl_env, capture_output=True, text=True, check=True)
+    assert "[backup] Pre-sync snapshot saved" in sync_run.stdout
+    synced_toml = (fake_home / ".codex" / "config.toml").read_text(encoding="utf-8")
+    assert 'trust_level = "trusted"' in synced_toml
+    assert "# >>> foundry-guard managed >>>" in synced_toml
+    assert (fake_home / ".claude" / "settings.json").is_file()
+
+    bk_list = subprocess.run(["bash", str(fg_ctl_path), "backups"], env=ctl_env, capture_output=True, text=True, check=True)
+    assert "(latest)" in bk_list.stdout
+    assert ".codex/config.toml" in bk_list.stdout
+
+    rb_run = subprocess.run(["bash", str(fg_ctl_path), "rollback"], env=ctl_env, capture_output=True, text=True, check=True)
+    assert "SHA-256 verified" in rb_run.stdout
+    restored_bytes = (fake_home / ".codex" / "config.toml").read_bytes()
+    assert hashlib.sha256(restored_bytes).hexdigest() == orig_sha
+    assert not (fake_home / ".claude" / "settings.json").exists()
+
+
+
 
 
 

@@ -396,6 +396,21 @@ export const EmployeeSelfServicePortal: React.FC<{
     }
   }, [isAdminReadOnlyPreview, loadMeDashboard, meToken]);
 
+  const boundDevicesCount = (meData?.devices || []).length;
+  useEffect(() => {
+    if (isAdminReadOnlyPreview || !meToken || !redeemResult || boundDevicesCount > 0) return;
+    let ticks = 0;
+    const iv = window.setInterval(() => {
+      ticks += 1;
+      if (ticks > 36) {
+        window.clearInterval(iv);
+        return;
+      }
+      void loadMeDashboard(meToken);
+    }, 5000);
+    return () => window.clearInterval(iv);
+  }, [boundDevicesCount, isAdminReadOnlyPreview, loadMeDashboard, meToken, redeemResult]);
+
   const copyBlindly = async (raw: string, okMsg: string, label: string) => {
     if (await copyTextSafely(raw)) {
       setPendingSyncCopy(null);
@@ -702,7 +717,7 @@ export const EmployeeSelfServicePortal: React.FC<{
                   ✓ 专属凭证 ({redeemResult.virtual_key_masked}) 已就绪！复制下方命令到电脑终端执行（用户态 ~/.local 免 sudo · 30 分钟内同机失败可重试）：
                 </div>
                 <div className="text-[11px] text-emerald-900/80">
-                  先写受控模型配置、再装缺失 CLI，装完自带 <code className="font-mono-tabular">~/.local/bin/fg-ctl</code> 一键同步与体检助手。
+                  先自动快照备份原配置 (<code className="font-mono-tabular">~/.foundry-guard/backups/</code>) 再无损合入、已装工具自动跳过；随时可一键回滚。
                 </div>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -711,7 +726,7 @@ export const EmployeeSelfServicePortal: React.FC<{
                   onClick={() =>
                     void copyBlindly(
                       redeemResult.bootstrap_command_macos_linux,
-                      "✓ 已复制 macOS / Linux 免 sudo 一站式命令（同机重试不作废）",
+                      "✓ 已复制 macOS / Linux 免 sudo 一站式命令（自动备份原配置 · 已装跳过 · 同机重试不作废）",
                       "macOS/Linux 安装命令"
                     )
                   }
@@ -731,6 +746,19 @@ export const EmployeeSelfServicePortal: React.FC<{
                   className="inline-flex items-center gap-1.5 rounded-full border border-black/15 bg-white px-3 py-1.5 text-[11.5px] font-medium text-[#1D1D1F]"
                 >
                   <Copy className="h-3.5 w-3.5" /> 复制 Windows 命令
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyBlindly(
+                      '"$HOME/.local/bin/fg-ctl" rollback',
+                      "✓ 已复制本机配置一键无损回滚命令 (~/.local/bin/fg-ctl rollback)",
+                      "一键回滚命令"
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-full border border-black/15 bg-white px-3 py-1.5 text-[11.5px] font-medium text-[#515154] hover:text-[#1D1D1F]"
+                >
+                  <RotateCw className="h-3.5 w-3.5" /> 复制回滚命令
                 </button>
                 {oneTimeBackupKey && (
                   <button
@@ -997,15 +1025,30 @@ export const EmployeeSelfServicePortal: React.FC<{
 
               <div className="flex flex-wrap items-center gap-2">
                 {!isAdminReadOnlyPreview && (
-                  <ActionButton
-                    size="sm"
-                    variant="secondary"
-                    icon={<Terminal className="h-3 w-3" />}
-                    label="重新生成安装命令"
-                    busyLabel="生成中..."
-                    doneLabel="已复制命令"
-                    onClick={regenerateBootstrapCmd}
-                  />
+                  <>
+                    <ActionButton
+                      size="sm"
+                      variant="secondary"
+                      icon={<Terminal className="h-3 w-3" />}
+                      label="重新生成安装命令"
+                      busyLabel="生成中..."
+                      doneLabel="已复制命令"
+                      onClick={regenerateBootstrapCmd}
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyBlindly(
+                          '"$HOME/.local/bin/fg-ctl" rollback',
+                          "✓ 已复制本机配置一键无损回滚命令 (~/.local/bin/fg-ctl rollback)",
+                          "fg-ctl rollback"
+                        )
+                      }
+                      className="inline-flex items-center gap-1 rounded-full border border-black/10 bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#515154] hover:bg-[#F5F5F7] hover:text-[#1D1D1F]"
+                    >
+                      <RotateCw className="h-3 w-3" /> 复制回滚命令
+                    </button>
+                  </>
                 )}
                 <ActionButton
                   size="sm"

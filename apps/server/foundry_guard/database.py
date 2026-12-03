@@ -27,6 +27,8 @@ SENSITIVE_SETTINGS_FIELDS: dict[str, tuple[str, ...]] = {
     "connection_settings": ("client_secret", "bearer_token"),
     "notification_channels": ("sms_webhook_url", "teams_webhook_url", "smtp_password"),
     "github_copilot_settings": ("github_token",),
+    "onboarding_hmac_secret": ("secret",),
+    "sentinel_canary_secret": ("secret",),
 }
 
 DEFAULT_MODEL_PRICING = [
@@ -82,6 +84,7 @@ class Database:
             key_dir = parent
         self.cipher = EnvelopeCipher(key_dir=key_dir)
         self._lock = threading.RLock()
+        self._tls = threading.local()
         self._init_schema()
         self._enforce_file_permissions()
         self._seed_if_empty()
@@ -105,6 +108,10 @@ class Database:
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
+        active = getattr(self._tls, "conn", None)
+        if active is not None:
+            yield active
+            return
         with self._lock:
             conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
@@ -113,6 +120,7 @@ class Database:
             conn.execute("PRAGMA busy_timeout=15000;")
             conn.execute("PRAGMA foreign_keys=ON;")
             conn.execute("PRAGMA wal_autocheckpoint=1000;")
+            self._tls.conn = conn
             try:
                 yield conn
                 conn.commit()
@@ -120,6 +128,7 @@ class Database:
                 conn.rollback()
                 raise
             finally:
+                self._tls.conn = None
                 conn.close()
 
     def checkpoint_and_optimize(self) -> None:
@@ -645,16 +654,119 @@ class Database:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS onboarding_links (
+                    id TEXT PRIMARY KEY,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    token_masked TEXT NOT NULL,
+                    email TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    team TEXT NOT NULL,
+                    policy_template_id TEXT NOT NULL DEFAULT 'tpl-senior-eng',
+                    allowed_models_json TEXT NOT NULL DEFAULT '["*"]',
+                    allowed_resources_json TEXT NOT NULL DEFAULT '["*"]',
+                    daily_budget_usd REAL NOT NULL DEFAULT 10.0,
+                    harnesses_json TEXT NOT NULL DEFAULT '["codex-cli","claude-code","opencode"]',
+                    max_uses INTEGER NOT NULL DEFAULT 3,
+                    used_count INTEGER NOT NULL DEFAULT 0,
+                    expires_at TEXT NOT NULL,
+                    redeemed_principal_id TEXT NOT NULL DEFAULT '',
+                    created_by TEXT NOT NULL DEFAULT 'admin',
+                    created_at TEXT NOT NULL,
+                    revoked_at TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS onboarding_redeem_codes (
+                    code_hash TEXT PRIMARY KEY,
+                    link_id TEXT NOT NULL,
+                    principal_id TEXT NOT NULL,
+                    harnesses_json TEXT NOT NULL DEFAULT '[]',
+                    enc_virtual_key TEXT NOT NULL DEFAULT '',
+                    device_fp TEXT NOT NULL DEFAULT '',
+                    lease_count INTEGER NOT NULL DEFAULT 0,
+                    committed_at TEXT NOT NULL DEFAULT '',
+                    expires_at TEXT NOT NULL,
+                    consumed_at TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS me_sessions (
+                    session_hash TEXT PRIMARY KEY,
+                    principal_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS principal_devices (
+                    device_id TEXT PRIMARY KEY,
+                    principal_id TEXT NOT NULL,
+                    device_fp TEXT NOT NULL,
+                    hostname TEXT NOT NULL DEFAULT '',
+                    os_family TEXT NOT NULL DEFAULT '',
+                    harnesses_installed_json TEXT NOT NULL DEFAULT '[]',
+                    config_revision INTEGER NOT NULL DEFAULT 1,
+                    posture_json TEXT NOT NULL DEFAULT '{}',
+                    last_seen_at TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active'
+                );
+
+                CREATE TABLE IF NOT EXISTS team_quotas (
+                    team TEXT PRIMARY KEY,
+                    monthly_budget_usd REAL NOT NULL DEFAULT 2000.0,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS burst_grants (
+                    id TEXT PRIMARY KEY,
+                    principal_id TEXT NOT NULL,
+                    email TEXT NOT NULL,
+                    team TEXT NOT NULL,
+                    requested_usd REAL NOT NULL,
+                    duration_hours INTEGER NOT NULL DEFAULT 24,
+                    reason TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    reviewed_by TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS sentinel_security_events (
+                    id TEXT PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    layer TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    source_ip TEXT NOT NULL,
+                    principal_email TEXT NOT NULL DEFAULT '',
+                    endpoint TEXT NOT NULL,
+                    user_agent TEXT NOT NULL DEFAULT '',
+                    detail TEXT NOT NULL,
+                    ai_verdict_json TEXT NOT NULL DEFAULT '{}',
+                    countermeasure TEXT NOT NULL DEFAULT 'observed',
+                    status TEXT NOT NULL DEFAULT 'open'
+                );
+
+                CREATE TABLE IF NOT EXISTS sentinel_countermeasures (
+                    target_key TEXT PRIMARY KEY,
+                    target_type TEXT NOT NULL,
+                    target_value TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    hits_trapped INTEGER NOT NULL DEFAULT 0,
+                    tokens_saved_est INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL DEFAULT ''
+                );
+
                 -- Composite Secondary Indexes for Sub-Millisecond Lookups
                 CREATE INDEX IF NOT EXISTS idx_ledger_ts ON request_ledger(timestamp DESC);
                 CREATE INDEX IF NOT EXISTS idx_ledger_principal_ts ON request_ledger(principal_email, timestamp DESC);
                 CREATE INDEX IF NOT EXISTS idx_direct_res_ts ON cloud_direct_metrics(resource_name, bucket_timestamp DESC);
                 CREATE INDEX IF NOT EXISTS idx_ext_logs_ingested ON ingested_external_logs(ingested_at);
                 CREATE INDEX IF NOT EXISTS idx_alerts_created ON alert_events(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_sentinel_events_ts ON sentinel_security_events(timestamp DESC);
                 """
             )
 
-            # Rollback-Safe Additive Column Migrations for pre-v4.0 SQLite databases
+            # Rollback-Safe Additive Column Migrations for pre-v4.0 & v6.0 SQLite databases
             p_cols = {r["name"] for r in conn.execute("PRAGMA table_info(principals)").fetchall()}
             for col_name, col_def in [
                 ("virtual_key_hash", "TEXT NOT NULL DEFAULT ''"),
@@ -669,12 +781,34 @@ class Database:
                 ("bound_gateway_node_id", "TEXT NOT NULL DEFAULT ''"),
                 ("gateway_token_id", "TEXT NOT NULL DEFAULT ''"),
                 ("gateway_key_masked", "TEXT NOT NULL DEFAULT ''"),
+                ("policy_template_id", "TEXT NOT NULL DEFAULT 'tpl-senior-eng'"),
+                ("subject_type", "TEXT NOT NULL DEFAULT 'employee'"),
+                ("expires_at", "TEXT NOT NULL DEFAULT ''"),
+                ("max_context_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("max_devices", "INTEGER NOT NULL DEFAULT 3"),
+                ("economy_fallback_model", "TEXT NOT NULL DEFAULT ''"),
+                ("onboarding_state", "TEXT NOT NULL DEFAULT 'active'"),
+                ("policy_revision", "INTEGER NOT NULL DEFAULT 1"),
+                ("offboarded_at", "TEXT NOT NULL DEFAULT ''"),
             ]:
                 if col_name not in p_cols:
                     conn.execute(f"ALTER TABLE principals ADD COLUMN {col_name} {col_def}")
             conn.execute(
                 "UPDATE principals SET is_system_bridge = 1 WHERE email LIKE '%@gateway-bridge.local' AND is_system_bridge = 0"
             )
+
+            ol_cols = {r["name"] for r in conn.execute("PRAGMA table_info(onboarding_links)").fetchall()}
+            if "policy_template_id" not in ol_cols:
+                conn.execute("ALTER TABLE onboarding_links ADD COLUMN policy_template_id TEXT NOT NULL DEFAULT 'tpl-senior-eng'")
+
+            orc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(onboarding_redeem_codes)").fetchall()}
+            for col_name, col_def in [
+                ("device_fp", "TEXT NOT NULL DEFAULT ''"),
+                ("lease_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("committed_at", "TEXT NOT NULL DEFAULT ''"),
+            ]:
+                if col_name not in orc_cols:
+                    conn.execute(f"ALTER TABLE onboarding_redeem_codes ADD COLUMN {col_name} {col_def}")
 
             gnc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(gateway_node_credentials)").fetchall()}
             for col_name, col_def in [

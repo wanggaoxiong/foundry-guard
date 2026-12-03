@@ -8,11 +8,13 @@ export type TabId =
   | "benchmark"
   | "local"
   | "gateways"
+  | "harnesses"
   | "codex"
   | "access"
   | "ledger"
   | "copilot_acr"
   | "guardrails"
+  | "sentinel"
   | "architecture"
   | "settings";
 

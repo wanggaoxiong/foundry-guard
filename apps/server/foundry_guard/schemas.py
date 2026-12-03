@@ -125,6 +125,12 @@ class PrincipalRotateKeyRequest(BaseModel):
 
 
 class PrincipalPatchRequest(BaseModel):
+    team: str | None = None
+    display_name: str | None = None
+    policy_template_id: str | None = None
+    expires_at: str | None = None
+    max_context_tokens: int | None = Field(default=None, ge=0, le=2000000)
+    economy_fallback_model: str | None = None
     allowed_regions: list[str] | None = None
     allowed_models: list[str] | None = None
     allowed_resources: list[str] | None = None
@@ -363,6 +369,134 @@ class AlertRetentionPolicyUpdate(BaseModel):
     purge_archived_after_days: int = Field(default=90, ge=7, le=3650)
     max_rotation_logs_keep: int = Field(default=50, ge=10, le=1000)
     max_benchmark_runs_keep: int = Field(default=30, ge=5, le=500)
+
+
+class HarnessSyncConfigRequest(BaseModel):
+    harness_ids: list[str] = Field(default_factory=lambda: ["codex-cli", "claude-code", "opencode"])
+    principal_email: str = "admin@local.foundry"
+    auth_strategy: Literal["fg_bridge_subkey", "entra_dynamic_helper", "key_vault_rotated"] = "fg_bridge_subkey"
+    gateway_base_url: str = ""
+    sandbox_only: bool = True
+
+
+class HarnessInstallPlanRequest(BaseModel):
+    harness_ids: list[str] = Field(default_factory=list)
+    os_family: Literal["auto", "macos", "linux", "windows"] = "auto"
+    execute_approved_local: bool = False
+
+
+class OnboardingLinkCreateRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=120)
+    display_name: str = Field(default="研发成员", min_length=1, max_length=80)
+    team: str = Field(default="Engineering", min_length=1, max_length=80)
+    policy_template_id: str = "tpl-senior-eng"
+    allowed_models: list[str] | None = None
+    allowed_resources: list[str] = Field(default_factory=lambda: ["*"])
+    daily_budget_usd: float | None = Field(default=None, ge=0.5, le=10000.0)
+    expires_days: int | None = Field(default=None, ge=0, le=3650)
+    recommended_harnesses: list[str] = Field(default_factory=lambda: ["codex-cli", "claude-code", "opencode"])
+    ttl_hours: int = Field(default=72, ge=1, le=720)
+    max_uses: int = Field(default=3, ge=1, le=20)
+    public_base_url: str = ""
+
+
+class OnboardingRedeemRequest(BaseModel):
+    token: str = Field(min_length=8, max_length=256)
+    selected_harnesses: list[str] = Field(default_factory=lambda: ["codex-cli", "claude-code", "opencode"])
+    consent_confirmed: bool = True
+    public_base_url: str = ""
+
+
+class OnboardingLeaseRequest(BaseModel):
+    code: str = Field(min_length=8, max_length=256)
+    device_fp: str = Field(min_length=6, max_length=160)
+    hostname: str = Field(default="", max_length=120)
+    os_family: str = Field(default="linux", max_length=40)
+
+
+class OnboardingAckRequest(BaseModel):
+    code: str = Field(min_length=8, max_length=256)
+    device_fp: str = Field(min_length=6, max_length=160)
+    hostname: str = Field(default="", max_length=120)
+    os_family: str = Field(default="linux", max_length=40)
+    installed_harnesses: list[str] = Field(default_factory=list)
+    config_revision: int = Field(default=1, ge=1, le=100000)
+
+
+class MeLoginRequest(BaseModel):
+    virtual_key: str = Field(min_length=8, max_length=256)
+
+
+class MeBootstrapRegenRequest(BaseModel):
+    selected_harnesses: list[str] = Field(default_factory=lambda: ["codex-cli", "claude-code", "opencode"])
+    public_base_url: str = ""
+
+
+class MeClientPostureUploadRequest(BaseModel):
+    device_fp: str = Field(min_length=6, max_length=160)
+    hostname: str = Field(default="developer-host", max_length=120)
+    os_family: str = Field(default="linux", max_length=40)
+    posture_score: int = Field(default=100, ge=0, le=100)
+    redacted_findings: list[dict[str, Any]] = Field(default_factory=list)
+    lan_exposed_ports: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class MeSecurityCheckupRequest(BaseModel):
+    use_llm: bool = False
+    authorized_model: str = "gpt-5.4"
+    scan_scope: Literal["sandbox", "home_summary"] = "sandbox"
+
+
+class BurstGrantCreateRequest(BaseModel):
+    requested_usd: float = Field(default=20.0, ge=1.0, le=5000.0)
+    duration_hours: int = Field(default=24, ge=1, le=168)
+    reason: str = Field(default="版本发布临时压测提额", min_length=2, max_length=200)
+
+
+class BurstGrantDecisionRequest(BaseModel):
+    approved: bool | None = None
+    approve: bool | None = None
+    reviewer: str = "admin"
+
+    def is_approved(self) -> bool:
+        if self.approved is not None:
+            return bool(self.approved)
+        if self.approve is not None:
+            return bool(self.approve)
+        return True
+
+
+class TeamQuotaUpsertRequest(BaseModel):
+    team: str = Field(min_length=1, max_length=80)
+    monthly_budget_usd: float = Field(default=2000.0, ge=5.0, le=10000000.0)
+
+
+class PrincipalOffboardRequest(BaseModel):
+    reason: str = Field(default="员工离职 / 权限清退", max_length=200)
+
+
+class SentinelAnalyzeRequest(BaseModel):
+    authorized_model: str = "gpt-5.4"
+    auto_engage_tarpit_on_high: bool = False
+
+
+class SentinelCountermeasureRequest(BaseModel):
+    target_type: Literal["ip", "principal"] = "ip"
+    target_value: str = Field(min_length=2, max_length=160)
+    mode: Literal["tarpit_deception", "block_403", "release"] = "tarpit_deception"
+    reason: str = "Manual security governance action"
+    ttl_hours: int = Field(default=24, ge=1, le=720)
+
+
+class SentinelPolicyUpdateRequest(BaseModel):
+    daily_ai_budget_usd: float = Field(default=0.50, ge=0.05, le=100.0)
+    auto_tarpit_on_canary: bool = True
+    tarpit_chunk_delay_ms: int = Field(default=180, ge=10, le=2000)
+
+
+class SentinelSimulateAttackRequest(BaseModel):
+    scenario: Literal["canary_recon_chain", "prompt_injection_matrix", "distillation_scraping"] = "canary_recon_chain"
+
 
 
 

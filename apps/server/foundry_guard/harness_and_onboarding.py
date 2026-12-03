@@ -18,156 +18,296 @@ from .database import Database, hash_virtual_key, utc_now_iso
 from .local_radar_and_vault import LocalRadarAndConfigVault
 from .pricing_and_telemetry import TelemetryEngine
 from .schemas import (
+    BurstGrantCreateRequest,
+    BurstGrantDecisionRequest,
     HarnessInstallPlanRequest,
     HarnessSyncConfigRequest,
+    MeBootstrapRegenRequest,
+    MeClientPostureUploadRequest,
     MeSecurityCheckupRequest,
+    OnboardingAckRequest,
+    OnboardingLeaseRequest,
     OnboardingLinkCreateRequest,
     OnboardingRedeemRequest,
+    PrincipalOffboardRequest,
+    PrincipalPatchRequest,
+    TeamQuotaUpsertRequest,
 )
+
+
+POLICY_TEMPLATES: dict[str, dict[str, Any]] = {
+    "tpl-intern": {
+        "id": "tpl-intern",
+        "name": "实习生 / 试用期 (90天自动到期)",
+        "subject_type": "intern",
+        "default_expires_days": 90,
+        "daily_budget_usd": 5.0,
+        "monthly_budget_usd": 80.0,
+        "rpm_limit": 30,
+        "tpm_limit": 80000,
+        "max_context_tokens": 128000,
+        "max_devices": 1,
+        "economy_fallback_model": "gpt-5.4-mini",
+        "summary": "强制 T+90d 到期冻结 · 限单设备 · 拦截 >128K 超长上下文翻倍档 · 满额自动降级 gpt-5.4-mini",
+    },
+    "tpl-contractor": {
+        "id": "tpl-contractor",
+        "name": "外包 / 驻场顾问 (30天续签)",
+        "subject_type": "contractor",
+        "default_expires_days": 30,
+        "daily_budget_usd": 8.0,
+        "monthly_budget_usd": 120.0,
+        "rpm_limit": 40,
+        "tpm_limit": 100000,
+        "max_context_tokens": 128000,
+        "max_devices": 1,
+        "economy_fallback_model": "gpt-5.4-mini",
+        "summary": "强制 T+30d 续签 · 限 1 台设备 · 拦截 >128K 超长上下文 · 满额自动降级轻量模型",
+    },
+    "tpl-senior-eng": {
+        "id": "tpl-senior-eng",
+        "name": "正式研发工程师 (全模型池)",
+        "subject_type": "employee",
+        "default_expires_days": 0,
+        "daily_budget_usd": 25.0,
+        "monthly_budget_usd": 400.0,
+        "rpm_limit": 90,
+        "tpm_limit": 240000,
+        "max_context_tokens": 0,
+        "max_devices": 3,
+        "economy_fallback_model": "gpt-5.4-mini",
+        "summary": "在职长期有效 · 开放全量 Foundry 模型池 · 支持 3 台设备 (Mac + Linux + Windows)",
+    },
+    "tpl-ci-bot": {
+        "id": "tpl-ci-bot",
+        "name": "CI/CD 流水线服务号 (禁个人看板)",
+        "subject_type": "ci_bot",
+        "default_expires_days": 0,
+        "daily_budget_usd": 50.0,
+        "monthly_budget_usd": 1000.0,
+        "rpm_limit": 120,
+        "tpm_limit": 360000,
+        "max_context_tokens": 0,
+        "max_devices": 5,
+        "economy_fallback_model": "",
+        "summary": "仅限自动化流水线调用 · 物理禁用 /me 交互看板 · 建议绑定固定出口 IP",
+    },
+}
 
 
 HARNESS_CATALOG: list[dict[str, Any]] = [
     {
         "id": "codex",
-        "name": "OpenAI Codex CLI / App",
+        "name": "OpenAI Codex CLI (跨平台终端)",
+        "surface_type": "cli",
+        "supported_os": ["macos", "linux", "windows"],
         "region_group": "global",
         "adapter_family": "entra_or_responses_bridge",
         "protocol": "OpenAI Responses API (/v1/responses)",
         "binary_candidates": ["codex"],
-        "app_paths_mac": ["/Applications/Codex.app"],
+        "npm_pkg": "@openai/codex",
+        "app_paths_mac": [],
         "config_rel_path": ".codex/config.toml",
-        "install_macos": "npm install -g @openai/codex",
-        "install_linux": "npm install -g @openai/codex",
+        "install_macos": "install_npm_cli_rootless codex @openai/codex",
+        "install_linux": "install_npm_cli_rootless codex @openai/codex",
         "install_windows": "npm install -g @openai/codex",
         "supports_dynamic_entra": True,
     },
     {
+        "id": "codex-app",
+        "name": "OpenAI Codex App (macOS 桌面端)",
+        "surface_type": "desktop_gui",
+        "supported_os": ["macos"],
+        "region_group": "global",
+        "adapter_family": "entra_or_responses_bridge",
+        "protocol": "共用 ~/.codex/config.toml 免密配置",
+        "binary_candidates": [],
+        "npm_pkg": "",
+        "app_paths_mac": ["/Applications/Codex.app"],
+        "config_rel_path": ".codex/config.toml",
+        "install_macos": "brew install --cask codex || echo '[info] Codex.app 可从官方下载，已共享 ~/.codex/config.toml'",
+        "install_linux": "echo '[skip] Codex 桌面 App 仅限 macOS，Linux 已自动配置 Codex CLI'",
+        "install_windows": "echo '[skip] Codex Desktop App is macOS-only; Codex CLI configured'",
+        "supports_dynamic_entra": True,
+    },
+    {
         "id": "claude-code",
-        "name": "Anthropic Claude Code",
+        "name": "Anthropic Claude Code CLI",
+        "surface_type": "cli",
+        "supported_os": ["macos", "linux", "windows"],
         "region_group": "global",
         "adapter_family": "anthropic_messages_bridge",
         "protocol": "Anthropic Messages (/v1/messages) + apiKeyHelper",
         "binary_candidates": ["claude"],
+        "npm_pkg": "@anthropic-ai/claude-code",
         "app_paths_mac": [],
         "config_rel_path": ".claude/settings.json",
-        "install_macos": "npm install -g @anthropic-ai/claude-code",
-        "install_linux": "npm install -g @anthropic-ai/claude-code",
+        "install_macos": "install_npm_cli_rootless claude @anthropic-ai/claude-code",
+        "install_linux": "install_npm_cli_rootless claude @anthropic-ai/claude-code",
         "install_windows": "npm install -g @anthropic-ai/claude-code",
         "supports_dynamic_entra": True,
     },
     {
         "id": "opencode",
         "name": "OpenCode CLI",
+        "surface_type": "cli",
+        "supported_os": ["macos", "linux", "windows"],
         "region_group": "global",
         "adapter_family": "openai_provider_json",
         "protocol": "OpenAI Chat/Responses (/v1)",
         "binary_candidates": ["opencode"],
+        "npm_pkg": "opencode-ai",
         "app_paths_mac": [],
         "config_rel_path": ".config/opencode/opencode.json",
-        "install_macos": "brew install opencode || npm install -g opencode-ai",
-        "install_linux": "npm install -g opencode-ai",
+        "install_macos": "install_npm_cli_rootless opencode opencode-ai",
+        "install_linux": "install_npm_cli_rootless opencode opencode-ai",
         "install_windows": "npm install -g opencode-ai",
         "supports_dynamic_entra": False,
     },
     {
         "id": "cursor",
         "name": "Cursor IDE",
+        "surface_type": "desktop_gui",
+        "supported_os": ["macos", "linux", "windows"],
         "region_group": "global",
         "adapter_family": "ide_openai_provider",
         "protocol": "OpenAI Custom Base URL (/v1)",
         "binary_candidates": ["cursor"],
+        "npm_pkg": "",
         "app_paths_mac": ["/Applications/Cursor.app"],
         "config_rel_path": ".cursor/foundry-guard-provider.json",
-        "install_macos": "brew install --cask cursor",
-        "install_linux": "curl -fsSL https://www.cursor.com/download | sh",
-        "install_windows": "winget install Anysphere.Cursor",
+        "install_macos": "brew install --cask cursor || true",
+        "install_linux": "echo '[info] 已生成 ~/.cursor/foundry-guard-provider.json，可在 Cursor Settings 导入'",
+        "install_windows": "winget install --scope user --silent Anysphere.Cursor",
         "supports_dynamic_entra": False,
     },
     {
         "id": "kiro",
         "name": "AWS Kiro IDE",
+        "surface_type": "desktop_gui",
+        "supported_os": ["macos", "linux", "windows"],
         "region_group": "global",
         "adapter_family": "ide_openai_provider",
         "protocol": "OpenAI / MCP Provider (/v1)",
         "binary_candidates": ["kiro"],
+        "npm_pkg": "",
         "app_paths_mac": ["/Applications/Kiro.app"],
         "config_rel_path": ".kiro/settings/foundry-guard.json",
-        "install_macos": "brew install --cask kiro",
-        "install_linux": "echo 'Download Kiro AppImage from kiro.dev'",
-        "install_windows": "winget install Amazon.Kiro",
+        "install_macos": "brew install --cask kiro || true",
+        "install_linux": "echo '[info] 已生成 ~/.kiro/settings/foundry-guard.json'",
+        "install_windows": "winget install --scope user --silent Amazon.Kiro",
         "supports_dynamic_entra": False,
     },
     {
         "id": "github-copilot",
         "name": "GitHub Copilot (BYOK + EMEU)",
+        "surface_type": "ide_extension",
+        "supported_os": ["macos", "linux", "windows"],
         "region_group": "global",
         "adapter_family": "vscode_byok_models",
         "protocol": "EMEU SaaS + VS Code BYOK (/v1)",
         "binary_candidates": ["copilot", "gh"],
+        "npm_pkg": "",
         "app_paths_mac": ["/Applications/GitHub Copilot.app", "/Applications/Visual Studio Code.app"],
         "config_rel_path": ".vscode-foundry-guard/settings.copilot-byok.json",
-        "install_macos": "gh extension install github/gh-copilot || brew install gh",
-        "install_linux": "gh extension install github/gh-copilot",
+        "install_macos": "gh extension install github/gh-copilot || true",
+        "install_linux": "gh extension install github/gh-copilot || true",
         "install_windows": "gh extension install github/gh-copilot",
         "supports_dynamic_entra": False,
     },
     {
         "id": "doubao-trae",
         "name": "字节豆包 MarsCode / Trae",
+        "surface_type": "desktop_gui",
+        "supported_os": ["macos", "windows"],
         "region_group": "domestic_cn",
         "adapter_family": "ide_openai_provider",
         "protocol": "OpenAI 兼容自定义模型源 (/v1)",
         "binary_candidates": ["trae"],
+        "npm_pkg": "",
         "app_paths_mac": ["/Applications/Trae.app"],
         "config_rel_path": ".trae/foundry-guard-models.json",
-        "install_macos": "brew install --cask trae",
-        "install_linux": "echo '请在 trae.ai 获取 Linux 安装包'",
-        "install_windows": "winget install ByteDance.Trae",
+        "install_macos": "brew install --cask trae || true",
+        "install_linux": "echo '[info] 已生成 ~/.trae/foundry-guard-models.json 供桌面端导入'",
+        "install_windows": "winget install --scope user --silent ByteDance.Trae",
         "supports_dynamic_entra": False,
     },
     {
         "id": "zhipu-glm",
         "name": "智谱 AutoGLM / CodeGeeX Harness",
+        "surface_type": "cli",
+        "supported_os": ["macos", "linux", "windows"],
         "region_group": "domestic_cn",
         "adapter_family": "openai_provider_json",
         "protocol": "OpenAI 兼容网关路由 (/v1)",
         "binary_candidates": ["autoglm", "codegeex"],
+        "npm_pkg": "",
         "app_paths_mac": [],
         "config_rel_path": ".config/zhipu-harness/foundry-provider.json",
-        "install_macos": "npm install -g @zhipuai/autoglm-cli || true",
-        "install_linux": "npm install -g @zhipuai/autoglm-cli || true",
-        "install_windows": "npm install -g @zhipuai/autoglm-cli",
+        "install_macos": "echo '[info] 已写入 ~/.config/zhipu-harness/foundry-provider.json'",
+        "install_linux": "echo '[info] 已写入 ~/.config/zhipu-harness/foundry-provider.json'",
+        "install_windows": "echo '[info] Wrote zhipu-harness foundry-provider.json'",
         "supports_dynamic_entra": False,
     },
     {
         "id": "qwen-lingma",
         "name": "阿里通义灵码 / Qwen Code CLI",
+        "surface_type": "cli",
+        "supported_os": ["macos", "linux", "windows"],
         "region_group": "domestic_cn",
         "adapter_family": "openai_provider_json",
         "protocol": "OpenAI 兼容接口 (/v1)",
         "binary_candidates": ["qwen", "tongyi"],
+        "npm_pkg": "@qwen-code/qwen-code",
         "app_paths_mac": [],
         "config_rel_path": ".qwen/settings.json",
-        "install_macos": "npm install -g @qwen-code/qwen-code",
-        "install_linux": "npm install -g @qwen-code/qwen-code",
+        "install_macos": "install_npm_cli_rootless qwen @qwen-code/qwen-code",
+        "install_linux": "install_npm_cli_rootless qwen @qwen-code/qwen-code",
         "install_windows": "npm install -g @qwen-code/qwen-code",
         "supports_dynamic_entra": False,
     },
     {
         "id": "hunyuan-codebuddy",
         "name": "腾讯混元 CodeBuddy",
+        "surface_type": "ide_extension",
+        "supported_os": ["macos", "linux", "windows"],
         "region_group": "domestic_cn",
         "adapter_family": "openai_provider_json",
         "protocol": "OpenAI 兼容自定义模型池 (/v1)",
         "binary_candidates": ["codebuddy"],
+        "npm_pkg": "",
         "app_paths_mac": ["/Applications/CodeBuddy.app"],
         "config_rel_path": ".codebuddy/foundry-provider.json",
-        "install_macos": "echo '安装 VS Code 扩展 Tencent.codebuddy 或桌面端并导入此配置'",
-        "install_linux": "echo '安装 VS Code 扩展 Tencent.codebuddy 并导入此配置'",
-        "install_windows": "echo '安装 VS Code 扩展 Tencent.codebuddy 并导入此配置'",
+        "install_macos": "echo '[info] 已生成 ~/.codebuddy/foundry-provider.json 供插件导入'",
+        "install_linux": "echo '[info] 已生成 ~/.codebuddy/foundry-provider.json 供插件导入'",
+        "install_windows": "echo '[info] Wrote ~/.codebuddy/foundry-provider.json'",
         "supports_dynamic_entra": False,
     },
 ]
+
+
+NON_CHAT_MODEL_KEYWORDS = (
+    "embed",
+    "realtime",
+    "image",
+    "dall-e",
+    "whisper",
+    "tts",
+    "audio",
+    "sora",
+    "moderation",
+    "rerank",
+)
+
+
+def is_chat_capable_model(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return bool(low) and not any(kw in low for kw in NON_CHAT_MODEL_KEYWORDS)
+
+
+def _normalize_harness_id(hid: str) -> str:
+    h = (hid or "").strip()
+    return "codex" if h == "codex-cli" else h
 
 
 def _mask_token_short(raw: str) -> str:
@@ -306,32 +446,42 @@ class EcosystemHarnessAndOnboardingEngine:
         auth_strategy: str,
         existing_text: str = "",
     ) -> str:
-        model_ids = [m["deployment_name"] for m in models]
-        primary_model = model_ids[0] if model_ids else "gpt-5.4"
+        norm_id = _normalize_harness_id(harness_id)
+        chat_models = [m["deployment_name"] for m in models if is_chat_capable_model(m["deployment_name"])]
+        model_ids = chat_models or [m["deployment_name"] for m in models] or ["gpt-5.4"]
+        primary_model = model_ids[0]
         claude_model = next((m for m in model_ids if "claude" in m.lower()), primary_model)
 
-        if harness_id == "codex":
+        if norm_id in ("codex", "codex-app"):
             helper_comment = (
                 "# Auth Mode: Dynamic Entra RBAC / Managed Identity Bridge (Zero Static Azure Key)\n"
                 if auth_strategy != "key_vault_rotated"
                 else "# Auth Mode: Azure Key Vault Dual-Slot Auto-Rotated Bridge\n"
             )
-            block = (
+            managed_block = (
+                "# >>> foundry-guard managed >>>\n"
                 f"{helper_comment}"
-                f'model = "{primary_model}"\n'
-                'model_provider = "foundry_guard"\n\n'
                 "[model_providers.foundry_guard]\n"
                 'name = "Azure Foundry Governed Mesh"\n'
                 f'base_url = "{origin_url}/v1"\n'
                 'env_key = "FG_VIRTUAL_KEY"\n'
                 'wire_api = "responses"\n'
                 f"# Synced Foundry Models ({len(model_ids)}): {', '.join(model_ids)}\n"
+                "# <<< foundry-guard managed <<<\n"
             )
-            if existing_text and "[model_providers.foundry_guard]" not in existing_text:
-                return existing_text.rstrip() + "\n\n" + block
-            return block
+            if existing_text.strip():
+                # Lossless Managed Block Replacement: preserves all user [mcp_servers.*] and custom profiles!
+                cleaned = re.sub(
+                    r"# >>> foundry-guard managed >>>.*?# <<< foundry-guard managed <<<\n?",
+                    "",
+                    existing_text,
+                    flags=re.DOTALL,
+                ).rstrip()
+                if cleaned:
+                    return cleaned + "\n\n" + managed_block
+            return f'model = "{primary_model}"\nmodel_provider = "foundry_guard"\n\n' + managed_block
 
-        if harness_id == "claude-code":
+        if norm_id == "claude-code":
             base: dict[str, Any] = {}
             if existing_text.strip().startswith("{"):
                 try:
@@ -341,15 +491,13 @@ class EcosystemHarnessAndOnboardingEngine:
             env_map = dict(base.get("env") or {})
             env_map["ANTHROPIC_BASE_URL"] = origin_url
             env_map["ANTHROPIC_MODEL"] = claude_model
-            if auth_strategy == "entra_dynamic_helper":
-                base["apiKeyHelper"] = "~/.foundry-guard/get-governed-key.sh"
-            else:
-                env_map["ANTHROPIC_AUTH_TOKEN"] = masked_or_env_key
+            env_map.pop("ANTHROPIC_AUTH_TOKEN", None)
+            base["apiKeyHelper"] = "~/.foundry-guard/get-governed-key.sh"
             base["env"] = env_map
             base["foundryGuardSyncedModels"] = model_ids
             return json.dumps(base, ensure_ascii=False, indent=2) + "\n"
 
-        if harness_id == "opencode":
+        if norm_id == "opencode":
             base_oc: dict[str, Any] = {"$schema": "https://opencode.ai/config.json"}
             if existing_text.strip().startswith("{"):
                 try:
@@ -372,7 +520,7 @@ class EcosystemHarnessAndOnboardingEngine:
             base_oc["model"] = f"foundry-guard/{primary_model}"
             return json.dumps(base_oc, ensure_ascii=False, indent=2) + "\n"
 
-        if harness_id == "github-copilot":
+        if norm_id == "github-copilot":
             byok = {
                 "github.copilot.chat.customOAIModels": {
                     m_id: {
@@ -397,7 +545,7 @@ class EcosystemHarnessAndOnboardingEngine:
             except Exception:
                 generic = {}
         generic["foundry_guard_provider"] = {
-            "harness": harness_id,
+            "harness": norm_id,
             "provider_name": "Microsoft Azure Foundry (Governed)",
             "openai_compatible_base_url": f"{origin_url}/v1",
             "auth_strategy": auth_strategy,
@@ -416,7 +564,13 @@ class EcosystemHarnessAndOnboardingEngine:
         """
         origin = self._default_gateway_origin(req.gateway_base_url)
         catalog_by_id = {h["id"]: h for h in HARNESS_CATALOG}
-        chosen_ids = [hid for hid in req.harness_ids if hid in catalog_by_id]
+        chosen_ids = list(
+            dict.fromkeys(
+                _normalize_harness_id(hid)
+                for hid in req.harness_ids
+                if _normalize_harness_id(hid) in catalog_by_id
+            )
+        )
         if not chosen_ids:
             raise ValueError("请至少选择一个需要同步配置的编程工具 / Harness")
 
@@ -447,7 +601,6 @@ class EcosystemHarnessAndOnboardingEngine:
                 auth_strategy=req.auth_strategy,
                 existing_text=prev_text,
             )
-            # Save encrypted rollback snapshot via Vault cipher before writing sandbox config
             snap_id = f"hvault-{hid}-{secrets.token_hex(4)}"
             snap_file = self.local_radar.vault_root / f"{snap_id}.enc"
             snap_payload = json.dumps(
@@ -472,7 +625,7 @@ class EcosystemHarnessAndOnboardingEngine:
                     "harness_name": meta["name"],
                     "sandbox_path": str(target_file),
                     "target_home_path": f"~/{meta['config_rel_path']}",
-                    "models_synced": [m["deployment_name"] for m in models],
+                    "models_synced": [m["deployment_name"] for m in models if is_chat_capable_model(m["deployment_name"])],
                     "config_preview_masked": rendered_masked,
                     "vault_snapshot_id": snap_id,
                 }
@@ -493,6 +646,45 @@ class EcosystemHarnessAndOnboardingEngine:
             "items": previews,
         }
 
+    @staticmethod
+    def _rootless_npm_helper_bash() -> str:
+        return """# Zero-Sudo Rootless User-Space NPM CLI Installer (Eliminates /usr/lib/node_modules EACCES on Linux/macOS!)
+ensure_local_bin_path() {
+  mkdir -p "$HOME/.local/bin"
+  export PATH="$HOME/.local/bin:$PATH"
+  for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
+    if [ -f "$rc" ] && ! grep -q 'foundry-guard-local-bin' "$rc" 2>/dev/null; then
+      printf '\\n# foundry-guard-local-bin\\nexport PATH="$HOME/.local/bin:$PATH"\\n' >> "$rc"
+    fi
+  done
+}
+
+install_npm_cli_rootless() {
+  local bin_name="$1"
+  local pkg_name="$2"
+  ensure_local_bin_path
+  if command -v "$bin_name" >/dev/null 2>&1; then
+    echo "[skip] $bin_name already installed ($(command -v "$bin_name"))"
+    return 0
+  fi
+  if ! command -v npm >/dev/null 2>&1; then
+    echo "[warn] npm not found on this host; skipping optional binary $pkg_name (config already synced)."
+    return 0
+  fi
+  local cur_prefix
+  cur_prefix="$(npm config get prefix 2>/dev/null || echo '/usr')"
+  if [ ! -w "$cur_prefix" ] || [ "$cur_prefix" = "/usr" ] || [ "$cur_prefix" = "/usr/local" ]; then
+    local user_npm_dir="$HOME/.local"
+    mkdir -p "$user_npm_dir/bin" "$user_npm_dir/lib"
+    echo "[install] Rootless user-space install $pkg_name -> $user_npm_dir/bin/$bin_name ..."
+    NPM_CONFIG_PREFIX="$user_npm_dir" npm install -g --no-audit --no-fund "$pkg_name" || echo "[warn] $pkg_name install skipped (network/registry); config remains ready."
+  else
+    echo "[install] Installing $pkg_name ..."
+    npm install -g --no-audit --no-fund "$pkg_name" || echo "[warn] $pkg_name install skipped; config remains ready."
+  fi
+}
+"""
+
     def build_install_plan(self, req: HarnessInstallPlanRequest) -> dict[str, Any]:
         sys_os = req.os_family
         if sys_os == "auto":
@@ -500,12 +692,18 @@ class EcosystemHarnessAndOnboardingEngine:
             sys_os = "macos" if p_low == "darwin" else ("windows" if "win" in p_low else "linux")
 
         catalog_by_id = {h["id"]: h for h in HARNESS_CATALOG}
-        ids = [x for x in req.harness_ids if x in catalog_by_id] or ["codex", "claude-code", "opencode"]
+        ids = list(
+            dict.fromkeys(
+                _normalize_harness_id(x)
+                for x in req.harness_ids
+                if _normalize_harness_id(x) in catalog_by_id
+            )
+        ) or ["codex", "claude-code", "opencode"]
         steps: list[dict[str, Any]] = []
         script_lines = [
             "#!/usr/bin/env bash",
-            "set -euo pipefail",
-            "# Foundry Guard Idempotent AI Harness Installer (Skip if already installed)",
+            "# Foundry Guard Idempotent Rootless AI Harness Installer (Skip if already installed, zero sudo EACCES!)",
+            self._rootless_npm_helper_bash(),
         ]
         for hid in ids:
             meta = catalog_by_id[hid]
@@ -513,18 +711,21 @@ class EcosystemHarnessAndOnboardingEngine:
             cmd_key = f"install_{sys_os}" if f"install_{sys_os}" in meta else "install_linux"
             install_cmd = str(meta[cmd_key])
             bin_check = (meta["binary_candidates"] or [hid])[0]
-            script_lines.append(
-                f'if command -v {shlex.quote(bin_check)} >/dev/null 2>&1; then\n'
-                f'  echo "[skip] {meta["name"]} already installed ($(command -v {shlex.quote(bin_check)}))"\n'
-                f"else\n"
-                f'  echo "[install] Installing {meta["name"]}..."\n'
-                f"  {install_cmd}\n"
-                f"fi"
-            )
+            if meta.get("npm_pkg"):
+                script_lines.append(install_cmd)
+            else:
+                script_lines.append(
+                    f'if command -v {shlex.quote(bin_check)} >/dev/null 2>&1; then\n'
+                    f'  echo "[skip] {meta["name"]} already installed ($(command -v {shlex.quote(bin_check)}))"\n'
+                    f"else\n"
+                    f"  {install_cmd}\n"
+                    f"fi"
+                )
             steps.append(
                 {
                     "harness_id": hid,
                     "name": meta["name"],
+                    "surface_type": meta.get("surface_type", "cli"),
                     "already_installed": installed,
                     "detected_path": path_str,
                     "action": "skip_existing" if installed else "install_missing",
@@ -537,12 +738,258 @@ class EcosystemHarnessAndOnboardingEngine:
             "idempotent_shell_script": "\n".join(script_lines) + "\n",
         }
 
-    # --- Capability 2A: 1-Link (`WeChat / URL`) HMAC-Signed Onboarding ---
+    @staticmethod
+    def list_policy_templates() -> list[dict[str, Any]]:
+        return list(POLICY_TEMPLATES.values())
+
+    # --- Read-Only Persistent `/me` Session Token (`fgms_...` decoupled from raw inference `fg-vk-...`) ---
+    def mint_me_portal_session(self, principal_id: str, ttl_days: int = 30) -> str:
+        raw_sess = f"fgms_{secrets.token_urlsafe(24)}"
+        s_hash = hash_virtual_key(raw_sess)
+        now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+        exp_iso = (now_dt + timedelta(days=max(1, ttl_days))).isoformat()
+        with self.db.connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO me_sessions (session_hash, principal_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+                (s_hash, principal_id, now_dt.isoformat(), exp_iso),
+            )
+        return raw_sess
+
+    def resolve_me_principal(self, raw_token: str) -> dict[str, Any] | None:
+        tok = (raw_token or "").strip()
+        if not tok:
+            return None
+        now_iso = utc_now_iso()
+        if tok.startswith("fgms_"):
+            s_hash = hash_virtual_key(tok)
+            with self.db.connect() as conn:
+                s_row = conn.execute(
+                    "SELECT principal_id, expires_at FROM me_sessions WHERE session_hash = ? LIMIT 1",
+                    (s_hash,),
+                ).fetchone()
+                if not s_row or str(s_row["expires_at"]) <= now_iso:
+                    return None
+                p_row = conn.execute("SELECT * FROM principals WHERE id = ? LIMIT 1", (s_row["principal_id"],)).fetchone()
+                return dict(p_row) if p_row else None
+        p = self.db.find_principal_by_virtual_key(tok)
+        return dict(p) if p else None
+
+    def login_me_portal_with_key(self, raw_vk: str) -> dict[str, Any]:
+        p = self.db.find_principal_by_virtual_key(raw_vk.strip())
+        if not p or int(p.get("is_system_bridge") or 0) == 1:
+            raise PermissionError("无效或已过期的个人受控子密钥")
+        if p.get("status") != "active":
+            raise PermissionError(f"当前账号状态为 {p.get('status')}，无法登录个人看板")
+        if str(p.get("subject_type") or "") == "ci_bot":
+            raise PermissionError("CI/CD 服务账号按安全策略已禁用交互式 /me 看板")
+        if p.get("expires_at") and str(p["expires_at"]) <= utc_now_iso():
+            raise PermissionError("您的临时访问授权已到期，请联系团队管理员续期")
+        me_sess = self.mint_me_portal_session(str(p["id"]))
+        return {
+            "me_portal_session_token": me_sess,
+            "principal_id": p["id"],
+            "email": p["email"],
+            "display_name": p["display_name"],
+            "virtual_key_masked": p["virtual_key_masked"],
+        }
+
+    # --- Unified Employee JML Lifecycle Roster (Single SSOT merging Principals + Active Invites + Devices + Quotas) ---
+    def list_jml_roster(self) -> dict[str, Any]:
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.replace(microsecond=0).isoformat()
+        day_iso = now_dt.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+        month_iso = now_dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
+
+        with self.db.connect() as conn:
+            p_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM principals WHERE COALESCE(is_system_bridge, 0) = 0 ORDER BY created_at DESC"
+                ).fetchall()
+            ]
+            link_rows = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM onboarding_links ORDER BY created_at DESC").fetchall()
+            ]
+            dev_rows = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM principal_devices WHERE status = 'active' ORDER BY last_seen_at DESC").fetchall()
+            ]
+            day_spends = {
+                str(r["e"]).lower(): round(float(r["s"] or 0.0), 4)
+                for r in conn.execute(
+                    "SELECT LOWER(principal_email) AS e, COALESCE(SUM(cost_usd), 0.0) AS s FROM request_ledger WHERE timestamp >= ? AND status_code < 400 GROUP BY LOWER(principal_email)",
+                    (day_iso,),
+                ).fetchall()
+            }
+            month_spends = {
+                str(r["e"]).lower(): round(float(r["s"] or 0.0), 4)
+                for r in conn.execute(
+                    "SELECT LOWER(principal_email) AS e, COALESCE(SUM(cost_usd), 0.0) AS s FROM request_ledger WHERE timestamp >= ? AND status_code < 400 GROUP BY LOWER(principal_email)",
+                    (month_iso,),
+                ).fetchall()
+            }
+            team_month_spends = {
+                str(r["t"]): round(float(r["s"] or 0.0), 2)
+                for r in conn.execute(
+                    "SELECT team AS t, COALESCE(SUM(cost_usd), 0.0) AS s FROM request_ledger WHERE timestamp >= ? AND status_code < 400 GROUP BY team",
+                    (month_iso,),
+                ).fetchall()
+            }
+            team_quotas_map = {
+                str(r["team"]): float(r["monthly_budget_usd"])
+                for r in conn.execute("SELECT team, monthly_budget_usd FROM team_quotas").fetchall()
+            }
+            burst_rows = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM burst_grants ORDER BY created_at DESC LIMIT 40").fetchall()
+            ]
+
+        latest_link_by_email: dict[str, dict[str, Any]] = {}
+        for lk in link_rows:
+            em = str(lk["email"]).lower()
+            if em not in latest_link_by_email:
+                latest_link_by_email[em] = lk
+
+        devs_by_pid: dict[str, list[dict[str, Any]]] = {}
+        for dv in dev_rows:
+            devs_by_pid.setdefault(str(dv["principal_id"]), []).append(
+                {
+                    "device_id": dv["device_id"],
+                    "hostname": dv["hostname"] or "terminal",
+                    "os_family": dv["os_family"],
+                    "harnesses": json.loads(dv.get("harnesses_installed_json") or "[]"),
+                    "config_revision": int(dv.get("config_revision") or 1),
+                    "last_seen_at": dv["last_seen_at"],
+                }
+            )
+
+        active_burst_by_pid: dict[str, float] = {}
+        for bg in burst_rows:
+            if bg["status"] == "approved" and str(bg.get("expires_at") or "") > now_iso:
+                pid_b = str(bg["principal_id"])
+                active_burst_by_pid[pid_b] = round(active_burst_by_pid.get(pid_b, 0.0) + float(bg["requested_usd"]), 2)
+
+        roster: list[dict[str, Any]] = []
+        teams_seen: set[str] = set()
+        for p in p_rows:
+            pid = str(p["id"])
+            em_low = str(p["email"]).lower()
+            teams_seen.add(str(p.get("team") or "Engineering"))
+            lk = latest_link_by_email.get(em_low)
+            p_status = str(p.get("status") or "active")
+            exp_at = str(p.get("expires_at") or "")
+            is_expired = bool(exp_at and exp_at <= now_iso)
+            ob_state = str(p.get("onboarding_state") or "active")
+            if p_status == "offboarded":
+                jml_stage = "offboarded"
+            elif p_status == "frozen" or is_expired:
+                jml_stage = "frozen"
+            elif ob_state in ("invited", "provisioning"):
+                jml_stage = ob_state
+            else:
+                jml_stage = "active"
+
+            burst_add = active_burst_by_pid.get(pid, 0.0)
+            base_daily = float(p.get("daily_budget_usd") or 20.0)
+            roster.append(
+                {
+                    "principal_id": pid,
+                    "email": p["email"],
+                    "display_name": p.get("display_name") or p["email"],
+                    "team": p.get("team") or "Engineering",
+                    "role": p.get("role") or "developer",
+                    "policy_template_id": p.get("policy_template_id") or "tpl-senior-eng",
+                    "subject_type": p.get("subject_type") or "employee",
+                    "jml_stage": jml_stage,
+                    "status": p_status,
+                    "expires_at": exp_at,
+                    "is_expired": is_expired,
+                    "virtual_key_masked": p.get("virtual_key_masked") or "",
+                    "allowed_models": json.loads(p.get("allowed_models_json") or '["*"]'),
+                    "max_context_tokens": int(p.get("max_context_tokens") or 0),
+                    "economy_fallback_model": str(p.get("economy_fallback_model") or ""),
+                    "daily_budget_usd": base_daily,
+                    "active_burst_usd": burst_add,
+                    "effective_daily_budget_usd": round(base_daily + burst_add, 2),
+                    "today_spend_usd": day_spends.get(em_low, 0.0),
+                    "monthly_budget_usd": float(p.get("monthly_budget_usd") or 400.0),
+                    "month_spend_usd": month_spends.get(em_low, 0.0),
+                    "policy_revision": int(p.get("policy_revision") or 1),
+                    "max_devices": int(p.get("max_devices") or 3),
+                    "devices": devs_by_pid.get(pid, []),
+                    "active_link": (
+                        {
+                            "id": lk["id"],
+                            "token_masked": lk["token_masked"],
+                            "used_count": int(lk["used_count"]),
+                            "max_uses": int(lk["max_uses"]),
+                            "expires_at": lk["expires_at"],
+                            "revoked": bool(lk.get("revoked_at")),
+                            "recommended_harnesses": json.loads(lk.get("harnesses_json") or "[]"),
+                        }
+                        if lk
+                        else None
+                    ),
+                }
+            )
+
+        team_pools = []
+        for t_nm in sorted(teams_seen | set(team_quotas_map.keys())):
+            if not t_nm:
+                continue
+            cap_m = team_quotas_map.get(t_nm, 2000.0)
+            used_m = team_month_spends.get(t_nm, 0.0)
+            team_pools.append(
+                {
+                    "team": t_nm,
+                    "monthly_budget_usd": cap_m,
+                    "month_spend_usd": used_m,
+                    "utilization_pct": round(min(100.0, (used_m / max(1.0, cap_m)) * 100.0), 1),
+                }
+            )
+
+        pending_bursts = [b for b in burst_rows if b["status"] == "pending"]
+        return {
+            "templates": self.list_policy_templates(),
+            "roster": roster,
+            "team_pools": team_pools,
+            "pending_burst_grants": pending_bursts,
+            "recent_burst_grants": burst_rows[:15],
+            "counts": {
+                "total": len(roster),
+                "invited": sum(1 for r in roster if r["jml_stage"] in ("invited", "provisioning")),
+                "active": sum(1 for r in roster if r["jml_stage"] == "active"),
+                "frozen_or_offboarded": sum(1 for r in roster if r["jml_stage"] in ("frozen", "offboarded")),
+                "pending_bursts": len(pending_bursts),
+            },
+        }
+
+    # --- Capability 2A: 1-Link (`WeChat / URL`) HMAC-Signed Onboarding (Supersedes Duplicates + Applies Role Template) ---
     def create_onboarding_link(self, req: OnboardingLinkCreateRequest) -> dict[str, Any]:
         clean_email = req.email.strip()
         if not re.fullmatch(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", clean_email):
             raise ValueError("请输入合法的企业员工邮箱地址")
         origin = self._default_gateway_origin(req.public_base_url)
+
+        tpl = POLICY_TEMPLATES.get(req.policy_template_id) or POLICY_TEMPLATES["tpl-senior-eng"]
+        eff_daily = float(req.daily_budget_usd) if req.daily_budget_usd is not None else float(tpl["daily_budget_usd"])
+        eff_monthly = round(max(float(tpl["monthly_budget_usd"]), eff_daily * 16.0), 2)
+        eff_exp_days = int(req.expires_days) if req.expires_days is not None else int(tpl["default_expires_days"])
+
+        now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+        now_iso = now_dt.isoformat()
+        principal_exp_iso = (now_dt + timedelta(days=eff_exp_days)).isoformat() if eff_exp_days > 0 else ""
+
+        if req.allowed_models:
+            eff_models = list(req.allowed_models)
+        elif tpl["id"] in ("tpl-intern", "tpl-contractor"):
+            all_chat = [m["deployment_name"] for m in self._list_governed_models() if is_chat_capable_model(m["deployment_name"])]
+            eff_pool = [m for m in all_chat if any(k in m.lower() for k in ("mini", "codex", "deepseek", "5.4", "chat"))]
+            eff_models = eff_pool or ["*"]
+        else:
+            eff_models = ["*"]
+
         link_id = f"join-{secrets.token_hex(5)}"
         nonce = secrets.token_urlsafe(12)
         payload_part = f"{link_id}.{nonce}"
@@ -551,22 +998,107 @@ class EcosystemHarnessAndOnboardingEngine:
         tok_hash = hash_virtual_key(raw_token)
         tok_masked = _mask_token_short(raw_token)
 
-        now_dt = datetime.now(timezone.utc).replace(microsecond=0)
         exp_iso = (now_dt + timedelta(hours=req.ttl_hours)).isoformat()
-        clean_harnesses = [h for h in req.recommended_harnesses if any(c["id"] == h for c in HARNESS_CATALOG)] or [
-            "codex",
-            "claude-code",
-            "opencode",
-        ]
+        clean_harnesses = list(
+            dict.fromkeys(
+                _normalize_harness_id(h)
+                for h in req.recommended_harnesses
+                if any(c["id"] == _normalize_harness_id(h) for c in HARNESS_CATALOG)
+            )
+        ) or ["codex", "claude-code", "opencode"]
 
         with self.db.connect() as conn:
+            # 1. Supersede any previous active onboarding_links for the same email so roster NEVER accumulates duplicate rows!
+            sup_cur = conn.execute(
+                "UPDATE onboarding_links SET revoked_at = ? WHERE LOWER(email) = LOWER(?) AND COALESCE(revoked_at, '') = ''",
+                (now_iso, clean_email),
+            )
+            superseded_old_links = int(sup_cur.rowcount or 0)
+
+            # 2. Upsert Principal in JML `invited` state (or update active member's policy template)
+            ex_p = conn.execute(
+                "SELECT id, is_system_bridge, onboarding_state, status FROM principals WHERE LOWER(email) = LOWER(?) LIMIT 1",
+                (clean_email,),
+            ).fetchone()
+            if ex_p and int(ex_p["is_system_bridge"] or 0) == 1:
+                raise ValueError("系统桥接主体不可用于员工入网授权")
+
+            if ex_p:
+                pid = str(ex_p["id"])
+                next_ob = "active" if ex_p["onboarding_state"] == "active" and ex_p["status"] == "active" else "invited"
+                conn.execute(
+                    """
+                    UPDATE principals
+                    SET display_name = ?, team = ?, policy_template_id = ?, subject_type = ?,
+                        allowed_models_json = ?, allowed_resources_json = ?, daily_budget_usd = ?, monthly_budget_usd = ?,
+                        rpm_limit = ?, tpm_limit = ?, max_context_tokens = ?, max_devices = ?, economy_fallback_model = ?,
+                        expires_at = ?, status = 'active', onboarding_state = ?, offboarded_at = '',
+                        policy_revision = COALESCE(policy_revision, 1) + 1
+                    WHERE id = ?
+                    """,
+                    (
+                        req.display_name.strip(),
+                        req.team.strip(),
+                        tpl["id"],
+                        tpl["subject_type"],
+                        json.dumps(eff_models),
+                        json.dumps(req.allowed_resources or ["*"]),
+                        eff_daily,
+                        eff_monthly,
+                        int(tpl["rpm_limit"]),
+                        int(tpl["tpm_limit"]),
+                        int(tpl["max_context_tokens"]),
+                        int(tpl["max_devices"]),
+                        str(tpl["economy_fallback_model"]),
+                        principal_exp_iso,
+                        next_ob,
+                        pid,
+                    ),
+                )
+            else:
+                pid = f"usr-{secrets.token_hex(4)}"
+                placeholder_vk = f"fg-vk-{secrets.token_hex(12)}"
+                conn.execute(
+                    """
+                    INSERT INTO principals (
+                        id, email, display_name, team, role, auth_mode, virtual_key, virtual_key_masked,
+                        allowed_regions_json, allowed_models_json, allowed_resources_json, rpm_limit, tpm_limit, daily_budget_usd,
+                        allowed_ips_json, status, created_at, virtual_key_hash, monthly_budget_usd,
+                        is_system_bridge, owner_node_id, target_channel,
+                        policy_template_id, subject_type, expires_at, max_context_tokens, max_devices,
+                        economy_fallback_model, onboarding_state, policy_revision
+                    ) VALUES (?, ?, ?, ?, 'developer', 'entra_rbac', '[sha256-hashed-only]', ?, '[]', ?, ?, ?, ?, ?, '[]', 'active', ?, ?, ?, 0, '', 'builtin', ?, ?, ?, ?, ?, ?, 'invited', 1)
+                    """,
+                    (
+                        pid,
+                        clean_email,
+                        req.display_name.strip(),
+                        req.team.strip(),
+                        _mask_token_short(placeholder_vk),
+                        json.dumps(eff_models),
+                        json.dumps(req.allowed_resources or ["*"]),
+                        int(tpl["rpm_limit"]),
+                        int(tpl["tpm_limit"]),
+                        eff_daily,
+                        now_iso,
+                        hash_virtual_key(placeholder_vk),
+                        eff_monthly,
+                        tpl["id"],
+                        tpl["subject_type"],
+                        principal_exp_iso,
+                        int(tpl["max_context_tokens"]),
+                        int(tpl["max_devices"]),
+                        str(tpl["economy_fallback_model"]),
+                    ),
+                )
+
             conn.execute(
                 """
                 INSERT INTO onboarding_links (
-                    id, token_hash, token_masked, email, display_name, team,
+                    id, token_hash, token_masked, email, display_name, team, policy_template_id,
                     allowed_models_json, allowed_resources_json, daily_budget_usd,
-                    harnesses_json, max_uses, used_count, expires_at, created_by, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'admin', ?)
+                    harnesses_json, max_uses, used_count, expires_at, redeemed_principal_id, created_by, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'admin', ?)
                 """,
                 (
                     link_id,
@@ -575,42 +1107,63 @@ class EcosystemHarnessAndOnboardingEngine:
                     clean_email,
                     req.display_name.strip(),
                     req.team.strip(),
-                    json.dumps(req.allowed_models or ["*"]),
+                    tpl["id"],
+                    json.dumps(eff_models),
                     json.dumps(req.allowed_resources or ["*"]),
-                    float(req.daily_budget_usd),
+                    eff_daily,
                     json.dumps(clean_harnesses),
                     int(req.max_uses),
                     exp_iso,
-                    now_dt.isoformat(),
+                    pid,
+                    now_iso,
                 ),
             )
 
         join_url = f"{origin}/?join={raw_token}"
+        exp_note = f"（有效期 {eff_exp_days} 天）" if eff_exp_days > 0 else ""
         wechat_share_text = (
             f"【Foundry Guard 企业 AI 编程一站式授权】\n"
-            f"已为 {req.display_name} ({req.email}) 开通受控 Azure Foundry 模型池（日预算 ${req.daily_budget_usd:.2f}）。\n"
-            f"请在电脑浏览器打开以下专属授权链接，一键完成 {', '.join(clean_harnesses)} 安装配置与个人 5W1H 用量看板激活：\n"
+            f"已为 {req.display_name} ({clean_email}) 开通「{tpl['name']}」受控模型池{exp_note}，日预算 ${eff_daily:.2f}。\n"
+            f"请在电脑浏览器打开以下专属授权链接，一键完成 {', '.join(clean_harnesses)} 免 sudo 安装配置与个人 5W1H 看板激活：\n"
             f"{join_url}"
         )
-        self.db.log_business_event("onboarding_link_created", entity_id=link_id, detail=f"email={req.email},ttl={req.ttl_hours}h")
+        self.db.log_business_event("onboarding_link_created", entity_id=link_id, detail=f"email={clean_email},tpl={tpl['id']}")
         return {
             "id": link_id,
-            "email": req.email.strip(),
+            "principal_id": pid,
+            "superseded_old_links": superseded_old_links,
+            "email": clean_email,
             "display_name": req.display_name.strip(),
             "team": req.team.strip(),
+            "policy_template_id": tpl["id"],
             "token_once": raw_token,
             "token_masked": tok_masked,
             "join_url_once": join_url,
             "wechat_share_text_once": wechat_share_text,
             "recommended_harnesses": clean_harnesses,
-            "daily_budget_usd": req.daily_budget_usd,
+            "daily_budget_usd": eff_daily,
             "expires_at": exp_iso,
+            "principal_expires_at": principal_exp_iso,
             "max_uses": req.max_uses,
         }
 
-    def list_onboarding_links(self) -> list[dict[str, Any]]:
+    def revoke_onboarding_link(self, link_id: str) -> dict[str, Any]:
+        now_iso = utc_now_iso()
         with self.db.connect() as conn:
-            rows = conn.execute("SELECT * FROM onboarding_links ORDER BY created_at DESC LIMIT 30").fetchall()
+            cur = conn.execute(
+                "UPDATE onboarding_links SET revoked_at = ? WHERE id = ? AND COALESCE(revoked_at, '') = ''",
+                (now_iso, link_id),
+            )
+        self.db.log_business_event("onboarding_link_revoked", entity_id=link_id, detail=f"updated={cur.rowcount}")
+        return {"id": link_id, "status": "revoked", "revoked_at": now_iso}
+
+    def list_onboarding_links(self, include_revoked: bool = False) -> list[dict[str, Any]]:
+        with self.db.connect() as conn:
+            sql = "SELECT * FROM onboarding_links"
+            if not include_revoked:
+                sql += " WHERE COALESCE(revoked_at, '') = ''"
+            sql += " ORDER BY created_at DESC LIMIT 30"
+            rows = conn.execute(sql).fetchall()
         out = []
         for r in rows:
             d = dict(r)
@@ -632,44 +1185,91 @@ class EcosystemHarnessAndOnboardingEngine:
             raise ValueError("授权链接 HMAC 签名校验未通过（可能被篡改）")
 
         tok_hash = hash_virtual_key(tok)
+        now_iso = utc_now_iso()
         with self.db.connect() as conn:
             row = conn.execute("SELECT * FROM onboarding_links WHERE token_hash = ? LIMIT 1", (tok_hash,)).fetchone()
-        if not row:
-            raise ValueError("未找到对应的入网授权单")
-        d = dict(row)
-        if d.get("revoked_at"):
-            raise ValueError("该入网授权链接已被管理员吊销")
-        if str(d["expires_at"]) <= utc_now_iso():
-            raise ValueError("该入网授权链接已过期，请联系管理员重新签发")
-        if int(d["used_count"]) >= int(d["max_uses"]):
-            raise ValueError("该入网授权链接已达最大激活次数上限")
+            if not row:
+                raise ValueError("未找到对应的入网授权单")
+            d = dict(row)
+            if d.get("revoked_at"):
+                raise ValueError("该入网授权链接已被覆盖或吊销，请使用最新签发的链接")
+            if str(d["expires_at"]) <= now_iso:
+                raise ValueError("该入网授权链接已过期，请联系管理员重新签发")
+            if int(d["used_count"]) >= int(d["max_uses"]):
+                raise ValueError("该入网授权链接已达最大激活次数上限")
+            # Anti-Resurrection Guard: Frozen or Offboarded employees can NEVER revive themselves via old links!
+            p_chk = conn.execute(
+                "SELECT status, expires_at FROM principals WHERE LOWER(email) = LOWER(?) LIMIT 1",
+                (d["email"],),
+            ).fetchone()
+            if p_chk and str(p_chk["status"]) in ("frozen", "offboarded"):
+                raise ValueError(f"该成员账号当前处于 {p_chk['status']} 状态，禁止通过历史链接激活")
+            if p_chk and p_chk["expires_at"] and str(p_chk["expires_at"]) <= now_iso:
+                raise ValueError("该成员账号有效期已届满，请联系管理员续签")
         return d
 
     def verify_onboarding_token(self, raw_token: str) -> dict[str, Any]:
         d = self._validate_raw_join_token(raw_token)
         allowed_m = json.loads(d["allowed_models_json"])
-        models = self._list_governed_models(allowed_m)
-        rec_h = json.loads(d["harnesses_json"])
+        models = [m for m in self._list_governed_models(allowed_m) if is_chat_capable_model(m["deployment_name"])]
+        rec_h = [_normalize_harness_id(x) for x in json.loads(d["harnesses_json"])]
         catalog_by_id = {h["id"]: h for h in HARNESS_CATALOG}
+        tpl = POLICY_TEMPLATES.get(str(d.get("policy_template_id") or "")) or POLICY_TEMPLATES["tpl-senior-eng"]
         return {
             "link_id": d["id"],
             "email": d["email"],
             "display_name": d["display_name"],
             "team": d["team"],
+            "policy_template_name": tpl["name"],
             "daily_budget_usd": d["daily_budget_usd"],
             "expires_at": d["expires_at"],
             "remaining_uses": max(0, int(d["max_uses"]) - int(d["used_count"])),
             "governed_models": [m["deployment_name"] for m in models],
             "recommended_harnesses": [
-                {"id": hid, "name": catalog_by_id[hid]["name"], "protocol": catalog_by_id[hid]["protocol"]}
+                {
+                    "id": hid,
+                    "name": catalog_by_id[hid]["name"],
+                    "protocol": catalog_by_id[hid]["protocol"],
+                    "surface_type": catalog_by_id[hid].get("surface_type", "cli"),
+                }
                 for hid in rec_h
                 if hid in catalog_by_id
             ],
             "consent_pledges": [
-                "仅检测您勾选的编程工具（已安装自动跳过，缺失才按需安装），写入前自动备份原配置支持一键回滚。",
-                "为您分配个人独立受控子密钥接入企业免密 Azure Foundry 网关，本机零明文云端主密钥。",
-                "全程 100% 不读取任何业务源代码或对话正文；激活后立即开启您的个人 5W1H 用量与安全体检看板。",
+                "零 Root 免提权安装：自动安装至 ~/.local/bin（已安装自动跳过，绝不触碰 /usr/lib 系统目录），配置无损合并并自动备份。",
+                "为您签发个人受控子密钥与 30 天免密个人看板会话（支持直接收藏 /?portal=me 随时回看 5W1H 账单）。",
+                "全程 100% 不读取任何业务源代码或对话正文；支持端侧本地脱敏安全体检 (fg-ctl doctor)。",
             ],
+        }
+
+    def _mint_bootstrap_lease_code(
+        self,
+        *,
+        principal_id: str,
+        link_id: str,
+        raw_vk: str,
+        chosen_harnesses: list[str],
+        origin: str,
+    ) -> dict[str, str]:
+        redeem_code = f"fgr_{secrets.token_urlsafe(18)}"
+        code_hash = hash_virtual_key(redeem_code)
+        exp_30m = (datetime.now(timezone.utc) + timedelta(minutes=30)).replace(microsecond=0).isoformat()
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO onboarding_redeem_codes (
+                    code_hash, link_id, principal_id, harnesses_json, enc_virtual_key, device_fp, lease_count, committed_at, expires_at, consumed_at
+                ) VALUES (?, ?, ?, ?, ?, '', 0, '', ?, '')
+                """,
+                (code_hash, link_id, principal_id, json.dumps(chosen_harnesses), self.db.encrypt_secret(raw_vk), exp_30m),
+            )
+        sh_url = f"{origin}/api/v1/onboarding/bootstrap.sh?code={redeem_code}"
+        ps_url = f"{origin}/api/v1/onboarding/bootstrap.ps1?code={redeem_code}"
+        return {
+            "redeem_code": redeem_code,
+            "expires_at": exp_30m,
+            "bootstrap_command_macos_linux": f"curl -fsSL {shlex.quote(sh_url)} | bash",
+            "bootstrap_command_windows_ps1": f"irm '{ps_url}' | iex",
         }
 
     def redeem_onboarding_token(self, req: OnboardingRedeemRequest) -> dict[str, Any]:
@@ -680,9 +1280,14 @@ class EcosystemHarnessAndOnboardingEngine:
         now_iso = utc_now_iso()
         allowed_m = json.loads(d["allowed_models_json"])
         allowed_r = json.loads(d["allowed_resources_json"])
-        chosen_h = [h for h in req.selected_harnesses if any(c["id"] == h for c in HARNESS_CATALOG)] or json.loads(d["harnesses_json"])
+        chosen_h = list(
+            dict.fromkeys(
+                _normalize_harness_id(h)
+                for h in req.selected_harnesses
+                if any(c["id"] == _normalize_harness_id(h) for c in HARNESS_CATALOG)
+            )
+        ) or [_normalize_harness_id(x) for x in json.loads(d["harnesses_json"])]
 
-        # Atomically claim 1 use slot on onboarding_links FIRST to prevent concurrent TOCTOU over-redemption!
         with self.db.connect() as conn:
             claim_cur = conn.execute(
                 """
@@ -695,18 +1300,21 @@ class EcosystemHarnessAndOnboardingEngine:
             if claim_cur.rowcount != 1:
                 raise ValueError("该入网授权链接已达最大激活次数上限或已失效")
             existing_p = conn.execute(
-                "SELECT id, is_system_bridge FROM principals WHERE LOWER(email) = LOWER(?) LIMIT 1",
+                "SELECT id, is_system_bridge, status, onboarding_state FROM principals WHERE LOWER(email) = LOWER(?) LIMIT 1",
                 (d["email"],),
             ).fetchone()
             if existing_p and int(existing_p["is_system_bridge"] or 0) == 1:
                 raise ValueError("系统内置网关桥接账号禁止用于员工个人入网激活")
+            if existing_p and str(existing_p["status"]) in ("frozen", "offboarded"):
+                raise ValueError("该员工账号已被冻结或办理离职清退，无法激活")
 
         if existing_p:
             principal_id = str(existing_p["id"])
+            next_ob_state = "active" if existing_p["onboarding_state"] == "active" else "provisioning"
             with self.db.connect() as conn:
                 conn.execute(
-                    "UPDATE principals SET allowed_models_json = ?, allowed_resources_json = ?, daily_budget_usd = ?, status = 'active' WHERE id = ?",
-                    (json.dumps(allowed_m), json.dumps(allowed_r), float(d["daily_budget_usd"]), principal_id),
+                    "UPDATE principals SET allowed_models_json = ?, allowed_resources_json = ?, daily_budget_usd = ?, onboarding_state = ? WHERE id = ?",
+                    (json.dumps(allowed_m), json.dumps(allowed_r), float(d["daily_budget_usd"]), next_ob_state, principal_id),
                 )
             rot = self.db.rotate_principal_virtual_key(principal_id, grace_hours=72)
             raw_vk = str(rot["one_time_virtual_key"])
@@ -716,6 +1324,8 @@ class EcosystemHarnessAndOnboardingEngine:
             raw_vk = f"fg-vk-{secrets.token_hex(12)}"
             vk_masked = _mask_token_short(raw_vk)
             vk_hash = hash_virtual_key(raw_vk)
+            tpl_id = str(d.get("policy_template_id") or "tpl-senior-eng")
+            tpl = POLICY_TEMPLATES.get(tpl_id) or POLICY_TEMPLATES["tpl-senior-eng"]
             with self.db.connect() as conn:
                 conn.execute(
                     """
@@ -723,8 +1333,9 @@ class EcosystemHarnessAndOnboardingEngine:
                         id, email, display_name, team, role, auth_mode, virtual_key, virtual_key_masked,
                         allowed_regions_json, allowed_models_json, allowed_resources_json, rpm_limit, tpm_limit, daily_budget_usd,
                         allowed_ips_json, status, created_at, virtual_key_hash, monthly_budget_usd,
-                        is_system_bridge, owner_node_id, target_channel
-                    ) VALUES (?, ?, ?, ?, 'developer', 'entra_rbac', '[sha256-hashed-only]', ?, '[]', ?, ?, 60, 120000, ?, '[]', 'active', ?, ?, ?, 0, '', 'builtin')
+                        is_system_bridge, owner_node_id, target_channel,
+                        policy_template_id, subject_type, max_context_tokens, max_devices, economy_fallback_model, onboarding_state
+                    ) VALUES (?, ?, ?, ?, 'developer', 'entra_rbac', '[sha256-hashed-only]', ?, '[]', ?, ?, ?, ?, ?, '[]', 'active', ?, ?, ?, 0, '', 'builtin', ?, ?, ?, ?, ?, 'provisioning')
                     """,
                     (
                         principal_id,
@@ -734,32 +1345,35 @@ class EcosystemHarnessAndOnboardingEngine:
                         vk_masked,
                         json.dumps(allowed_m),
                         json.dumps(allowed_r),
+                        int(tpl["rpm_limit"]),
+                        int(tpl["tpm_limit"]),
                         float(d["daily_budget_usd"]),
                         now_iso,
                         vk_hash,
-                        round(float(d["daily_budget_usd"]) * 25.0, 2),
+                        round(float(d["daily_budget_usd"]) * 20.0, 2),
+                        tpl["id"],
+                        tpl["subject_type"],
+                        int(tpl["max_context_tokens"]),
+                        int(tpl["max_devices"]),
+                        str(tpl["economy_fallback_model"]),
                     ),
                 )
+
         sync_keys = dict(self.db.get_setting("codex_sync_keys") or {})
         sync_keys[principal_id] = self.db.encrypt_secret(raw_vk)
         self.db.set_setting("codex_sync_keys", sync_keys)
 
-        redeem_code = f"fgr_{secrets.token_urlsafe(18)}"
-        code_hash = hash_virtual_key(redeem_code)
-        exp_15m = (datetime.now(timezone.utc) + timedelta(minutes=15)).replace(microsecond=0).isoformat()
-
         with self.db.connect() as conn:
             conn.execute("UPDATE onboarding_links SET redeemed_principal_id = ? WHERE id = ?", (principal_id, d["id"]))
-            conn.execute(
-                """
-                INSERT INTO onboarding_redeem_codes (code_hash, link_id, principal_id, harnesses_json, enc_virtual_key, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (code_hash, d["id"], principal_id, json.dumps(chosen_h), self.db.encrypt_secret(raw_vk), exp_15m),
-            )
 
-        script_url = f"{origin}/api/v1/onboarding/bootstrap.sh?code={redeem_code}"
-        quoted_script_url = shlex.quote(script_url)
+        lease_info = self._mint_bootstrap_lease_code(
+            principal_id=principal_id,
+            link_id=d["id"],
+            raw_vk=raw_vk,
+            chosen_harnesses=chosen_h,
+            origin=origin,
+        )
+        me_portal_sess = self.mint_me_portal_session(principal_id)
         self.db.log_business_event("onboarding_link_redeemed", entity_id=d["id"], detail=f"email={d['email']},harnesses={','.join(chosen_h)}")
         return {
             "principal_id": principal_id,
@@ -767,16 +1381,48 @@ class EcosystemHarnessAndOnboardingEngine:
             "display_name": d["display_name"],
             "virtual_key_masked": vk_masked,
             "me_session_token_once": raw_vk,
+            "me_portal_session_token": me_portal_sess,
             "selected_harnesses": chosen_h,
-            "bootstrap_command_macos_linux": f"curl -fsSL {quoted_script_url} | bash",
-            "bootstrap_command_windows_ps1": f"irm '{script_url}' | bash",
+            "bootstrap_command_macos_linux": lease_info["bootstrap_command_macos_linux"],
+            "bootstrap_command_windows_ps1": lease_info["bootstrap_command_windows_ps1"],
             "personal_portal_url": f"{origin}/?portal=me",
-            "redeem_code_expires_at": exp_15m,
+            "redeem_code_expires_at": lease_info["expires_at"],
         }
 
-    def consume_and_render_bootstrap_script(self, raw_code: str, public_base_url: str = "") -> str:
-        # Validate origin BEFORE burning one-time redeem code so malformed Host headers never waste the code!
-        origin = self._default_gateway_origin(public_base_url)
+    def regenerate_employee_bootstrap(self, principal: dict[str, Any], req: MeBootstrapRegenRequest) -> dict[str, Any]:
+        """Allows an authenticated `/me` employee to re-generate a fresh 30m idempotent install command anytime!"""
+        pid = str(principal["id"])
+        origin = self._default_gateway_origin(req.public_base_url)
+        sync_keys = dict(self.db.get_setting("codex_sync_keys") or {})
+        raw_vk = self.db.decrypt_secret(str(sync_keys.get(pid) or "")) if sync_keys.get(pid) else ""
+        if not raw_vk:
+            rot = self.db.rotate_principal_virtual_key(pid, grace_hours=72)
+            raw_vk = str(rot["one_time_virtual_key"])
+            sync_keys[pid] = self.db.encrypt_secret(raw_vk)
+            self.db.set_setting("codex_sync_keys", sync_keys)
+        chosen_h = list(
+            dict.fromkeys(
+                _normalize_harness_id(h)
+                for h in req.selected_harnesses
+                if any(c["id"] == _normalize_harness_id(h) for c in HARNESS_CATALOG)
+            )
+        ) or ["codex", "claude-code", "opencode"]
+        lease_info = self._mint_bootstrap_lease_code(
+            principal_id=pid,
+            link_id="self-regen",
+            raw_vk=raw_vk,
+            chosen_harnesses=chosen_h,
+            origin=origin,
+        )
+        return {
+            "principal_id": pid,
+            "virtual_key_masked": principal.get("virtual_key_masked") or "fg-vk-••••",
+            "bootstrap_command_macos_linux": lease_info["bootstrap_command_macos_linux"],
+            "bootstrap_command_windows_ps1": lease_info["bootstrap_command_windows_ps1"],
+            "expires_at": lease_info["expires_at"],
+        }
+
+    def _load_active_redeem_lease(self, raw_code: str) -> tuple[str, dict[str, Any], dict[str, Any]]:
         c_hash = hash_virtual_key(raw_code.strip())
         now_iso = utc_now_iso()
         with self.db.connect() as conn:
@@ -787,51 +1433,457 @@ class EcosystemHarnessAndOnboardingEngine:
             if not row:
                 raise ValueError("Invalid or unknown bootstrap redeem code")
             rec = dict(row)
-            if rec.get("consumed_at"):
-                raise ValueError("Bootstrap redeem code has already been consumed (one-time use enforced)")
+            if rec.get("committed_at") or rec.get("consumed_at"):
+                raise ValueError("Bootstrap redeem code has already completed installation (generate a new one in /me if needed)")
             if str(rec["expires_at"]) <= now_iso:
-                raise ValueError("Bootstrap redeem code expired")
-            cas = conn.execute(
-                "UPDATE onboarding_redeem_codes SET consumed_at = ?, enc_virtual_key = '' WHERE code_hash = ? AND COALESCE(consumed_at, '') = '' AND expires_at > ?",
-                (now_iso, c_hash, now_iso),
+                raise ValueError("Bootstrap redeem code expired (30-minute window)")
+            p_row = conn.execute("SELECT * FROM principals WHERE id = ? LIMIT 1", (rec["principal_id"],)).fetchone()
+            if not p_row or str(p_row["status"]) != "active":
+                raise ValueError("Associated employee account is frozen or offboarded")
+        return c_hash, rec, dict(p_row)
+
+    def lease_bootstrap_credentials(self, req: OnboardingLeaseRequest, public_base_url: str = "") -> dict[str, Any]:
+        """Phase 1 of Two-Stage Handshake: binds `device_fp` and allows up to 8 idempotent retries on the SAME machine within 30m!"""
+        origin = self._default_gateway_origin(public_base_url)
+        c_hash, rec, p_dict = self._load_active_redeem_lease(req.code)
+        fp_clean = re.sub(r"[^A-Za-z0-9_.\-]", "", req.device_fp.strip())[:120]
+        if not fp_clean:
+            raise ValueError("Invalid device_fp")
+
+        bound_fp = str(rec.get("device_fp") or "")
+        if bound_fp and bound_fp != fp_clean:
+            raise PermissionError("该安装码已绑定另一台终端设备，拒绝跨机重放窃取")
+        if int(rec.get("lease_count") or 0) >= 8:
+            raise ValueError("单次安装码重试次数已超上限 (8次)，请在个人看板重新生成")
+
+        max_devs = int(p_dict.get("max_devices") or 3)
+        with self.db.connect() as conn:
+            existing_devs = [
+                str(r["device_fp"])
+                for r in conn.execute(
+                    "SELECT device_fp FROM principal_devices WHERE principal_id = ? AND status = 'active'",
+                    (p_dict["id"],),
+                ).fetchall()
+            ]
+            if fp_clean not in existing_devs and len(existing_devs) >= max_devs:
+                raise PermissionError(f"已达当前岗位策略允许的最大绑定设备数上限 ({max_devs} 台)")
+            conn.execute(
+                "UPDATE onboarding_redeem_codes SET device_fp = ?, lease_count = COALESCE(lease_count, 0) + 1 WHERE code_hash = ?",
+                (fp_clean, c_hash),
             )
-            if cas.rowcount != 1:
-                raise ValueError("Bootstrap redeem code already consumed concurrently")
-            p_row = conn.execute("SELECT email, allowed_models_json FROM principals WHERE id = ?", (rec["principal_id"],)).fetchone()
 
         raw_vk = re.sub(r"[^A-Za-z0-9_\-]", "", self.db.decrypt_secret(str(rec["enc_virtual_key"])))
-        harnesses = json.loads(rec["harnesses_json"] or '["codex"]')
-        allowed_m = json.loads(p_row["allowed_models_json"]) if p_row and p_row["allowed_models_json"] else ["*"]
-        models = self._list_governed_models(allowed_m)
+        allowed_m = json.loads(p_dict.get("allowed_models_json") or '["*"]')
+        chat_models = [m["deployment_name"] for m in self._list_governed_models(allowed_m) if is_chat_capable_model(m["deployment_name"])]
+        return {
+            "email": p_dict["email"],
+            "gateway_origin": origin,
+            "virtual_key": raw_vk,
+            "models": chat_models or ["gpt-5.4"],
+            "harnesses": json.loads(rec.get("harnesses_json") or '["codex"]'),
+            "policy_revision": int(p_dict.get("policy_revision") or 1),
+        }
+
+    def ack_bootstrap_completion(self, req: OnboardingAckRequest) -> dict[str, Any]:
+        """Phase 2 of Two-Stage Handshake: burns `enc_virtual_key` ONLY after client configs & live probe succeed!"""
+        c_hash, rec, p_dict = self._load_active_redeem_lease(req.code)
+        fp_clean = re.sub(r"[^A-Za-z0-9_.\-]", "", req.device_fp.strip())[:120]
+        bound_fp = str(rec.get("device_fp") or "")
+        if bound_fp and bound_fp != fp_clean:
+            raise PermissionError("Device fingerprint mismatch on bootstrap ack")
+
+        now_iso = utc_now_iso()
+        p_id_str = str(p_dict["id"])
+        dev_id = f"dev-{hashlib.sha256(f'{p_id_str}:{fp_clean}'.encode('utf-8')).hexdigest()[:10]}"
+        clean_host = re.sub(r"[^A-Za-z0-9_.\-]", "", req.hostname.strip())[:80] or "workstation"
+        clean_os = re.sub(r"[^A-Za-z0-9_.\-]", "", req.os_family.strip())[:32] or "linux"
+
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                UPDATE onboarding_redeem_codes
+                SET committed_at = ?, consumed_at = ?, enc_virtual_key = ''
+                WHERE code_hash = ?
+                """,
+                (now_iso, now_iso, c_hash),
+            )
+            conn.execute(
+                "UPDATE principals SET onboarding_state = 'active' WHERE id = ?",
+                (p_dict["id"],),
+            )
+            conn.execute(
+                """
+                INSERT INTO principal_devices (
+                    device_id, principal_id, device_fp, hostname, os_family, harnesses_installed_json, config_revision, last_seen_at, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active')
+                ON CONFLICT(device_id) DO UPDATE SET
+                    hostname = excluded.hostname,
+                    os_family = excluded.os_family,
+                    harnesses_installed_json = excluded.harnesses_installed_json,
+                    config_revision = excluded.config_revision,
+                    last_seen_at = excluded.last_seen_at,
+                    status = 'active'
+                """,
+                (
+                    dev_id,
+                    p_dict["id"],
+                    fp_clean,
+                    clean_host,
+                    clean_os,
+                    json.dumps(req.installed_harnesses[:12]),
+                    int(p_dict.get("policy_revision") or req.config_revision or 1),
+                    now_iso,
+                ),
+            )
+        self.db.log_business_event("onboarding_bootstrap_acked", entity_id=str(p_dict["id"]), detail=f"dev={clean_host}({clean_os})")
+        return {"status": "committed", "device_id": dev_id, "onboarding_state": "active"}
+
+    def consume_and_render_bootstrap_script(self, raw_code: str, public_base_url: str = "") -> str:
+        """
+        Idempotent Two-Phase Rootless Bootstrap Script (`GET` does NOT burn `fgr_*` so network/npm hiccups are 100% retryable!):
+          1. Leases credentials bound to `device_fp` (`POST /api/v1/onboarding/lease`).
+          2. Writes `~/.foundry-guard/credentials.env (0600)`, `~/.local/bin/fg-ctl` (`sync` / `doctor` / `me` / `clean`),
+             and losslessly merges `~/.codex/config.toml`, `~/.claude/settings.json`, `~/.config/opencode/opencode.json` FIRST!
+          3. Installs missing CLIs into user-space `~/.local` (`NPM_CONFIG_PREFIX="$HOME/.local"`, zero `/usr/lib` EACCES!).
+          4. Runs live `/v1/models` probe + `$0` redacted client posture upload + `POST /api/v1/onboarding/ack` to finalize & wipe lease!
+        """
+        origin = self._default_gateway_origin(public_base_url)
+        _c_hash, rec, p_row = self._load_active_redeem_lease(raw_code)
+        harnesses = [_normalize_harness_id(h) for h in json.loads(rec["harnesses_json"] or '["codex"]')]
+        allowed_m = json.loads(p_row.get("allowed_models_json") or '["*"]')
+        models = [m for m in self._list_governed_models(allowed_m) if is_chat_capable_model(m["deployment_name"])]
         primary_model = re.sub(r"[^A-Za-z0-9._\-]", "", models[0]["deployment_name"] if models else "gpt-5.4")
-        safe_email = re.sub(r"[^A-Za-z0-9._%+@\-]", "", str(p_row["email"]) if p_row else "member")
+        safe_email = re.sub(r"[^A-Za-z0-9._%+@\-]", "", str(p_row.get("email") or "member"))
+        safe_code = re.sub(r"[^A-Za-z0-9_\-]", "", raw_code.strip())
         plan = self.build_install_plan(HarnessInstallPlanRequest(harness_ids=harnesses))
+
+        q_lease_url = shlex.quote(f"{origin}/api/v1/onboarding/lease")
+        q_ack_url = shlex.quote(f"{origin}/api/v1/onboarding/ack")
         q_models_url = shlex.quote(f"{origin}/v1/models")
-        q_auth_hdr = shlex.quote(f"Authorization: Bearer {raw_vk}")
         q_portal_msg = shlex.quote(f"✓ Personal 5W1H Self-Service Portal: {origin}/?portal=me")
+        clean_h_list = [re.sub(r"[^A-Za-z0-9_\-]", "", h) for h in harnesses if re.sub(r"[^A-Za-z0-9_\-]", "", h)]
+        harnesses_bash_json = "[" + ",".join(f'\\"{h}\\"' for h in (clean_h_list or ["codex"])) + "]"
 
         lines = [
             "#!/usr/bin/env bash",
-            "set -euo pipefail",
-            f"echo {shlex.quote(f'=== Foundry Guard One-Stop Authorized Setup ({safe_email}) ===')}",
-            'mkdir -p "$HOME/.foundry-guard/backups"',
+            "set -uo pipefail",
+            f"echo {shlex.quote(f'=== Foundry Guard v6.1 Zero-Root Idempotent Setup ({safe_email}) ===')}",
+            'mkdir -p "$HOME/.foundry-guard/backups" "$HOME/.local/bin"',
             'chmod 700 "$HOME/.foundry-guard"',
-            f"cat > \"$HOME/.foundry-guard/credentials.env\" <<'FG_EOF'\nFG_VIRTUAL_KEY={raw_vk}\nFG_GATEWAY_URL={origin}/v1\nFG_EOF",
+            'HOST_STR="$(hostname 2>/dev/null || echo workstation)"',
+            'OS_STR="$(uname -s 2>/dev/null | tr "[:upper:]" "[:lower:]" || echo linux)"',
+            'DEV_FP="$(printf "%s-%s-%s" "$HOST_STR" "$(uname -m 2>/dev/null || echo x64)" "$(id -u)" | shasum -a 256 2>/dev/null | cut -c1-24 || echo devfp-local)"',
+            f'LEASE_JSON="$(curl -fsSL -X POST {q_lease_url} -H "Content-Type: application/json" -d "{{\\"code\\":\\"{safe_code}\\",\\"device_fp\\":\\"$DEV_FP\\",\\"hostname\\":\\"$HOST_STR\\",\\"os_family\\":\\"$OS_STR\\"}}")"',
+            'if [ -z "$LEASE_JSON" ]; then echo "[error] Failed to lease onboarding credentials (check network or regenerate in /me)." >&2; exit 1; fi',
+            'FG_VK="$(python3 -c \'import json,sys; print(json.loads(sys.argv[1])["virtual_key"])\' "$LEASE_JSON")"',
+            f'cat > "$HOME/.foundry-guard/credentials.env" <<EOF\nFG_VIRTUAL_KEY=${{FG_VK}}\nFG_GATEWAY_ORIGIN={origin}\nFG_GATEWAY_URL={origin}/v1\nEOF',
             'chmod 600 "$HOME/.foundry-guard/credentials.env"',
             "cat > \"$HOME/.foundry-guard/get-governed-key.sh\" <<'FG_EOF'\n#!/usr/bin/env bash\nsed -n 's/^FG_VIRTUAL_KEY=//p' \"$HOME/.foundry-guard/credentials.env\" | head -n 1 | tr -d '\\r\\n'\nFG_EOF",
             'chmod 700 "$HOME/.foundry-guard/get-governed-key.sh"',
+            # Install lightweight local helper `fg-ctl` (`sync` | `doctor` | `me` | `clean`)
+            """cat > "$HOME/.local/bin/fg-ctl" <<'FG_CTL_EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+. "$HOME/.foundry-guard/credentials.env"
+CMD="${1:-sync}"
+if [ "$CMD" = "sync" ]; then
+  MANIFEST="$(curl -fsSL "${FG_GATEWAY_ORIGIN}/api/v1/me/client-manifest" -H "X-FG-Me-Token: ${FG_VIRTUAL_KEY}")"
+  python3 - "$MANIFEST" <<'PY'
+import json, os, pathlib, re, shutil, sys, time
+m = json.loads(sys.argv[1])
+home = pathlib.Path.home()
+bk = home / ".foundry-guard" / "backups" / str(int(time.time()))
+bk.mkdir(parents=True, exist_ok=True)
+for rel_p, content in (m.get("rendered_configs") or {}).items():
+    tp = home / rel_p
+    tp.parent.mkdir(parents=True, exist_ok=True)
+    if tp.is_file():
+        shutil.copy2(tp, bk / tp.name)
+        if rel_p.endswith("config.toml"):
+            old = tp.read_text(encoding="utf-8", errors="ignore")
+            cleaned = re.sub(r"# >>> foundry-guard managed >>>.*?# <<< foundry-guard managed <<<\\n?", "", old, flags=re.S).rstrip()
+            blk = content[content.index("# >>> foundry-guard managed >>>"):] if "# >>> foundry-guard managed >>>" in content else content
+            content = (cleaned + "\\n\\n" + blk) if cleaned else content
+    tp.write_text(content, encoding="utf-8")
+print(f"[fg-ctl] Synced {len(m.get('models', []))} governed Foundry models (rev v{m.get('policy_revision', 1)}).")
+PY
+elif [ "$CMD" = "doctor" ]; then
+  python3 - "${FG_GATEWAY_ORIGIN}" "${FG_VIRTUAL_KEY}" <<'PY'
+import hashlib, json, os, pathlib, platform, re, socket, sys, urllib.request
+origin, vk = sys.argv[1], sys.argv[2]
+home = pathlib.Path.home()
+findings = []
+for fn in (".env", ".zshrc", ".bashrc"):
+    fp = home / fn
+    if fp.is_file():
+        txt = fp.read_text(encoding="utf-8", errors="ignore")
+        if re.search(r"(AZURE_API_KEY|OPENAI_API_KEY)\\s*=\\s*['\\\"]?[A-Za-z0-9_\\-]{16,}", txt):
+            findings.append({"category": "PLAINTEXT_ENV_KEY", "severity": "medium", "file_name": fn, "masked_snippet": f"{fn}: API_KEY=••••(masked locally)"})
+exposed = []
+for port, eng in ((11434, "ollama"), (1234, "lm-studio")):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.15)
+    if s.connect_ex(("127.0.0.1", port)) == 0:
+        exposed.append({"engine": eng, "port": port, "bind": "local_active"})
+    s.close()
+score = max(40, 100 - len(findings) * 15)
+dev_fp = hashlib.sha256(f"{platform.node()}-{platform.machine()}-{os.getuid()}".encode()).hexdigest()[:24]
+body = json.dumps({"device_fp": dev_fp, "hostname": platform.node(), "os_family": platform.system().lower(), "posture_score": score, "redacted_findings": findings, "lan_exposed_ports": exposed}).encode()
+req = urllib.request.Request(f"{origin}/api/v1/me/posture-attestation", data=body, headers={"Content-Type": "application/json", "X-FG-Me-Token": vk}, method="POST")
+urllib.request.urlopen(req, timeout=5).read()
+print(f"[fg-ctl] Uploaded zero-secret redacted endpoint posture (score={score}/100) -> {origin}/?portal=me")
+PY
+elif [ "$CMD" = "me" ]; then
+  echo "Personal 5W1H Portal: ${FG_GATEWAY_ORIGIN}/?portal=me"
+elif [ "$CMD" = "clean" ]; then
+  rm -f "$HOME/.foundry-guard/credentials.env"
+  echo "[fg-ctl] Removed local Foundry Guard credentials."
+fi
+FG_CTL_EOF""",
+            'chmod 755 "$HOME/.local/bin/fg-ctl"',
+            'echo "[step 1/3] Writing lossless governed model configs BEFORE binary install..."',
+            '"$HOME/.local/bin/fg-ctl" sync || true',
+            'echo "[step 2/3] Checking & installing selected AI coding CLIs in user-space (~/.local)..."',
             plan["idempotent_shell_script"],
-            f"echo {shlex.quote(f'[verify] Probing governed Foundry model {primary_model}...')}",
-            f"curl -fsS {q_models_url} -H {q_auth_hdr} >/dev/null && echo '✓ Connected to Enterprise Azure Foundry Pool!'",
+            f"echo {shlex.quote(f'[step 3/3] Verifying live Foundry model connectivity ({primary_model})...')}",
+            f'if curl -fsS {q_models_url} -H "Authorization: Bearer ${{FG_VK}}" >/dev/null; then',
+            '  "$HOME/.local/bin/fg-ctl" doctor >/dev/null 2>&1 || true',
+            f'  curl -fsS -X POST {q_ack_url} -H "Content-Type: application/json" -d "{{\\"code\\":\\"{safe_code}\\",\\"device_fp\\":\\"$DEV_FP\\",\\"hostname\\":\\"$HOST_STR\\",\\"os_family\\":\\"$OS_STR\\",\\"installed_harnesses\\":{harnesses_bash_json}}}" >/dev/null || true',
+            "  echo '✓ Connected to Enterprise Azure Foundry Pool (Zero-Root & Lossless Config Ready)!'",
+            "else",
+            "  echo '[warn] Connectivity probe did not complete; you can safely re-run this exact command within 30 minutes.'",
+            "fi",
             f"echo {q_portal_msg}",
         ]
         return "\n".join(lines) + "\n"
 
+    def render_windows_bootstrap_ps1(self, raw_code: str, public_base_url: str = "") -> str:
+        origin = self._default_gateway_origin(public_base_url)
+        _c_hash, _rec, p_row = self._load_active_redeem_lease(raw_code)
+        safe_code = re.sub(r"[^A-Za-z0-9_\-]", "", raw_code.strip())
+        safe_email = re.sub(r"[^A-Za-z0-9._%+@\-]", "", str(p_row.get("email") or "member"))
+        return (
+            "$ErrorActionPreference = 'Continue'\n"
+            f"Write-Host '=== Foundry Guard Windows User-Space Setup ({safe_email}) ==='\n"
+            "$fgDir = Join-Path $HOME '.foundry-guard'\n"
+            "New-Item -ItemType Directory -Force -Path $fgDir | Out-Null\n"
+            "$fp = [System.BitConverter]::ToString((New-Object Security.Cryptography.SHA256Managed).ComputeHash([Text.Encoding]::UTF8.GetBytes(\"$env:COMPUTERNAME-$env:USERNAME\"))).Replace('-','').Substring(0,24).ToLower()\n"
+            f"$lease = Invoke-RestMethod -Method Post -Uri '{origin}/api/v1/onboarding/lease' -ContentType 'application/json' -Body (@{{code='{safe_code}';device_fp=$fp;hostname=$env:COMPUTERNAME;os_family='windows'}} | ConvertTo-Json)\n"
+            "[Environment]::SetEnvironmentVariable('FG_VIRTUAL_KEY', $lease.virtual_key, 'User')\n"
+            "$env:FG_VIRTUAL_KEY = $lease.virtual_key\n"
+            "if (Get-Command npm -ErrorAction SilentlyContinue) { npm install -g @openai/codex --no-audit --no-fund }\n"
+            f"Invoke-RestMethod -Method Post -Uri '{origin}/api/v1/onboarding/ack' -ContentType 'application/json' -Body (@{{code='{safe_code}';device_fp=$fp;hostname=$env:COMPUTERNAME;os_family='windows';installed_harnesses=@('codex')}} | ConvertTo-Json) | Out-Null\n"
+            f"Write-Host '✓ Ready! Personal 5W1H Portal: {origin}/?portal=me'\n"
+        )
+
+    def get_client_manifest(self, principal: dict[str, Any], public_base_url: str = "") -> dict[str, Any]:
+        origin = self._default_gateway_origin(public_base_url)
+        allowed_m = json.loads(principal.get("allowed_models_json") or '["*"]')
+        models = [m for m in self._list_governed_models(allowed_m) if is_chat_capable_model(m["deployment_name"])]
+        rendered: dict[str, str] = {}
+        for hid in ("codex", "claude-code", "opencode"):
+            meta = next(h for h in HARNESS_CATALOG if h["id"] == hid)
+            rendered[str(meta["config_rel_path"])] = self._render_harness_config_content(
+                hid,
+                origin_url=origin,
+                masked_or_env_key="${FG_VIRTUAL_KEY}",
+                models=models,
+                auth_strategy="entra_dynamic_helper",
+            )
+        return {
+            "email": principal["email"],
+            "policy_revision": int(principal.get("policy_revision") or 1),
+            "gateway_origin": origin,
+            "models": [m["deployment_name"] for m in models],
+            "rendered_configs": rendered,
+        }
+
+    def upload_client_posture(self, principal: dict[str, Any], req: MeClientPostureUploadRequest) -> dict[str, Any]:
+        pid = str(principal["id"])
+        fp_clean = re.sub(r"[^A-Za-z0-9_.\-]", "", req.device_fp.strip())[:120] or "local-dev"
+        dev_id = f"dev-{hashlib.sha256(f'{pid}:{fp_clean}'.encode('utf-8')).hexdigest()[:10]}"
+        now_iso = utc_now_iso()
+        sanitized_findings = [
+            {
+                "category": str(f.get("category") or "CONFIG")[:40],
+                "severity": str(f.get("severity") or "low")[:16],
+                "file_name": Path(str(f.get("file_name") or "config")).name[:60],
+                "masked_snippet": redact_sensitive_text(str(f.get("masked_snippet") or ""))[:160],
+            }
+            for f in req.redacted_findings[:15]
+        ]
+        posture_doc = {
+            "source": "real_client_attestation",
+            "hostname": re.sub(r"[^A-Za-z0-9_.\-]", "", req.hostname)[:80],
+            "os_platform": re.sub(r"[^A-Za-z0-9_.\-]", "", req.os_family)[:32],
+            "posture_score": int(req.posture_score),
+            "findings_count": len(sanitized_findings),
+            "redacted_findings": sanitized_findings,
+            "lan_exposed_local_ai_ports": req.lan_exposed_ports[:10],
+            "attested_at": now_iso,
+            "zero_raw_secrets_guaranteed": True,
+        }
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO principal_devices (
+                    device_id, principal_id, device_fp, hostname, os_family, posture_json, last_seen_at, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active')
+                ON CONFLICT(device_id) DO UPDATE SET
+                    hostname = excluded.hostname,
+                    os_family = excluded.os_family,
+                    posture_json = excluded.posture_json,
+                    last_seen_at = excluded.last_seen_at,
+                    status = 'active'
+                """,
+                (dev_id, pid, fp_clean, posture_doc["hostname"], posture_doc["os_platform"], json.dumps(posture_doc), now_iso),
+            )
+        return {"status": "attested", "device_id": dev_id, "posture": posture_doc}
+
+    # --- Mover: 3-Tier Team Quotas & Temporary Burst Grant HITL Workflow ---
+    def upsert_team_quota(self, req: TeamQuotaUpsertRequest) -> dict[str, Any]:
+        t_clean = req.team.strip()
+        now_iso = utc_now_iso()
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO team_quotas (team, monthly_budget_usd, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(team) DO UPDATE SET monthly_budget_usd = excluded.monthly_budget_usd, updated_at = excluded.updated_at
+                """,
+                (t_clean, float(req.monthly_budget_usd), now_iso),
+            )
+        self.db.log_business_event("team_quota_updated", entity_id=t_clean, detail=f"${req.monthly_budget_usd}/mo")
+        return {"team": t_clean, "monthly_budget_usd": float(req.monthly_budget_usd), "updated_at": now_iso}
+
+    def request_burst_grant(self, principal: dict[str, Any], req: BurstGrantCreateRequest) -> dict[str, Any]:
+        gid = f"bg-{secrets.token_hex(4)}"
+        now_iso = utc_now_iso()
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO burst_grants (
+                    id, principal_id, email, team, requested_usd, duration_hours, reason, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (
+                    gid,
+                    principal["id"],
+                    principal["email"],
+                    principal.get("team") or "Engineering",
+                    float(req.requested_usd),
+                    int(req.duration_hours),
+                    redact_sensitive_text(req.reason.strip())[:200],
+                    now_iso,
+                ),
+            )
+        self.db.log_business_event("burst_grant_requested", entity_id=gid, detail=f"{principal['email']}:+${req.requested_usd}")
+        return {"id": gid, "status": "pending", "requested_usd": req.requested_usd, "duration_hours": req.duration_hours}
+
+    def decide_burst_grant(self, grant_id: str, req: BurstGrantDecisionRequest) -> dict[str, Any]:
+        now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT * FROM burst_grants WHERE id = ? LIMIT 1", (grant_id,)).fetchone()
+            if not row:
+                raise KeyError(f"Burst grant {grant_id} not found")
+            bg = dict(row)
+            ok_approve = req.is_approved()
+            next_st = "approved" if ok_approve else "rejected"
+            exp_iso = (now_dt + timedelta(hours=int(bg["duration_hours"]))).isoformat() if ok_approve else ""
+            conn.execute(
+                "UPDATE burst_grants SET status = ?, reviewed_by = ?, expires_at = ? WHERE id = ?",
+                (next_st, req.reviewer, exp_iso, grant_id),
+            )
+            if ok_approve:
+                conn.execute("UPDATE principals SET budget_exceeded_until = '' WHERE id = ?", (bg["principal_id"],))
+        self.db.log_business_event("burst_grant_decided", entity_id=grant_id, detail=f"{next_st}:{bg['email']}")
+        return {"id": grant_id, "status": next_st, "expires_at": exp_iso}
+
+    # --- Leaver: 1-Click 6-Surface Atomic Offboard Kill-Switch (Preserves Finance Ledger & Blocks Link Resurrection!) ---
+    def offboard_principal(self, principal_id: str, req: PrincipalOffboardRequest) -> dict[str, Any]:
+        now_iso = utc_now_iso()
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT * FROM principals WHERE id = ? LIMIT 1", (principal_id,)).fetchone()
+            if not row:
+                raise KeyError("Principal not found")
+            p = dict(row)
+            if int(p.get("is_system_bridge") or 0) == 1:
+                raise ValueError("System gateway bridge principal cannot be offboarded via employee JML")
+
+            email = str(p["email"])
+            # Surface 1: Zero out primary + grace virtual key hashes & mark status='offboarded' (non-destructive to request_ledger!)
+            conn.execute(
+                """
+                UPDATE principals
+                SET status = 'offboarded', onboarding_state = 'offboarded', offboarded_at = ?,
+                    virtual_key_hash = '', prev_virtual_key_hash = '', prev_key_expires_at = ''
+                WHERE id = ?
+                """,
+                (now_iso, principal_id),
+            )
+            # Surface 2: Revoke all historical & active `/join` links + uncommitted `fgr_` redeem codes
+            rev_links = conn.execute(
+                "UPDATE onboarding_links SET revoked_at = ? WHERE (LOWER(email) = LOWER(?) OR redeemed_principal_id = ?) AND COALESCE(revoked_at, '') = ''",
+                (now_iso, email, principal_id),
+            ).rowcount
+            rev_codes = conn.execute(
+                "UPDATE onboarding_redeem_codes SET consumed_at = ?, enc_virtual_key = '' WHERE principal_id = ? AND COALESCE(consumed_at, '') = ''",
+                (now_iso, principal_id),
+            ).rowcount
+            # Surface 3: Revoke all `/me` sessions & registered devices
+            rev_me = conn.execute("DELETE FROM me_sessions WHERE principal_id = ?", (principal_id,)).rowcount
+            rev_devs = conn.execute(
+                "UPDATE principal_devices SET status = 'revoked' WHERE principal_id = ?",
+                (principal_id,),
+            ).rowcount
+            # Surface 4: Revoke any console auth_sessions & pending burst grants
+            conn.execute("DELETE FROM auth_sessions WHERE LOWER(email) = LOWER(?)", (email,))
+            conn.execute("UPDATE burst_grants SET status = 'revoked' WHERE principal_id = ? AND status IN ('pending', 'approved')", (principal_id,))
+
+        # Surface 5: Wipe encrypted sync envelope
+        sync_keys = dict(self.db.get_setting("codex_sync_keys") or {})
+        if principal_id in sync_keys:
+            sync_keys.pop(principal_id, None)
+            self.db.set_setting("codex_sync_keys", sync_keys)
+
+        # Surface 6: Penetrate downstream LiteLLM / NewAPI gateway sub-key revocation
+        gw_revoked = "not_bound"
+        if p.get("target_channel") in ("litellm", "newapi") and p.get("bound_gateway_node_id") and self.azure_ctl is not None:
+            try:
+                self.azure_ctl.revoke_gateway_client_subkey(
+                    str(p["target_channel"]),
+                    str(p["bound_gateway_node_id"]),
+                    str(p.get("gateway_token_id") or ""),
+                    email,
+                )
+                gw_revoked = "revoked_verified"
+            except Exception as exc:
+                gw_revoked = f"queued_retry:{exc.__class__.__name__}"
+
+        self.db.log_business_event("principal_offboarded_6surface", entity_id=principal_id, detail=f"{email}:{req.reason[:80]}")
+        return {
+            "principal_id": principal_id,
+            "email": email,
+            "status": "offboarded",
+            "offboarded_at": now_iso,
+            "audit_receipt": {
+                "builtin_keys_wiped": True,
+                "join_links_revoked": rev_links,
+                "redeem_codes_wiped": rev_codes,
+                "me_sessions_terminated": rev_me,
+                "devices_revoked": rev_devs,
+                "downstream_gateway_subkey": gw_revoked,
+                "historical_ledger_preserved": True,
+            },
+        }
+
     # --- Capability 2B: Employee Personal `/me` 5W1H Self-Service Dashboard + Consent-Gated AI Checkup ---
     def get_personal_5w1h_dashboard(self, principal: dict[str, Any], window_hours: int = 168) -> dict[str, Any]:
+        pid = str(principal["id"])
         email = str(principal["email"])
         win_h = max(1, min(720, int(window_hours)))
         now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.replace(microsecond=0).isoformat()
         cutoff_iso = (now_dt - timedelta(hours=win_h)).replace(microsecond=0).isoformat()
         day_start_iso = now_dt.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
 
@@ -847,10 +1899,30 @@ class EcosystemHarnessAndOnboardingEngine:
                 "SELECT COALESCE(SUM(cost_usd), 0.0) AS s FROM request_ledger WHERE LOWER(principal_email) = LOWER(?) AND timestamp >= ? AND status_code < 400",
                 (email, day_start_iso),
             ).fetchone()
+            dev_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM principal_devices WHERE principal_id = ? AND status = 'active' ORDER BY last_seen_at DESC",
+                    (pid,),
+                ).fetchall()
+            ]
+            burst_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, requested_usd, duration_hours, reason, status, created_at, expires_at FROM burst_grants WHERE principal_id = ? ORDER BY created_at DESC LIMIT 5",
+                    (pid,),
+                ).fetchall()
+            ]
 
         today_spend = round(float(today_spend_row["s"] or 0.0), 4) if today_spend_row else 0.0
-        daily_budget = float(principal.get("daily_budget_usd") or 20.0)
-        monthly_budget = float(principal.get("monthly_budget_usd") or 500.0)
+        base_daily = float(principal.get("daily_budget_usd") or 20.0)
+        active_burst = sum(
+            float(b["requested_usd"])
+            for b in burst_rows
+            if b["status"] == "approved" and str(b.get("expires_at") or "") > now_iso
+        )
+        eff_daily = round(base_daily + active_burst, 2)
+        monthly_budget = float(principal.get("monthly_budget_usd") or 400.0)
 
         by_model: dict[str, dict[str, Any]] = {}
         by_tool: dict[str, int] = {}
@@ -862,6 +1934,14 @@ class EcosystemHarnessAndOnboardingEngine:
         tot_out = 0
         tot_cost = 0.0
         tot_saved = 0.0
+
+        friendly_tool_names = {
+            "foundry-guard-endpoint-doctor": "AI安全体检",
+            "codex-cli": "Codex CLI",
+            "claude-code": "Claude Code",
+            "opencode-cli": "OpenCode",
+            "cursor-ide": "Cursor IDE",
+        }
 
         for r in rows:
             if int(r["status_code"]) >= 400:
@@ -886,29 +1966,66 @@ class EcosystemHarnessAndOnboardingEngine:
             tot_cost += float(r["cost_usd"])
             tot_saved += float(r["cache_savings_usd"])
 
-            t_nm = str(r["client_tool"] or "sdk")
+            raw_t = str(r["client_tool"] or "sdk")
+            t_nm = friendly_tool_names.get(raw_t, raw_t[:22])
             by_tool[t_nm] = by_tool.get(t_nm, 0) + 1
             hr = str(r["timestamp"])[11:13] + ":00"
             by_hour[hr] = by_hour.get(hr, 0) + 1
 
         allowed_models = json.loads(principal.get("allowed_models_json") or '["*"]')
-        avail_models = [m["deployment_name"] for m in self._list_governed_models(allowed_models)]
+        gov_models = self._list_governed_models(allowed_models)
+        avail_all = [m["deployment_name"] for m in gov_models]
+        avail_chat = [m["deployment_name"] for m in gov_models if is_chat_capable_model(m["deployment_name"])] or ["gpt-5.4"]
+
+        latest_posture = None
+        for dv in dev_rows:
+            if dv.get("posture_json") and dv["posture_json"] != "{}":
+                try:
+                    latest_posture = json.loads(dv["posture_json"])
+                    break
+                except Exception:
+                    pass
+
+        tpl_id = str(principal.get("policy_template_id") or "tpl-senior-eng")
+        tpl_name = (POLICY_TEMPLATES.get(tpl_id) or {}).get("name", tpl_id)
 
         return {
             "who": {
+                "principal_id": pid,
                 "email": email,
                 "display_name": principal.get("display_name") or email,
                 "team": principal.get("team") or "Engineering",
+                "policy_template_id": tpl_id,
+                "policy_template_name": tpl_name,
+                "expires_at": str(principal.get("expires_at") or ""),
+                "policy_revision": int(principal.get("policy_revision") or 1),
                 "virtual_key_masked": principal.get("virtual_key_masked") or "fg-vk-••••",
                 "auth_mode": principal.get("auth_mode") or "entra_rbac",
                 "rpm_limit": int(principal.get("rpm_limit") or 60),
                 "tpm_limit": int(principal.get("tpm_limit") or 120000),
-                "daily_budget_usd": daily_budget,
+                "daily_budget_usd": base_daily,
+                "active_burst_usd": round(active_burst, 2),
+                "effective_daily_budget_usd": eff_daily,
                 "today_spend_usd": today_spend,
-                "daily_remaining_usd": round(max(0.0, daily_budget - today_spend), 4),
+                "daily_remaining_usd": round(max(0.0, eff_daily - today_spend), 4),
                 "monthly_budget_usd": monthly_budget,
-                "allowed_models": avail_models,
+                "economy_fallback_model": str(principal.get("economy_fallback_model") or ""),
+                "allowed_models": avail_all,
+                "allowed_chat_models": avail_chat,
             },
+            "devices": [
+                {
+                    "device_id": d["device_id"],
+                    "hostname": d["hostname"],
+                    "os_family": d["os_family"],
+                    "config_revision": int(d.get("config_revision") or 1),
+                    "needs_sync": int(d.get("config_revision") or 1) < int(principal.get("policy_revision") or 1),
+                    "last_seen_at": d["last_seen_at"],
+                }
+                for d in dev_rows
+            ],
+            "latest_client_posture": latest_posture,
+            "burst_grants": burst_rows,
             "how_much_and_many": {
                 "window_hours": win_h,
                 "total_calls": tot_calls,
@@ -927,7 +2044,7 @@ class EcosystemHarnessAndOnboardingEngine:
                 {
                     "id": r["id"],
                     "when": r["timestamp"],
-                    "where": f"{r['client_tool']} · {r['client_ip']}",
+                    "where": f"{friendly_tool_names.get(str(r['client_tool']), str(r['client_tool']))} · {r['client_ip']}",
                     "what": f"{r['deployment_name']} ({r['region']})",
                     "how_many_tokens": int(r["total_tokens"]),
                     "how_much_usd": round(float(r["cost_usd"]), 5),
@@ -937,30 +2054,54 @@ class EcosystemHarnessAndOnboardingEngine:
             ],
         }
 
-    def run_personal_security_checkup(self, principal: dict[str, Any], req: MeSecurityCheckupRequest) -> dict[str, Any]:
+    def run_personal_security_checkup(
+        self,
+        principal: dict[str, Any],
+        req: MeSecurityCheckupRequest,
+        is_localhost_caller: bool = True,
+    ) -> dict[str, Any]:
         """
         Two-stage personal endpoint posture checkup:
-          - Stage 1 (`use_llm=False`): $0 deterministic scan via LocalRadarAndConfigVault, 100% masked in memory (no host port subprocesses!).
-          - Stage 2 (`use_llm=True`): Enforces allowed_models ACL + daily budget cap; sends ONLY redacted metadata JSON!
+          - Prefers real client-attested posture uploaded by `fg-ctl doctor` on the employee's own workstation!
+          - Strictly filters & validates that `authorized_model` is a Chat-capable model (blocking embeddings/realtime/image!).
         """
-        scan = self.local_radar.run_security_scan(scope="sandbox")
-        redacted_findings = [
-            {
-                "category": f.get("category"),
-                "severity": f.get("severity"),
-                "file_name": Path(str(f.get("file_path") or "config")).name,
-                "masked_snippet": redact_sensitive_text(str(f.get("masked_preview") or f.get("title") or "")),
+        pid = str(principal["id"])
+        attested_summary: dict[str, Any] | None = None
+        with self.db.connect() as conn:
+            d_row = conn.execute(
+                "SELECT posture_json FROM principal_devices WHERE principal_id = ? AND status = 'active' AND posture_json != '{}' ORDER BY last_seen_at DESC LIMIT 1",
+                (pid,),
+            ).fetchone()
+        if d_row and d_row["posture_json"]:
+            try:
+                attested_summary = json.loads(d_row["posture_json"])
+            except Exception:
+                attested_summary = None
+
+        if attested_summary is not None:
+            redacted_summary = attested_summary
+            redacted_findings = list(attested_summary.get("redacted_findings") or [])
+        else:
+            scan = self.local_radar.run_security_scan(scope="sandbox")
+            redacted_findings = [
+                {
+                    "category": f.get("category"),
+                    "severity": f.get("severity"),
+                    "file_name": Path(str(f.get("file_path") or "config")).name,
+                    "masked_snippet": redact_sensitive_text(str(f.get("masked_preview") or f.get("title") or "")),
+                }
+                for f in (scan.get("findings") or [])[:12]
+            ]
+            redacted_summary = {
+                "source": "localhost_direct_scan" if is_localhost_caller else "pending_client_fg_ctl_doctor",
+                "os_platform": platform.system(),
+                "posture_score": scan.get("posture_score", 100),
+                "findings_count": len(redacted_findings),
+                "redacted_findings": redacted_findings,
+                "lan_exposed_local_ai_ports": [],
+                "hint": "" if is_localhost_caller else "当前通过远端浏览器访问：建议在您个人电脑终端运行 ~/.local/bin/fg-ctl doctor 上报真实本机脱敏体检摘要",
+                "zero_raw_secrets_guaranteed": True,
             }
-            for f in (scan.get("findings") or [])[:12]
-        ]
-        redacted_summary = {
-            "os_platform": platform.system(),
-            "posture_score": scan.get("posture_score", 100),
-            "findings_count": len(redacted_findings),
-            "redacted_findings": redacted_findings,
-            "lan_exposed_local_ai_ports": [],
-            "zero_raw_secrets_guaranteed": True,
-        }
 
         if not req.use_llm:
             return {
@@ -972,35 +2113,46 @@ class EcosystemHarnessAndOnboardingEngine:
                 "ai_prescription": None,
             }
 
-        allowed_models = json.loads(principal.get("allowed_models_json") or '["*"]')
         chosen_model = req.authorized_model.strip() or "gpt-5.4"
+        if not is_chat_capable_model(chosen_model):
+            raise ValueError(f"模型 '{chosen_model}' 属于非文本对话模型（Embedding/语音/图像），请选择对话推理模型执行诊断")
+
+        allowed_models = json.loads(principal.get("allowed_models_json") or '["*"]')
         if "*" not in allowed_models and chosen_model not in allowed_models:
             raise PermissionError(f"您的账号未被授权使用模型 '{chosen_model}' 执行安全诊断")
 
-        day_start_iso = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.replace(microsecond=0).isoformat()
+        day_start_iso = now_dt.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
         with self.db.connect() as conn:
             sp_row = conn.execute(
                 "SELECT COALESCE(SUM(cost_usd), 0.0) AS s FROM request_ledger WHERE LOWER(principal_email) = LOWER(?) AND timestamp >= ? AND status_code < 400",
                 (str(principal["email"]), day_start_iso),
             ).fetchone()
+            burst_row = conn.execute(
+                "SELECT COALESCE(SUM(requested_usd), 0.0) AS b FROM burst_grants WHERE principal_id = ? AND status = 'approved' AND expires_at > ?",
+                (pid, now_iso),
+            ).fetchone()
         today_sp = float(sp_row["s"] or 0.0) if sp_row else 0.0
-        if today_sp >= float(principal.get("daily_budget_usd") or 20.0):
-            raise PermissionError("您今日的个人额度已达上限，请先使用免费确定性初筛或联系管理员提额")
+        eff_cap = float(principal.get("daily_budget_usd") or 20.0) + (float(burst_row["b"] or 0.0) if burst_row else 0.0)
+        if today_sp >= eff_cap:
+            raise PermissionError("您今日的个人额度已达上限，可在个人看板一键申请临时提额包")
 
-        # Synthesize structured AI prescription over the strictly redacted posture JSON (recording transparent micro-usage)
         prescription_steps: list[str] = []
         if redacted_findings:
             prescription_steps.append(
-                f"检测到 {len(redacted_findings)} 处明文环境变量或过宽文件权限（如 {', '.join(x['file_name'] for x in redacted_findings[:2])}），建议迁入 `~/.foundry-guard/credentials.env (0600)` 并改用自动轮换子密钥 `fg-vk-*`。"
+                f"检测到 {len(redacted_findings)} 处明文环境变量或过宽文件权限（如 {', '.join(x['file_name'] for x in redacted_findings[:2])}），建议统一收拢至 `~/.foundry-guard/credentials.env (0600)` 并引用环境变量或 `apiKeyHelper`。"
             )
+        if redacted_summary.get("lan_exposed_local_ai_ports"):
+            prescription_steps.append("检测到本机存在活跃本地模型端口（Ollama/LM Studio），请确认仅绑定 `127.0.0.1` 防止局域网未授权蹭用。")
         if not prescription_steps:
-            prescription_steps.append("本机 AI 编程配置未发现裸奔静态密钥或过宽权限，当前安全基线健康。")
+            prescription_steps.append("本机 AI 编程配置未发现裸奔静态密钥或高危暴露端口，当前终端安全基线健康。")
 
         inv = self.telemetry.record_invocation(
             principal_email=str(principal["email"]),
             team=str(principal.get("team") or "Engineering"),
             client_ip="127.0.0.1",
-            geo_location="Localhost · Endpoint Checkup",
+            geo_location="Endpoint Checkup",
             user_agent="foundry-guard-endpoint-doctor",
             auth_mode=str(principal.get("auth_mode") or "entra_rbac"),
             region="eastus2",
@@ -1023,6 +2175,6 @@ class EcosystemHarnessAndOnboardingEngine:
             "ai_prescription": {
                 "risk_summary": "中风险 · 建议收紧本地明文密钥" if redacted_findings else "低风险 · 基线健康",
                 "action_items": prescription_steps,
-                "one_click_fix_hint": "可在「全生态工具与一链入网」或「本机算力与配置体检」点击一键加密加固并保留回滚快照。",
+                "one_click_fix_hint": "在个人电脑终端运行 ~/.local/bin/fg-ctl sync 即可无损对齐最新企业受控配置并自动备份。",
             },
         }

@@ -372,6 +372,7 @@ class GovernedInferenceProxy:
             )
 
         if principal["status"] != "active":
+            err_code = "account_offboarded" if principal["status"] == "offboarded" else "principal_frozen"
             inv = self.telemetry.record_invocation(
                 principal_email=principal["email"],
                 team=principal["team"],
@@ -388,12 +389,19 @@ class GovernedInferenceProxy:
                 ttft_ms=4,
                 latency_ms=7,
                 usage={},
-                prompt_preview="[Blocked: Principal Frozen by Guardrail]",
+                prompt_preview=f"[Blocked: Principal {principal['status']}]",
             )
             self.alerts.evaluate_post_invocation(inv)
             return JSONResponse(
                 status_code=403,
-                content={"error": {"message": f"Principal {principal['email']} is frozen by Foundry Guard security policy.", "code": "principal_frozen"}},
+                content={"error": {"message": f"Principal {principal['email']} is {principal['status']} by Foundry Guard JML policy.", "code": err_code}},
+            )
+
+        exp_ttl = str(principal.get("expires_at") or "").strip()
+        if exp_ttl and exp_ttl <= utc_now_iso():
+            return JSONResponse(
+                status_code=403,
+                content={"error": {"message": f"Temporary access lease for {principal['email']} expired at {exp_ttl}; contact IT Admin to renew.", "code": "account_expired"}},
             )
 
         # Sentinel Post-Auth Inspection: Principal-scoped Tarpit + Prompt-Injection / Distillation Sweep Detection
@@ -520,7 +528,8 @@ class GovernedInferenceProxy:
         now_dt = datetime.now(timezone.utc)
         now_iso = now_dt.replace(microsecond=0).isoformat()
         exceeded_until = str(principal.get("budget_exceeded_until") or "")
-        if exceeded_until and exceeded_until > now_iso:
+        has_fallback_mdl = bool(str(principal.get("economy_fallback_model") or "").strip())
+        if exceeded_until and exceeded_until > now_iso and not has_fallback_mdl:
             return JSONResponse(
                 status_code=429,
                 content={"error": {"message": f"Daily budget cap reached for {principal['email']}; automatically resets at {exceeded_until}.", "code": "budget_exceeded"}},
@@ -528,53 +537,120 @@ class GovernedInferenceProxy:
 
         prompt_payload = body.get("input") or body.get("messages") or ""
         est_tokens = _estimate_prompt_tokens(prompt_payload)
+        max_ctx_cap = int(principal.get("max_context_tokens") or 0)
+        if max_ctx_cap > 0 and est_tokens > max_ctx_cap:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "message": f"Prompt estimated at {est_tokens} tokens exceeds role policy cap ({max_ctx_cap} tokens) to prevent long-context cliff billing.",
+                        "code": "context_length_exceeded_by_policy",
+                    }
+                },
+            )
+
         in_r, _, _, out_r = self.telemetry.get_model_rates(requested_model)
         est_req_cost = (est_tokens * in_r + 120 * out_r) / 1_000_000.0
 
         utc_today = now_dt.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
         utc_month = now_dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
+        team_name = str(principal.get("team") or "Engineering")
         with self.db.connect() as conn:
             spent_today = float(
                 conn.execute(
-                    "SELECT COALESCE(SUM(cost_usd), 0.0) AS s FROM request_ledger WHERE principal_email = ? AND timestamp >= ?",
+                    "SELECT COALESCE(SUM(cost_usd), 0.0) AS s FROM request_ledger WHERE principal_email = ? AND timestamp >= ? AND status_code < 400",
                     (principal["email"], utc_today),
                 ).fetchone()["s"]
             )
             spent_month = float(
                 conn.execute(
-                    "SELECT COALESCE(SUM(cost_usd), 0.0) AS s FROM request_ledger WHERE principal_email = ? AND timestamp >= ?",
+                    "SELECT COALESCE(SUM(cost_usd), 0.0) AS s FROM request_ledger WHERE principal_email = ? AND timestamp >= ? AND status_code < 400",
                     (principal["email"], utc_month),
                 ).fetchone()["s"]
             )
+            burst_add = float(
+                conn.execute(
+                    "SELECT COALESCE(SUM(requested_usd), 0.0) AS b FROM burst_grants WHERE principal_id = ? AND status = 'approved' AND expires_at > ?",
+                    (principal["id"], now_iso),
+                ).fetchone()["b"]
+            )
+            tq_row = conn.execute("SELECT monthly_budget_usd FROM team_quotas WHERE team = ? LIMIT 1", (team_name,)).fetchone()
+            team_spent_m = (
+                float(
+                    conn.execute(
+                        "SELECT COALESCE(SUM(cost_usd), 0.0) AS s FROM request_ledger WHERE team = ? AND timestamp >= ? AND status_code < 400",
+                        (team_name, utc_month),
+                    ).fetchone()["s"]
+                )
+                if tq_row
+                else 0.0
+            )
 
-        daily_cap = float(principal.get("daily_budget_usd") or 25.0)
-        monthly_cap = float(principal.get("monthly_budget_usd") or max(daily_cap * 20.0, 500.0))
+        if tq_row and (team_spent_m + est_req_cost) > float(tq_row["monthly_budget_usd"]):
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "error": {
+                        "message": f"Team '{team_name}' monthly quota (${tq_row['monthly_budget_usd']:.2f}) reached.",
+                        "code": "team_budget_exceeded",
+                    }
+                },
+            )
+
+        daily_cap = float(principal.get("daily_budget_usd") or 25.0) + burst_add
+        monthly_cap = float(principal.get("monthly_budget_usd") or max(daily_cap * 20.0, 500.0)) + burst_add
+        budget_extra_hdrs: dict[str, str] = {"X-FG-Config-Revision": str(int(principal.get("policy_revision") or 1))}
+        if daily_cap > 0 and spent_today >= 0.80 * daily_cap:
+            budget_extra_hdrs["X-FG-Budget-Warn"] = "80pct"
+
         ok_budget, budget_msg = self.limiter.reserve_budget(
             principal["email"], spent_today, spent_month, daily_cap, monthly_cap, est_req_cost
         )
         if not ok_budget:
-            self.telemetry.record_invocation(
-                principal_email=principal["email"],
-                team=principal["team"],
-                client_ip=client_ip,
-                geo_location=None,
-                user_agent=user_agent,
-                auth_mode=principal["auth_mode"],
-                region=target_region or (allowed_regions[0] if allowed_regions else "eastus2"),
-                resource_name="budget-guard",
-                deployment_name=requested_model,
-                model_name=requested_model,
-                wire_api=wire_api,
-                status_code=429,
-                ttft_ms=3,
-                latency_ms=5,
-                usage={},
-                prompt_preview=f"[Blocked 429: {budget_msg}]",
-            )
-            return JSONResponse(
-                status_code=429,
-                content={"error": {"message": budget_msg, "code": "budget_exceeded"}},
-            )
+            fallback_mdl = str(principal.get("economy_fallback_model") or "").strip()
+            resolved_fb = ""
+            if fallback_mdl and spent_today < (daily_cap * 1.50):
+                with self.db.connect() as conn:
+                    dep_names = [
+                        str(r["deployment_name"])
+                        for r in conn.execute("SELECT deployment_name FROM foundry_deployments WHERE status = 'Succeeded'").fetchall()
+                    ]
+                if fallback_mdl in dep_names and ("*" in allowed_models or fallback_mdl in allowed_models):
+                    resolved_fb = fallback_mdl
+                else:
+                    for dn in dep_names:
+                        if any(k in dn.lower() for k in ("mini", "nano", "chat")) and ("*" in allowed_models or dn in allowed_models):
+                            resolved_fb = dn
+                            break
+            if resolved_fb and resolved_fb != requested_model:
+                orig_model = requested_model
+                requested_model = resolved_fb
+                body["model"] = resolved_fb
+                budget_extra_hdrs["X-FG-Budget-Fallback"] = f"{orig_model}->{resolved_fb}"
+            else:
+                self.telemetry.record_invocation(
+                    principal_email=principal["email"],
+                    team=principal["team"],
+                    client_ip=client_ip,
+                    geo_location=None,
+                    user_agent=user_agent,
+                    auth_mode=principal["auth_mode"],
+                    region=target_region or (allowed_regions[0] if allowed_regions else "eastus2"),
+                    resource_name="budget-guard",
+                    deployment_name=requested_model,
+                    model_name=requested_model,
+                    wire_api=wire_api,
+                    status_code=429,
+                    ttft_ms=3,
+                    latency_ms=5,
+                    usage={},
+                    prompt_preview=f"[Blocked 429: {budget_msg}]",
+                )
+                return JSONResponse(
+                    status_code=429,
+                    headers=budget_extra_hdrs,
+                    content={"error": {"message": f"{budget_msg} (You can request a temporary Burst Grant in /?portal=me)", "code": "budget_exceeded"}},
+                )
 
         try:
             # Atomic Sliding-Window Rate Limit Check
@@ -946,7 +1022,7 @@ class GovernedInferenceProxy:
                     self.alerts.evaluate_post_invocation(inv)
                     return JSONResponse(
                         status_code=resp.status_code,
-                        headers={"X-Foundry-Resource": resolved_resource, "X-Foundry-Region": resolved_region},
+                        headers={"X-Foundry-Resource": resolved_resource, "X-Foundry-Region": resolved_region, **budget_extra_hdrs},
                         content=resp_json,
                     )
                 except Exception as exc:
@@ -1002,7 +1078,7 @@ class GovernedInferenceProxy:
             )
             self.alerts.evaluate_post_invocation(inv)
 
-            res_hdrs = {"X-Foundry-Resource": resolved_resource, "X-Foundry-Region": resolved_region}
+            res_hdrs = {"X-Foundry-Resource": resolved_resource, "X-Foundry-Region": resolved_region, **budget_extra_hdrs}
 
             if is_stream:
                 async def _twin_sse() -> AsyncIterator[bytes]:

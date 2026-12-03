@@ -28,7 +28,7 @@ from .benchmark_and_arena import BenchmarkAndFinOpsEngine
 from .crypto_and_redaction import mask_webhook_url, redact_sensitive_text
 from .database import Database, hash_virtual_key, utc_now_iso
 from .github_copilot_governance import GitHubCopilotGovernanceEngine
-from .harness_and_onboarding import EcosystemHarnessAndOnboardingEngine
+from .harness_and_onboarding import POLICY_TEMPLATES, EcosystemHarnessAndOnboardingEngine
 from .ledger_and_topology import UnifiedLedgerAndTopologyEngine
 from .local_radar_and_vault import LocalRadarAndConfigVault
 from .multi_account_and_consent import MultiAccountAndConsentEngine
@@ -42,6 +42,8 @@ from .schemas import (
     AzCliInstallRequest,
     BenchmarkRunRequest,
     BlueprintExecuteRequest,
+    BurstGrantCreateRequest,
+    BurstGrantDecisionRequest,
     CloudAccountCreateRequest,
     CloudAccountPatchRequest,
     CodexFleetConfigUpdate,
@@ -61,12 +63,18 @@ from .schemas import (
     KeyHygieneApproveRequest,
     LocalHardenRequest,
     LocalScanRequest,
+    MeBootstrapRegenRequest,
+    MeClientPostureUploadRequest,
+    MeLoginRequest,
     MeSecurityCheckupRequest,
     NotificationChannelConfig,
+    OnboardingAckRequest,
+    OnboardingLeaseRequest,
     OnboardingLinkCreateRequest,
     OnboardingRedeemRequest,
     PricingUpsertRequest,
     PrincipalCreateRequest,
+    PrincipalOffboardRequest,
     PrincipalPatchRequest,
     PrincipalRotateKeyRequest,
     ResourceAuthMigrationRequest,
@@ -76,6 +84,7 @@ from .schemas import (
     SentinelCountermeasureRequest,
     SentinelPolicyUpdateRequest,
     SentinelSimulateAttackRequest,
+    TeamQuotaUpsertRequest,
     TelemetryBusinessEventRequest,
     TelemetryIngestRequest,
     VaultRollbackRequest,
@@ -249,7 +258,16 @@ def create_app(db_path: str | None = None) -> FastAPI:
             return resp
 
         is_employee_or_canary_api = (
-            path in ("/api/v1/onboarding/verify", "/api/v1/onboarding/redeem", "/api/v1/onboarding/bootstrap.sh", "/api/v1/debug/secrets")
+            path
+            in (
+                "/api/v1/onboarding/verify",
+                "/api/v1/onboarding/redeem",
+                "/api/v1/onboarding/bootstrap.sh",
+                "/api/v1/onboarding/bootstrap.ps1",
+                "/api/v1/onboarding/lease",
+                "/api/v1/onboarding/ack",
+                "/api/v1/debug/secrets",
+            )
             or path.startswith("/api/v1/me/")
         )
         if require_console_auth and path.startswith("/api/v1/") and not path.startswith(("/api/v1/health", "/api/v1/auth/")) and not is_employee_or_canary_api:
@@ -270,7 +288,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 (path == "/api/v1/codex/profile" and request.query_params.get("preview_only", "false").lower() != "true")
                 or (path.startswith("/api/v1/gateways/") and path.endswith("/credentials"))
                 or (path.startswith("/api/v1/principals/") and path.endswith("/copy-key"))
-                or path in ("/api/v1/security/key-hygiene", "/api/v1/onboarding/links", "/api/v1/sentinel/overview")
+                or path.startswith("/api/v1/admin/me-preview/")
+                or path in ("/api/v1/security/key-hygiene", "/api/v1/onboarding/links", "/api/v1/jml/roster", "/api/v1/sentinel/overview")
             )
             if (request.method in ("POST", "PUT", "PATCH", "DELETE") or is_sensitive_get) and sess["role"] != "admin":
                 return JSONResponse(status_code=403, content={"detail": "Admin role required for mutating or credential-export operations", "code": "forbidden_role"})
@@ -1384,6 +1403,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
             row = conn.execute("SELECT * FROM principals WHERE id = ?", (principal_id,)).fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Principal not found")
+            if str(row["status"]) == "offboarded":
+                raise HTTPException(status_code=400, detail="Offboarded employee cannot be modified directly; issue a fresh onboarding invite if re-hired.")
+            tpl = POLICY_TEMPLATES.get(req.policy_template_id or "") if req.policy_template_id else None
+            team_v = req.team.strip() if req.team is not None else row["team"]
+            disp_v = req.display_name.strip() if req.display_name is not None else row["display_name"]
+            tpl_id_v = tpl["id"] if tpl else (row["policy_template_id"] if "policy_template_id" in row.keys() else "tpl-senior-eng")
+            subj_v = tpl["subject_type"] if tpl else (row["subject_type"] if "subject_type" in row.keys() else "employee")
             regions = json.dumps(req.allowed_regions) if req.allowed_regions is not None else row["allowed_regions_json"]
             models = json.dumps(req.allowed_models) if req.allowed_models is not None else row["allowed_models_json"]
             resources_j = (
@@ -1392,23 +1418,51 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 else (row["allowed_resources_json"] if "allowed_resources_json" in row.keys() else '["*"]')
             )
             ips = json.dumps(req.allowed_ips) if req.allowed_ips is not None else row["allowed_ips_json"]
-            rpm = req.rpm_limit if req.rpm_limit is not None else row["rpm_limit"]
-            tpm = req.tpm_limit if req.tpm_limit is not None else row["tpm_limit"]
-            budget = float(req.daily_budget_usd) if req.daily_budget_usd is not None else row["daily_budget_usd"]
-            m_budget = float(req.monthly_budget_usd) if req.monthly_budget_usd is not None else float(row["monthly_budget_usd"] or 500.0)
+            rpm = req.rpm_limit if req.rpm_limit is not None else (int(tpl["rpm_limit"]) if tpl else row["rpm_limit"])
+            tpm = req.tpm_limit if req.tpm_limit is not None else (int(tpl["tpm_limit"]) if tpl else row["tpm_limit"])
+            budget = float(req.daily_budget_usd) if req.daily_budget_usd is not None else (float(tpl["daily_budget_usd"]) if tpl else row["daily_budget_usd"])
+            m_budget = float(req.monthly_budget_usd) if req.monthly_budget_usd is not None else (float(tpl["monthly_budget_usd"]) if tpl else float(row["monthly_budget_usd"] or 500.0))
+            max_ctx = req.max_context_tokens if req.max_context_tokens is not None else (int(tpl["max_context_tokens"]) if tpl else int(row["max_context_tokens"] or 0))
+            econ_fb = req.economy_fallback_model if req.economy_fallback_model is not None else (str(tpl["economy_fallback_model"]) if tpl else str(row["economy_fallback_model"] or ""))
+            exp_v = req.expires_at if req.expires_at is not None else str(row["expires_at"] or "")
             status = req.status if req.status is not None else row["status"]
             auth_mode = req.auth_mode if req.auth_mode is not None else row["auth_mode"]
             exceeded_until = "" if req.status == "active" else row["budget_exceeded_until"]
             conn.execute(
                 """
                 UPDATE principals
-                SET allowed_regions_json = ?, allowed_models_json = ?, allowed_resources_json = ?, allowed_ips_json = ?,
+                SET team = ?, display_name = ?, policy_template_id = ?, subject_type = ?,
+                    allowed_regions_json = ?, allowed_models_json = ?, allowed_resources_json = ?, allowed_ips_json = ?,
                     rpm_limit = ?, tpm_limit = ?, daily_budget_usd = ?, monthly_budget_usd = ?,
-                    status = ?, auth_mode = ?, budget_exceeded_until = ?
+                    max_context_tokens = ?, economy_fallback_model = ?, expires_at = ?,
+                    status = ?, auth_mode = ?, budget_exceeded_until = ?,
+                    policy_revision = COALESCE(policy_revision, 1) + 1
                 WHERE id = ?
                 """,
-                (regions, models, resources_j, ips, rpm, tpm, budget, m_budget, status, auth_mode, exceeded_until, principal_id),
+                (
+                    team_v,
+                    disp_v,
+                    tpl_id_v,
+                    subj_v,
+                    regions,
+                    models,
+                    resources_j,
+                    ips,
+                    rpm,
+                    tpm,
+                    budget,
+                    m_budget,
+                    max_ctx,
+                    econ_fb,
+                    exp_v,
+                    status,
+                    auth_mode,
+                    exceeded_until,
+                    principal_id,
+                ),
             )
+            if status == "frozen":
+                conn.execute("DELETE FROM me_sessions WHERE principal_id = ?", (principal_id,))
             full_updated = dict(conn.execute("SELECT * FROM principals WHERE id = ?", (principal_id,)).fetchone())
         b.azure_ctl.sync_gateway_client_subkey_state(full_updated)
         updated = dict(full_updated)
@@ -1421,6 +1475,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
         updated["allowed_resources"] = json.loads(updated.pop("allowed_resources_json", '["*"]'))
         updated["allowed_ips"] = json.loads(updated.pop("allowed_ips_json"))
         return updated
+
+    @app.post("/api/v1/principals/{principal_id}/offboard")
+    def offboard_principal_api(principal_id: str, req: PrincipalOffboardRequest) -> dict[str, Any]:
+        try:
+            return ctx().ecosystem.offboard_principal(principal_id, req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # --- 4. Local AI Radar, 5D Security Scanner & Encrypted Git-Like Multi-Version Vault ---
     @app.post("/api/v1/local/scan")
@@ -1903,20 +1966,50 @@ def create_app(db_path: str | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # --- 8B. v6.0 Universal AI Coding Harnesses, 1-Link Onboarding, Personal `/me` 5W1H & Platform AI Sentinel ---
+    # --- 8B. v6.1 Universal AI Coding Harnesses, Unified JML Roster, 2-Phase Onboarding, `/me` 5W1H & AI Sentinel ---
     def _require_employee_principal(request: Request) -> dict[str, Any]:
-        raw_vk = (
+        raw_tok = (
             request.headers.get("X-FG-Me-Token", "")
             or request.headers.get("Authorization", "").replace("Bearer ", "")
         ).strip()
-        if not raw_vk:
-            raise HTTPException(status_code=401, detail="Personal sub-key (fg-vk-*) required")
-        p = ctx().db.find_principal_by_virtual_key(raw_vk)
+        if not raw_tok:
+            raise HTTPException(status_code=401, detail="Personal session or sub-key required")
+        p = ctx().ecosystem.resolve_me_principal(raw_tok)
         if not p or int(p.get("is_system_bridge") or 0) == 1:
-            raise HTTPException(status_code=401, detail="Invalid or expired personal sub-key")
+            raise HTTPException(status_code=401, detail="Invalid or expired personal session / sub-key")
+        if str(p.get("subject_type") or "") == "ci_bot":
+            raise HTTPException(status_code=403, detail="CI/CD service principal is not permitted to use interactive /me portal")
         if p.get("status") != "active":
-            raise HTTPException(status_code=403, detail="Personal sub-key is currently frozen")
+            raise HTTPException(status_code=403, detail=f"Account is currently {p.get('status')}")
+        if p.get("expires_at") and str(p["expires_at"]) <= utc_now_iso():
+            raise HTTPException(status_code=403, detail="Temporary access lease expired")
         return p
+
+    @app.get("/api/v1/jml/roster")
+    def get_jml_roster_api() -> dict[str, Any]:
+        return ctx().ecosystem.list_jml_roster()
+
+    @app.put("/api/v1/jml/team-quotas")
+    def upsert_team_quota_api(req: TeamQuotaUpsertRequest) -> dict[str, Any]:
+        return ctx().ecosystem.upsert_team_quota(req)
+
+    @app.post("/api/v1/jml/burst-grants/{grant_id}/decide")
+    def decide_burst_grant_api(grant_id: str, req: BurstGrantDecisionRequest) -> dict[str, Any]:
+        try:
+            return ctx().ecosystem.decide_burst_grant(grant_id, req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/v1/admin/me-preview/{principal_id}")
+    def admin_preview_employee_me_dashboard_api(principal_id: str, response: Response, window_hours: int = 168) -> dict[str, Any]:
+        """Zero-Key Admin Read-Only Preview: lets IT Admin inspect any employee's `/me` 5W1H view without knowing their plaintext `fg-vk-*`!"""
+        response.headers["Cache-Control"] = "no-store"
+        b = ctx()
+        with b.db.connect() as conn:
+            row = conn.execute("SELECT * FROM principals WHERE id = ? AND COALESCE(is_system_bridge, 0) = 0", (principal_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Employee principal not found")
+        return b.ecosystem.get_personal_5w1h_dashboard(dict(row), window_hours=window_hours)
 
     @app.get("/api/v1/harnesses/catalog")
     def get_harnesses_catalog_api() -> dict[str, Any]:
@@ -1934,8 +2027,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return ctx().ecosystem.build_install_plan(req)
 
     @app.get("/api/v1/onboarding/links")
-    def list_onboarding_links_api() -> dict[str, Any]:
-        return {"items": ctx().ecosystem.list_onboarding_links()}
+    def list_onboarding_links_api(include_revoked: bool = False) -> dict[str, Any]:
+        return {"items": ctx().ecosystem.list_onboarding_links(include_revoked=include_revoked)}
 
     @app.post("/api/v1/onboarding/links")
     def create_onboarding_link_api(req: OnboardingLinkCreateRequest, response: Response) -> dict[str, Any]:
@@ -1944,6 +2037,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
             return ctx().ecosystem.create_onboarding_link(req)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/v1/onboarding/links/{link_id}")
+    def revoke_onboarding_link_api(link_id: str) -> dict[str, Any]:
+        return ctx().ecosystem.revoke_onboarding_link(link_id)
 
     @app.get("/api/v1/onboarding/verify")
     def verify_onboarding_token_api(token: str = Query(..., min_length=8)) -> dict[str, Any]:
@@ -1969,11 +2066,83 @@ def create_app(db_path: str | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/v1/onboarding/bootstrap.ps1")
+    def render_onboarding_windows_ps1_api(request: Request, code: str = Query(..., min_length=8)) -> PlainTextResponse:
+        base_u = f"{request.url.scheme}://{request.url.netloc}" if request.url.netloc else ""
+        try:
+            txt = ctx().ecosystem.render_windows_bootstrap_ps1(code, public_base_url=base_u)
+            return PlainTextResponse(content=txt, headers={"Cache-Control": "no-store"})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/onboarding/lease")
+    def lease_onboarding_credentials_api(request: Request, req: OnboardingLeaseRequest, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        b = ctx()
+        base_u = f"{request.url.scheme}://{request.url.netloc}" if request.url.netloc else ""
+        try:
+            return b.ecosystem.lease_bootstrap_credentials(req, public_base_url=base_u)
+        except PermissionError as exc:
+            b.sentinel.record_event(
+                layer="L1_BEHAVIOR",
+                event_type="bootstrap_cross_device_replay",
+                severity="high",
+                source_ip=b.proxy._extract_client_ip(request),
+                endpoint="/api/v1/onboarding/lease",
+                user_agent=request.headers.get("User-Agent", ""),
+                detail=str(exc),
+            )
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/onboarding/ack")
+    def ack_onboarding_completion_api(req: OnboardingAckRequest) -> dict[str, Any]:
+        try:
+            return ctx().ecosystem.ack_bootstrap_completion(req)
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/me/login")
+    def login_employee_me_portal_api(req: MeLoginRequest, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return ctx().ecosystem.login_me_portal_with_key(req.virtual_key)
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+
     @app.get("/api/v1/me/dashboard")
     def get_employee_personal_dashboard_api(request: Request, response: Response, window_hours: int = 168) -> dict[str, Any]:
         response.headers["Cache-Control"] = "no-store"
         p = _require_employee_principal(request)
         return ctx().ecosystem.get_personal_5w1h_dashboard(p, window_hours=window_hours)
+
+    @app.post("/api/v1/me/regenerate-bootstrap")
+    def regenerate_employee_bootstrap_api(request: Request, req: MeBootstrapRegenRequest, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        p = _require_employee_principal(request)
+        base_u = req.public_base_url or (f"{request.url.scheme}://{request.url.netloc}" if request.url.netloc else "")
+        req_copy = MeBootstrapRegenRequest(selected_harnesses=req.selected_harnesses, public_base_url=base_u)
+        return ctx().ecosystem.regenerate_employee_bootstrap(p, req_copy)
+
+    @app.get("/api/v1/me/client-manifest")
+    def get_employee_client_manifest_api(request: Request, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        p = _require_employee_principal(request)
+        base_u = f"{request.url.scheme}://{request.url.netloc}" if request.url.netloc else ""
+        return ctx().ecosystem.get_client_manifest(p, public_base_url=base_u)
+
+    @app.post("/api/v1/me/posture-attestation")
+    def upload_employee_client_posture_api(request: Request, req: MeClientPostureUploadRequest) -> dict[str, Any]:
+        p = _require_employee_principal(request)
+        return ctx().ecosystem.upload_client_posture(p, req)
+
+    @app.post("/api/v1/me/burst-grants")
+    def create_employee_burst_grant_api(request: Request, req: BurstGrantCreateRequest) -> dict[str, Any]:
+        p = _require_employee_principal(request)
+        return ctx().ecosystem.request_burst_grant(p, req)
 
     @app.post("/api/v1/me/rotate-key")
     def rotate_employee_personal_key_api(request: Request, response: Response) -> dict[str, Any]:
@@ -1985,21 +2154,28 @@ def create_app(db_path: str | None = None) -> FastAPI:
         sync_keys = dict(b.db.get_setting("codex_sync_keys") or {})
         sync_keys[str(p["id"])] = b.db.encrypt_secret(new_vk)
         b.db.set_setting("codex_sync_keys", sync_keys)
+        me_sess = b.ecosystem.mint_me_portal_session(str(p["id"]))
         return {
             "principal_id": p["id"],
             "email": p["email"],
             "virtual_key_once": new_vk,
+            "me_portal_session_token": me_sess,
             "virtual_key_masked": rot["virtual_key_masked"],
             "prev_key_expires_at": rot["grace_expires_at"],
         }
 
     @app.post("/api/v1/me/security-checkup")
     def run_employee_security_checkup_api(request: Request, req: MeSecurityCheckupRequest) -> dict[str, Any]:
+        b = ctx()
         p = _require_employee_principal(request)
+        c_ip = b.proxy._extract_client_ip(request)
+        is_local = c_ip in ("127.0.0.1", "::1", "testclient") and (request.url.hostname or "127.0.0.1") in ("127.0.0.1", "localhost", "testserver")
         try:
-            return ctx().ecosystem.run_personal_security_checkup(p, req)
+            return b.ecosystem.run_personal_security_checkup(p, req, is_localhost_caller=is_local)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/sentinel/overview")
     def get_sentinel_overview_api() -> dict[str, Any]:

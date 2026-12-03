@@ -141,5 +141,14 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
     expect(ledgerHub).not.toContain('sessionStorage.getItem("fg_console_session")');
     expect(ledgerHub).toContain("hop_trace");
     expect(ledgerHub).toContain("utc_offset_minutes");
+
+    const jmlSource = RAW_TSX_MODULES["./components/EcosystemAndPersonalView.tsx"] || "";
+    expect(jmlSource).toContain("fg_me_session_v1");
+    expect(jmlSource).toContain("allowed_chat_models");
+    expect(jmlSource).toContain("/api/v1/admin/me-preview/");
+    expect(jmlSource).toContain("/api/v1/jml/roster");
+    expect(jmlSource).toContain("/offboard");
+    expect(jmlSource).not.toContain("{oneTimeBackupKey}");
+    expect(jmlSource).not.toContain("{body.me_session_token_once}");
   });
 });

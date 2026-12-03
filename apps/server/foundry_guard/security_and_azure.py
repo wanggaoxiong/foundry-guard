@@ -3862,6 +3862,56 @@ class AzureFoundryControlEngine:
             "sync_result": sync_res,
         }
 
+    def _resolve_local_gateway_dir(
+        self,
+        engine: str,
+        port: int,
+        state_base: Path,
+        extra_search_dirs: list[Path] | None = None,
+    ) -> Path:
+        """
+        Resolves the authoritative local gateway directory. If a secondary Foundry Guard instance (e.g. `:18787`
+        branch preview) adopts an already-running container provisioned by `:8787`, automatically discovers the
+        running container's `gateway-credentials.env` so `:18787` reuses the real keys instead of hitting HTTP 401!
+        """
+        primary = state_base / f"gateway-{engine}-{port}"
+        if (primary / "gateway-credentials.env").is_file() and (primary / "docker-compose.yml").is_file():
+            return primary
+
+        candidates: list[Path] = []
+        if extra_search_dirs:
+            candidates.extend(extra_search_dirs)
+
+        if self.mode != "twin" and "pytest" not in str(state_base):
+            dk_prefix = self._docker_cmd_prefix()
+            if dk_prefix:
+                try:
+                    ps_p = subprocess.run(
+                        [*dk_prefix, "ps", "--filter", f"publish={port}", "--format", '{{.Label "com.docker.compose.project.working_dir"}}'],
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                        check=False,
+                    )
+                    for ln in ps_p.stdout.splitlines():
+                        wdir = ln.strip()
+                        if wdir:
+                            candidates.append(Path(wdir))
+                except Exception:
+                    pass
+            candidates.extend(
+                [
+                    Path.home() / "foundry-guard" / ".foundry-guard-data" / f"gateway-{engine}-{port}",
+                    Path.home() / ".foundry-guard-data" / f"gateway-{engine}-{port}",
+                    Path("/var/lib/foundry-guard") / f"gateway-{engine}-{port}",
+                ]
+            )
+
+        for cand in candidates:
+            if (cand / "gateway-credentials.env").is_file():
+                return cand
+        return primary
+
     def get_gateway_credentials(self, node_id: str, reveal_raw: bool = False) -> dict[str, Any]:
         with self.db.connect() as conn:
             row = conn.execute(
@@ -3891,7 +3941,11 @@ class AzureFoundryControlEngine:
         client_key = self.db.decrypt_secret(str(node.get("client_key_enc") or "")) if node.get("client_key_enc") else ""
         newapi_root_pw = ""
         state_base = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
-        local_dir = state_base / f"gateway-{node['engine']}-{node['port']}"
+        local_dir = (
+            self._resolve_local_gateway_dir(str(node["engine"]), int(node["port"]), state_base)
+            if node["target_type"] == "local"
+            else (state_base / f"gateway-{node['engine']}-{node['port']}")
+        )
         cred_env = local_dir / "gateway-credentials.env"
 
         if node["target_type"] == "local" and cred_env.is_file():
@@ -4088,6 +4142,70 @@ class AzureFoundryControlEngine:
                         "max_tokens": 32,
                     },
                 )
+            # Co-Located Multi-Port Self-Heal (e.g. `:18787` adopting `:8787`'s running LiteLLM/NewAPI container):
+            # If `:18787` previously generated a mismatched random key and hit HTTP 401, automatically adopt the
+            # authoritative `gateway-credentials.env` from the running container's working directory and retry!
+            if resp.status_code == 401:
+                with self.db.connect() as conn:
+                    g_row = conn.execute(
+                        "SELECT engine, target_type, port FROM gateway_nodes WHERE id = ? LIMIT 1",
+                        (node_id,),
+                    ).fetchone()
+                if g_row and str(g_row["target_type"]) == "local":
+                    sb = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
+                    coloc_env = self._resolve_local_gateway_dir(str(g_row["engine"]), int(g_row["port"]), sb) / "gateway-credentials.env"
+                    if coloc_env.is_file():
+                        d_adm = ""
+                        d_cli = ""
+                        for ln in coloc_env.read_text(encoding="utf-8", errors="ignore").splitlines():
+                            if ln.startswith("GATEWAY_ADMIN_KEY="):
+                                d_adm = ln.split("=", 1)[1].strip()
+                            elif ln.startswith("NEWAPI_CLIENT_KEY=") and str(g_row["engine"]) == "newapi":
+                                d_cli = ln.split("=", 1)[1].strip()
+                            elif ln.startswith("LITELLM_CLIENT_KEY=") and str(g_row["engine"]) == "litellm":
+                                d_cli = ln.split("=", 1)[1].strip()
+                        healed_inf = d_cli or d_adm
+                        if healed_inf and healed_inf != inf_key:
+                            with self.db.connect() as conn:
+                                conn.execute(
+                                    """
+                                    UPDATE gateway_node_credentials
+                                    SET admin_key = CASE WHEN ? != '' THEN ? ELSE admin_key END,
+                                        client_key_enc = CASE WHEN ? != '' THEN ? ELSE client_key_enc END,
+                                        client_key_masked = CASE WHEN ? != '' THEN ? ELSE client_key_masked END
+                                    WHERE node_id = ?
+                                    """,
+                                    (
+                                        d_adm,
+                                        self.db.encrypt_secret(d_adm) if d_adm else "",
+                                        d_cli,
+                                        self.db.encrypt_secret(d_cli) if d_cli else "",
+                                        d_cli,
+                                        _mask_secret(d_cli) if d_cli else "",
+                                        node_id,
+                                    ),
+                                )
+                            cred = self.get_gateway_credentials(node_id, reveal_raw=True)
+                            inf_key = str(cred.get("inference_api_key") or healed_inf)
+                            inf_masked = str(cred.get("inference_api_key_masked") or _mask_secret(inf_key))
+                            curl_cmd_masked = (
+                                f"curl -sS {endpoint}/v1/chat/completions \\\n"
+                                f'  -H "Authorization: Bearer {inf_masked}" \\\n'
+                                '  -H "Content-Type: application/json" \\\n'
+                                f'  -d \'{{"model":"{chosen_model}","messages":[{{"role":"user","content":"Ping via {cred["engine"].upper()}"}}]}}\''
+                            )
+                            t0 = time.perf_counter()
+                            with build_resilient_http_client() as http_heal:
+                                resp = http_heal.post(
+                                    f"{endpoint}/v1/chat/completions",
+                                    headers={"Authorization": f"Bearer {inf_key}", "Content-Type": "application/json"},
+                                    json={
+                                        "model": chosen_model,
+                                        "messages": [{"role": "user", "content": prompt_text}],
+                                        "max_tokens": 32,
+                                    },
+                                )
+
             # Zero-Click Self-Heal: if NewAPI distributor reports missing channel/abilities (e.g. upgraded from v5.3.0),
             # automatically re-sync channels with Read-After-Write verification and retry on a fresh socket!
             if (
@@ -4772,7 +4890,8 @@ class AzureFoundryControlEngine:
         existing_db_key = self.db.decrypt_secret(str(cred_row["admin_key"])) if (cred_row and cred_row["admin_key"]) else ""
         existing_disk_key = ""
         if req.target_type == "local":
-            cred_env_path = local_install_dir / "gateway-credentials.env"
+            resolved_env_dir = self._resolve_local_gateway_dir(req.engine, port, state_base)
+            cred_env_path = resolved_env_dir / "gateway-credentials.env"
             if cred_env_path.is_file():
                 for line in cred_env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
                     if line.startswith("GATEWAY_ADMIN_KEY="):

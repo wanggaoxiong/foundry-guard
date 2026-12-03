@@ -3532,10 +3532,24 @@ def test_v600_harnesses_one_link_onboarding_personal_5w1h_and_ai_sentinel_tarpit
         boot_cmd = redeemed["bootstrap_command_macos_linux"]
         code_param = boot_cmd.split("code=", 1)[1].split("'", 1)[0].split('"', 1)[0].split(" ", 1)[0]
 
-        # One-time bootstrap script works once and rejects replay!
+        # Two-phase device-bound bootstrap: retryable on same device before ack, and locked after ack!
         sh1 = lc.get(f"/api/v1/onboarding/bootstrap.sh?code={code_param}")
         assert sh1.status_code == 200
         assert "FG_VIRTUAL_KEY=" in sh1.text
+        lease1 = lc.post("/api/v1/onboarding/lease", json={"code": code_param, "device_fp": "devfp-bob-mac-001"})
+        assert lease1.status_code == 200
+        assert lease1.json()["virtual_key"].startswith("fg-vk-")
+        ack1 = lc.post(
+            "/api/v1/onboarding/ack",
+            json={
+                "code": code_param,
+                "device_fp": "devfp-bob-mac-001",
+                "hostname": "bob-mbp",
+                "os_family": "macos",
+                "installed_harnesses": ["codex", "claude-code"],
+            },
+        )
+        assert ack1.status_code == 200
         sh2 = lc.get(f"/api/v1/onboarding/bootstrap.sh?code={code_param}")
         assert sh2.status_code == 400
 
@@ -3632,6 +3646,331 @@ def test_v600_harnesses_one_link_onboarding_personal_5w1h_and_ai_sentinel_tarpit
         assert rel_resp.json()["status"] == "released"
         ov_after = lc.get("/api/v1/sentinel/overview", headers=adm_hdr).json()
         assert all(c["target_value"] != "198.51.100.77" for c in ov_after["countermeasures"])
+
+
+def test_v610_jml_lifecycle_rootless_bootstrap_burst_hitl_and_6surface_offboard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from foundry_guard.main import create_app
+
+    monkeypatch.setenv("FG_REQUIRE_CONSOLE_AUTH", "true")
+    monkeypatch.setenv("FG_ADMIN_PASSCODE", "v61-admin-pass-8899")
+    app = create_app(db_path=str(tmp_path / "v61-jml.db"))
+
+    with TestClient(app) as lc:
+        adm_tok = lc.post(
+            "/api/v1/auth/login",
+            json={"email": "admin@contoso.com", "passcode": "v61-admin-pass-8899", "role": "admin"},
+        ).json()["session_token"]
+        adm_hdr = {"X-FG-Session": adm_tok}
+        lc.put("/api/v1/settings/mode", headers=adm_hdr, json={"mode": "demo_sandbox"})
+
+        # Seed a non-chat deployment (embedding + realtime) to verify chat-only filtering in `/me`!
+        with app.state.demo_bundle.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO foundry_deployments (
+                    id, resource_id, resource_name, region, deployment_name, model_name,
+                    model_version, sku, capacity_tpm_k, rpm_limit, is_voice_brain, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "dep-v61-embed",
+                    "res-eastus2-01",
+                    "foundry-eastus2-prod",
+                    "eastus2",
+                    "text-embedding-3-small",
+                    "text-embedding-3-small",
+                    "1",
+                    "Standard",
+                    120,
+                    720,
+                    0,
+                    "Succeeded",
+                    "2026-12-03T00:00:00+00:00",
+                ),
+            )
+
+        # 1. Verify 11-item Harness Catalog splits `codex` (CLI) vs `codex-app` (macOS GUI) & Rootless NPM Prefix
+        cat = lc.get("/api/v1/harnesses/catalog", headers=adm_hdr).json()
+        assert cat["counts"]["total"] >= 11
+        by_id = {h["id"]: h for h in cat["items"]}
+        assert by_id["codex"]["surface_type"] == "cli"
+        assert by_id["codex-app"]["surface_type"] == "desktop_gui"
+
+        # 2. Joiner: Invite Intern (`tpl-intern`) twice -> automatically supersedes old link & keeps 1 row in JML Roster!
+        inv1 = lc.post(
+            "/api/v1/onboarding/links",
+            headers=adm_hdr,
+            json={
+                "email": "intern.lin@contoso.com",
+                "display_name": "Lin Intern",
+                "team": "Applied-AI",
+                "policy_template_id": "tpl-intern",
+                "daily_budget_usd": 1.0,
+                "allowed_models": ["*"],
+                "recommended_harnesses": ["codex", "codex-app", "claude-code"],
+            },
+        ).json()
+        inv2 = lc.post(
+            "/api/v1/onboarding/links",
+            headers=adm_hdr,
+            json={
+                "email": "intern.lin@contoso.com",
+                "display_name": "Lin Intern",
+                "team": "Applied-AI",
+                "policy_template_id": "tpl-intern",
+                "daily_budget_usd": 1.0,
+                "allowed_models": ["*"],
+                "recommended_harnesses": ["codex", "codex-app", "claude-code"],
+            },
+        ).json()
+        assert inv2["superseded_old_links"] >= 1
+        # Old superseded link token MUST fail verification!
+        assert lc.get(f"/api/v1/onboarding/verify?token={inv1['token_once']}").status_code == 400
+
+        jml_r0 = lc.get("/api/v1/jml/roster", headers=adm_hdr).json()
+        lin_rows = [r for r in jml_r0["roster"] if r["email"] == "intern.lin@contoso.com"]
+        assert len(lin_rows) == 1
+        lin_pid = lin_rows[0]["principal_id"]
+
+        # 3. Redeem & verify Two-Phase Rootless Bootstrap (`bash -n` valid, retryable on same device, 409 on cross-device!)
+        red = lc.post(
+            "/api/v1/onboarding/redeem",
+            json={
+                "token": inv2["token_once"],
+                "selected_harnesses": ["codex", "codex-app", "claude-code"],
+                "consent_confirmed": True,
+                "public_base_url": "http://127.0.0.1:18787",
+            },
+        ).json()
+        lin_vk = red["me_session_token_once"]
+        lin_portal_sess = red["me_portal_session_token"]
+        assert lin_portal_sess.startswith("fgms_")
+        code_p = red["bootstrap_command_macos_linux"].split("code=", 1)[1].split("'", 1)[0].split('"', 1)[0].split(" ", 1)[0]
+
+        sh_first = lc.get(f"/api/v1/onboarding/bootstrap.sh?code={code_p}")
+        sh_retry = lc.get(f"/api/v1/onboarding/bootstrap.sh?code={code_p}")
+        assert sh_first.status_code == 200
+        assert sh_retry.status_code == 200
+        assert 'NPM_CONFIG_PREFIX="$user_npm_dir"' in sh_first.text
+
+        # Validate generated bash script with real `bash -n`!
+        tmp_sh = tmp_path / "lin_bootstrap.sh"
+        tmp_sh.write_text(sh_first.text, encoding="utf-8")
+        subprocess.run(["bash", "-n", str(tmp_sh)], check=True)
+
+        # Device A leases -> succeeds; Device A retries -> succeeds; Device B steals code -> 409 blocked!
+        assert lc.post("/api/v1/onboarding/lease", json={"code": code_p, "device_fp": "ubuntu-devbox-lin-01"}).status_code == 200
+        assert lc.post("/api/v1/onboarding/lease", json={"code": code_p, "device_fp": "ubuntu-devbox-lin-01"}).status_code == 200
+        assert lc.post("/api/v1/onboarding/lease", json={"code": code_p, "device_fp": "attacker-rogue-host-99"}).status_code == 409
+
+        # Commit ack -> subsequent GET /bootstrap.sh returns 400!
+        assert (
+            lc.post(
+                "/api/v1/onboarding/ack",
+                json={
+                    "code": code_p,
+                    "device_fp": "ubuntu-devbox-lin-01",
+                    "hostname": "Foundry-Guard",
+                    "os_family": "linux",
+                    "installed_harnesses": ["codex"],
+                },
+            ).status_code
+            == 200
+        )
+        assert lc.get(f"/api/v1/onboarding/bootstrap.sh?code={code_p}").status_code == 400
+
+        # 4. Persistent `fgms_...` session accesses `/me`, filters out embedding models, and supports bootstrap regeneration & posture upload!
+        me_hdr = {"X-FG-Me-Token": lin_portal_sess}
+        dash = lc.get("/api/v1/me/dashboard", headers=me_hdr).json()
+        assert "text-embedding-3-small" not in dash["who"]["allowed_chat_models"]
+
+        # Selecting `text-embedding-3-small` for security checkup MUST fail closed with 400!
+        bad_chk = lc.post(
+            "/api/v1/me/security-checkup",
+            headers=me_hdr,
+            json={"use_llm": True, "authorized_model": "text-embedding-3-small"},
+        )
+        assert bad_chk.status_code == 400
+
+        # Client `fg-ctl doctor` uploads redacted posture attestation
+        att = lc.post(
+            "/api/v1/me/posture-attestation",
+            headers={"Authorization": f"Bearer {lin_vk}"},
+            json={
+                "device_fp": "ubuntu-devbox-lin-01",
+                "hostname": "Foundry-Guard",
+                "os_family": "linux",
+                "posture_score": 96,
+                "findings_count": 0,
+            },
+        )
+        assert att.status_code == 200
+        regen = lc.post("/api/v1/me/regenerate-bootstrap", headers=me_hdr, json={"selected_harnesses": ["codex"]})
+        assert regen.status_code == 200
+        assert "bootstrap.sh?code=" in regen.json()["bootstrap_command_macos_linux"]
+
+        # Admin Zero-Key `/api/v1/admin/me-preview/{principal_id}` works WITHOUT knowing `lin_vk`!
+        adm_prev = lc.get(f"/api/v1/admin/me-preview/{lin_pid}", headers=adm_hdr)
+        assert adm_prev.status_code == 200
+        assert adm_prev.json()["who"]["email"] == "intern.lin@contoso.com"
+        assert adm_prev.json()["latest_client_posture"]["posture_score"] == 96
+
+        # 5. Mover & Data-Plane Guardrails:
+        #    - Intern 128K `max_context_tokens` blocks >128K token prompt (`400`)
+        #    - Exhausting $1.00 daily budget auto-downgrades to `economy_fallback_model` (`gpt-5.4-mini`) with `X-FG-Budget-Fallback`!
+        #    - Burst Grant request + Admin HITL Approve lifts effective daily budget!
+        huge_prompt = "hello world " * 50000
+        over_ctx = lc.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {lin_vk}"},
+            json={"model": "gpt-6.2-sol", "messages": [{"role": "user", "content": huge_prompt}]},
+        )
+        assert over_ctx.status_code == 400
+        assert over_ctx.json()["error"]["code"] == "context_length_exceeded_by_policy"
+
+        # Seed ~$1.10 spend today (inside 100%~125% buffer of $1.00 daily cap) -> triggers economy_fallback_model!
+        ing = lc.post(
+            "/api/v1/telemetry/ingest",
+            headers=adm_hdr,
+            json={
+                "principal_email": "intern.lin@contoso.com",
+                "model_name": "gpt-6.2-sol",
+                "deployment_name": "gpt-6.2-sol",
+                "usage": {"input_tokens": 250000, "output_tokens": 25000},
+            },
+        )
+        assert ing.status_code == 200
+
+        fb_call = lc.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {lin_vk}"},
+            json={"model": "gpt-6.2-sol", "messages": [{"role": "user", "content": "small test"}]},
+        )
+        assert fb_call.status_code == 200
+        assert "gpt-6.2-sol->" in (fb_call.headers.get("X-FG-Budget-Fallback") or "")
+
+        # Employee requests +$10 Burst Grant -> Admin HITL Approves -> effective daily budget becomes $11.00 (no longer fallback)!
+        bg_req = lc.post(
+            "/api/v1/me/burst-grants",
+            headers=me_hdr,
+            json={"requested_usd": 10.0, "duration_hours": 12, "reason": "Benchmarking sprint"},
+        ).json()
+        dec = lc.post(
+            f"/api/v1/jml/burst-grants/{bg_req['id']}/decide",
+            headers=adm_hdr,
+            json={"approve": True},
+        )
+        assert dec.status_code == 200
+
+        full_call = lc.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {lin_vk}"},
+            json={"model": "gpt-6.2-sol", "messages": [{"role": "user", "content": "post-burst full model"}]},
+        )
+        assert full_call.status_code == 200
+        assert full_call.headers.get("X-FG-Budget-Fallback") is None
+
+        # 6. Leaver: 6-Surface Atomic Offboard -> kills `lin_vk`, kills `lin_portal_sess`, blocks `/join` resurrection, keeps audit ledger!
+        off = lc.post(
+            f"/api/v1/principals/{lin_pid}/offboard",
+            headers=adm_hdr,
+            json={"reason": "Internship completed"},
+        )
+        assert off.status_code == 200
+        assert off.json()["status"] == "offboarded"
+        assert off.json()["audit_receipt"]["historical_ledger_preserved"] is True
+
+        # Surface 1: Virtual key rejected on `/v1/chat/completions`
+        assert (
+            lc.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {lin_vk}"},
+                json={"model": "gpt-5.4", "messages": [{"role": "user", "content": "hi"}]},
+            ).status_code
+            in (401, 403)
+        )
+        # Surface 2: Persistent `/me` session token rejected
+        assert lc.get("/api/v1/me/dashboard", headers=me_hdr).status_code == 401
+        # Surface 3: Attempting to re-redeem old `/join` link CANNOT resurrect offboarded principal!
+        assert (
+            lc.post(
+                "/api/v1/onboarding/redeem",
+                json={"token": inv2["token_once"], "selected_harnesses": ["codex"], "consent_confirmed": True},
+            ).status_code
+            in (400, 403)
+        )
+        # Historical ledger audit row remains intact!
+        with app.state.demo_bundle.db.connect() as conn:
+            cnt = conn.execute(
+                "SELECT COUNT(*) AS c FROM request_ledger WHERE LOWER(principal_email) = 'intern.lin@contoso.com'"
+            ).fetchone()["c"]
+            assert int(cnt) >= 2
+
+        # 7. Co-Located Multi-Port Gateway 401 Self-Heal (`:18787` adopting `:8787`'s running LiteLLM/NewAPI container):
+        from foundry_guard import security_and_azure
+
+        gw_coloc = lc.post(
+            "/api/v1/gateways/bootstrap",
+            headers=adm_hdr,
+            json={"target_type": "local", "engine": "litellm", "port": 59688, "dry_run": True},
+        ).json()
+        nid_coloc = gw_coloc["node_id"]
+        # Simulate `:8787` owning the real container key in a sibling directory while `:18787` had a stale random key
+        primary_8787_dir = tmp_path / "fg-8787-data" / "gateway-litellm-59688"
+        primary_8787_dir.mkdir(parents=True)
+        (primary_8787_dir / "gateway-credentials.env").write_text(
+            "GATEWAY_ADMIN_KEY=sk-fg-real8787masterkey\nLITELLM_CLIENT_KEY=sk-litellm-real8787client\n",
+            encoding="utf-8",
+        )
+        # Remove `:18787`'s dry-run env so `_resolve_local_gateway_dir` adopts `:8787`'s authoritative env
+        for f_rm in (tmp_path / "gateway-litellm-59688").glob("*"):
+            f_rm.unlink()
+
+        orig_resolve = app.state.demo_bundle.azure_ctl._resolve_local_gateway_dir
+        monkeypatch.setattr(
+            app.state.demo_bundle.azure_ctl,
+            "_resolve_local_gateway_dir",
+            lambda eng, prt, sb, extra_search_dirs=None: orig_resolve(eng, prt, sb, [primary_8787_dir]),
+        )
+
+        class _ColocResp:
+            def __init__(self, code: int, body: dict) -> None:
+                self.status_code = code
+                self._body = body
+                self.text = json.dumps(body)
+
+            def json(self) -> dict:
+                return self._body
+
+        class _ColocHttp:
+            def __init__(self, *a: object, **kw: object) -> None:
+                pass
+
+            def __enter__(self) -> "_ColocHttp":
+                return self
+
+            def __exit__(self, *a: object) -> None:
+                return None
+
+            def post(self, url: str, headers: dict | None = None, json: dict | None = None, **kw: object) -> _ColocResp:  # noqa: A002
+                auth_v = (headers or {}).get("Authorization", "")
+                if "sk-litellm-real8787client" in auth_v:
+                    return _ColocResp(200, {"choices": [{"message": {"content": "200 OK via adopted :8787 container key!"}}]})
+                return _ColocResp(401, {"error": {"message": "Authentication Error, Invalid proxy server token passed"}})
+
+        monkeypatch.setattr(security_and_azure, "build_resilient_http_client", _ColocHttp)
+        healed_tr = lc.post(
+            f"/api/v1/gateways/{nid_coloc}/test-inference",
+            headers=adm_hdr,
+            json={"model": "gpt-5.4"},
+        ).json()
+        assert healed_tr["ok"] is True
+        assert healed_tr["status_code"] == 200
+        assert "adopted :8787" in healed_tr["reply_preview"]
+
+
 
 
 

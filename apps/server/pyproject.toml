@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "foundry-guard-server"
-version = "6.0.0"
+version = "6.1.0"
 description = "Azure Foundry Security Governance, 4D Telemetry, Voice Copilot, Local Vault & Gateway Bootstrapper"
 readme = "README.md"
 requires-python = ">=3.11"

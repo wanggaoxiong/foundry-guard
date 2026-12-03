@@ -281,6 +281,13 @@ fi
 if [[ "$EXISTING_DETECTED" == "true" ]]; then
   ensure_linux_imds_shield
   log_step "Step 3/5 Existing ${ENGINE} instance detected (${DETECTION_SOURCE}) -> Entering Adopt Mode (skipping installation)."
+  if [[ "$ENGINE" == "newapi" && "$DOCKER_RUNNING" == "true" && "$DRY_RUN" != "true" && -f "${INSTALL_DIR}/docker-compose.yml" && -n "$ADMIN_KEY" ]]; then
+    SAFE_ADOPT_KEY="$(printf '%s' "$ADMIN_KEY" | tr -cd 'a-zA-Z0-9_-')"
+    if [[ -n "$SAFE_ADOPT_KEY" ]]; then
+      (cd "$INSTALL_DIR" && run_docker compose exec -T postgres psql -U newapi -d newapi -c "UPDATE users SET access_token = '${SAFE_ADOPT_KEY}' WHERE id = 1 AND (access_token IS NULL OR access_token = '');" </dev/null >/dev/null 2>&1 || true)
+      (cd "$INSTALL_DIR" && run_docker compose exec -T redis redis-cli FLUSHDB </dev/null >/dev/null 2>&1 || true)
+    fi
+  fi
   # Optional non-destructive channel registration when Azure endpoint + admin key are supplied
   if [[ "$SKIP_INLINE_CHANNEL" != "true" && -n "$AZURE_ENDPOINT" && -n "$AZURE_API_KEY" && -n "$ADMIN_KEY" && "$DRY_RUN" != "true" ]]; then
     if [[ "$ENGINE" == "litellm" ]]; then
@@ -295,7 +302,10 @@ if [[ "$EXISTING_DETECTED" == "true" ]]; then
         -H "Authorization: Bearer ${ADMIN_KEY}" \
         -H "New-Api-User: 1" \
         -H "Content-Type: application/json" \
-        -d "{\"name\":\"foundry-${AZURE_MODEL}\",\"type\":1,\"key\":\"${AZURE_API_KEY}\",\"base_url\":\"${AZURE_ENDPOINT}\",\"models\":\"${AZURE_MODEL}\"}" >/dev/null || true
+        -d "{\"mode\":\"single\",\"channel\":{\"name\":\"foundry-${AZURE_MODEL}\",\"type\":1,\"group\":\"default\",\"status\":1,\"key\":\"${AZURE_API_KEY}\",\"base_url\":\"${AZURE_ENDPOINT%/v1}\",\"models\":\"${AZURE_MODEL}\"}}" >/dev/null || true
+      curl -s -X POST "http://127.0.0.1:${PORT}/api/channel/fix" \
+        -H "Authorization: Bearer ${ADMIN_KEY}" \
+        -H "New-Api-User: 1" >/dev/null || true
     fi
   fi
   emit_json "adopted" "true" "Existing ${ENGINE} detected via ${DETECTION_SOURCE}; skipped duplicate installation and adopted cleanly."
@@ -600,7 +610,10 @@ if [[ "$DOCKER_RUNNING" == "true" ]]; then
       -H "Authorization: Bearer ${ADMIN_KEY}" \
       -H "New-Api-User: 1" \
       -H "Content-Type: application/json" \
-      -d "{\"name\":\"foundry-guard-bridge\",\"type\":1,\"key\":\"${AZURE_API_KEY}\",\"base_url\":\"${AZURE_ENDPOINT}\",\"models\":\"${AZURE_MODEL}\"}" >/dev/null || true
+      -d "{\"mode\":\"single\",\"channel\":{\"name\":\"foundry-guard-bridge\",\"type\":1,\"group\":\"default\",\"status\":1,\"key\":\"${AZURE_API_KEY}\",\"base_url\":\"${AZURE_ENDPOINT%/v1}\",\"models\":\"${AZURE_MODEL}\"}}" >/dev/null || true
+    curl -s -X POST "http://127.0.0.1:${PORT}/api/channel/fix" \
+      -H "Authorization: Bearer ${ADMIN_KEY}" \
+      -H "New-Api-User: 1" >/dev/null || true
   fi
   emit_json "provisioned" "false" "Successfully provisioned ${ENGINE} stack on port ${PORT}."
   exit 0

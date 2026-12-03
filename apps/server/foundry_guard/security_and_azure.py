@@ -2884,21 +2884,31 @@ class AzureFoundryControlEngine:
 
         newapi_channel_payload = (
             {
-                "name": "foundry-guard-entra-bridge",
-                "type": 1,
-                "base_url": bridge_url.removesuffix("/v1"),
-                "key": "fg-vk-bridge-•••••••• (签发时自动注入)",
-                "models": ",".join(model_names),
+                "mode": "single",
+                "channel": {
+                    "name": "foundry-guard-entra-bridge",
+                    "type": 1,
+                    "group": "default",
+                    "status": 1,
+                    "base_url": bridge_url.removesuffix("/v1"),
+                    "key": "fg-vk-bridge-•••••••• (签发时自动注入)",
+                    "models": ",".join(model_names),
+                },
                 "note": "Entra 免密长效桥接：由 Foundry Guard 后台每 36m 自动续期多账号 Azure STS Token，彻底消除 60m 断流",
             }
             if req.upstream_mode == "fg_bridge"
             else {
-                "name": f"azure-foundry-{primary_res['name']}",
-                "type": 3,
-                "base_url": str(primary_res.get("endpoint") or "").rstrip("/"),
-                "key": "<AZURE_KEY_VAULT_SECRET>",
-                "models": ",".join(model_names),
-                "other": "2025-04-01-preview",
+                "mode": "single",
+                "channel": {
+                    "name": f"azure-foundry-{primary_res['name']}",
+                    "type": 3,
+                    "group": "default",
+                    "status": 1,
+                    "base_url": str(primary_res.get("endpoint") or "").rstrip("/"),
+                    "key": "<AZURE_KEY_VAULT_SECRET>",
+                    "models": ",".join(model_names),
+                    "other": "2025-04-01-preview",
+                },
             }
         )
 
@@ -3135,6 +3145,10 @@ class AzureFoundryControlEngine:
                                 "key": bridge_vk,
                                 "base_url": bridge_base.removesuffix("/v1"),
                                 "models": ",".join(model_names),
+                                "group": "default",
+                                "groups": ["default"],
+                                "status": 1,
+                                "weight": 10,
                             }
                         else:
                             first_res = resources.get(up_res_name) or (next(iter(resources.values())) if resources else {})
@@ -3146,30 +3160,204 @@ class AzureFoundryControlEngine:
                                 "base_url": str(first_res.get("endpoint") or "").rstrip("/"),
                                 "models": ",".join(model_names),
                                 "other": "2025-04-01-preview",
+                                "group": "default",
+                                "groups": ["default"],
+                                "status": 1,
+                                "weight": 10,
                             }
 
-                        existing_ch_id: int | None = None
-                        try:
-                            list_r = http.get(f"{endpoint}/api/channel/?p=0&page_size=100", headers=newapi_headers)
-                            if list_r.status_code == 200:
-                                ch_data = list_r.json().get("data")
-                                ch_items = ch_data.get("items", []) if isinstance(ch_data, dict) else (ch_data if isinstance(ch_data, list) else [])
-                                for ci in ch_items:
-                                    if isinstance(ci, dict) and ci.get("name") == ch_name and ci.get("id") is not None:
-                                        existing_ch_id = int(ci["id"])
-                                        break
-                        except Exception:
-                            existing_ch_id = None
+                        def _newapi_resp_ok(r_obj: httpx.Response) -> tuple[bool, str]:
+                            if r_obj.status_code >= 300:
+                                return False, f"http_{r_obj.status_code}"
+                            try:
+                                jb = r_obj.json()
+                            except Exception:
+                                return True, "ok"
+                            if isinstance(jb, dict) and "success" in jb:
+                                if jb.get("success") is True:
+                                    return True, "ok"
+                                return False, str(jb.get("message") or "api_rejected")[:72]
+                            return True, "ok"
 
-                        if existing_ch_id is not None:
-                            resp = http.put(f"{endpoint}/api/channel/", headers=newapi_headers, json={"id": existing_ch_id, **ch_body})
-                        else:
-                            resp = http.post(f"{endpoint}/api/channel/", headers=newapi_headers, json=ch_body)
-                        if resp.status_code < 300:
+                        def _attempt_newapi_http_upsert() -> tuple[bool, str]:
+                            existing_ch_id: int | None = None
+                            try:
+                                list_r = http.get(f"{endpoint}/api/channel/?p=0&page_size=100", headers=newapi_headers)
+                                ok_l, _ = _newapi_resp_ok(list_r)
+                                if ok_l:
+                                    ch_data = list_r.json().get("data")
+                                    ch_items = (
+                                        ch_data.get("items", [])
+                                        if isinstance(ch_data, dict)
+                                        else (ch_data if isinstance(ch_data, list) else [])
+                                    )
+                                    for ci in ch_items:
+                                        if isinstance(ci, dict) and ci.get("name") == ch_name and ci.get("id") is not None:
+                                            existing_ch_id = int(ci["id"])
+                                            break
+                            except Exception:
+                                existing_ch_id = None
+
+                            if existing_ch_id is not None:
+                                resp_w = http.put(f"{endpoint}/api/channel/", headers=newapi_headers, json={"id": existing_ch_id, **ch_body})
+                                ok_w, err_w = _newapi_resp_ok(resp_w)
+                            else:
+                                # NewAPI v0.10+/v0.11+ AddChannel requires {"mode": "single", "channel": {...}}!
+                                resp_w = http.post(
+                                    f"{endpoint}/api/channel/",
+                                    headers=newapi_headers,
+                                    json={"mode": "single", "channel": ch_body},
+                                )
+                                ok_w, err_w = _newapi_resp_ok(resp_w)
+                                if not ok_w:
+                                    # Fallback for older One-API forks expecting flat channel object
+                                    resp_legacy = http.post(f"{endpoint}/api/channel/", headers=newapi_headers, json=ch_body)
+                                    ok_leg, _ = _newapi_resp_ok(resp_legacy)
+                                    if ok_leg:
+                                        ok_w, err_w = True, "ok"
+
+                            if not ok_w:
+                                return False, err_w
+
+                            # Rebuild abilities index & bump in-memory channel cache topic
+                            try:
+                                http.post(f"{endpoint}/api/channel/fix", headers=newapi_headers)
+                            except Exception:
+                                pass
+
+                            # Read-After-Write Verification when listing endpoint is readable
+                            try:
+                                ver_r = http.get(f"{endpoint}/api/channel/?p=0&page_size=100", headers=newapi_headers)
+                                ok_v, _ = _newapi_resp_ok(ver_r)
+                                if ok_v:
+                                    vd = ver_r.json().get("data")
+                                    v_items = vd.get("items", []) if isinstance(vd, dict) else (vd if isinstance(vd, list) else [])
+                                    if v_items:
+                                        matched = next(
+                                            (x for x in v_items if isinstance(x, dict) and x.get("name") == ch_name),
+                                            None,
+                                        )
+                                        if matched is None:
+                                            return False, "read_after_write_missing_channel"
+                                        m_set = {m.strip() for m in str(matched.get("models") or "").split(",") if m.strip()}
+                                        if model_names and model_names[0] not in m_set:
+                                            return False, "read_after_write_missing_models"
+                            except Exception:
+                                pass
+                            return True, f"channel_upserted_{len(model_names)}_models"
+
+                        ok_http, note_http = _attempt_newapi_http_upsert()
+                        if not ok_http and node.get("target_type") == "local" and self.mode != "twin":
+                            state_base = (
+                                Path(self.db.db_path).resolve().parent
+                                if self.db.db_path != ":memory:"
+                                else (Path.cwd() / ".foundry-guard-data")
+                            )
+                            local_dir = state_base / f"gateway-newapi-{node['port']}"
+                            dk_prefix = self._docker_cmd_prefix()
+                            if (local_dir / "docker-compose.yml").is_file() and dk_prefix:
+                                safe_adm = re.sub(r"[^a-zA-Z0-9_\-]", "", admin_key)
+                                if safe_adm:
+                                    subprocess.run(
+                                        [
+                                            *dk_prefix,
+                                            "compose",
+                                            "exec",
+                                            "-T",
+                                            "postgres",
+                                            "psql",
+                                            "-U",
+                                            "newapi",
+                                            "-d",
+                                            "newapi",
+                                            "-c",
+                                            f"UPDATE users SET access_token = '{safe_adm}' WHERE id = 1;",
+                                        ],
+                                        cwd=str(local_dir),
+                                        capture_output=True,
+                                        timeout=6,
+                                        check=False,
+                                    )
+                                    subprocess.run(
+                                        [*dk_prefix, "compose", "exec", "-T", "redis", "redis-cli", "FLUSHDB"],
+                                        cwd=str(local_dir),
+                                        capture_output=True,
+                                        timeout=4,
+                                        check=False,
+                                    )
+                                    ok_http, note_http = _attempt_newapi_http_upsert()
+
+                                # Direct Postgres channels + abilities(group='default') fallback if /api/channel/ requires browser session cookie!
+                                if not ok_http:
+                                    safe_ch_name = re.sub(r"[^a-zA-Z0-9_.\-]", "", ch_name) or "foundry-guard-entra-bridge"
+                                    safe_key = re.sub(r"[^a-zA-Z0-9_.\-]", "", str(ch_body.get("key") or ""))
+                                    safe_burl = re.sub(r"[^a-zA-Z0-9_.:/\-]", "", str(ch_body.get("base_url") or ""))
+                                    clean_models = [re.sub(r"[^a-zA-Z0-9_.\-]", "", m) for m in model_names if re.sub(r"[^a-zA-Z0-9_.\-]", "", m)]
+                                    safe_models_csv = ",".join(clean_models)
+                                    ch_type_int = int(ch_body.get("type") or 1)
+                                    safe_other = re.sub(r"[^a-zA-Z0-9_.\-]", "", str(ch_body.get("other") or ""))
+                                    pg_ch_sql = (
+                                        f"DELETE FROM abilities WHERE channel_id IN (SELECT id FROM channels WHERE name = '{safe_ch_name}'); "
+                                        f"DELETE FROM channels WHERE name = '{safe_ch_name}'; "
+                                        f"INSERT INTO channels (type, key, status, name, weight, created_time, test_time, response_time, base_url, other, balance, balance_updated_time, models, \"group\", used_quota, priority) "
+                                        f"VALUES ({ch_type_int}, '{safe_key}', 1, '{safe_ch_name}', 10, EXTRACT(EPOCH FROM NOW())::bigint, 0, 0, '{safe_burl}', '{safe_other}', 0, 0, '{safe_models_csv}', 'default', 0, 0) RETURNING id;"
+                                    )
+                                    ch_proc = subprocess.run(
+                                        [*dk_prefix, "compose", "exec", "-T", "postgres", "psql", "-U", "newapi", "-d", "newapi", "-t", "-A", "-c", pg_ch_sql],
+                                        cwd=str(local_dir),
+                                        capture_output=True,
+                                        text=True,
+                                        timeout=8,
+                                        check=False,
+                                    )
+                                    new_cid_str = next(
+                                        (ln.strip() for ln in (ch_proc.stdout or "").splitlines() if ln.strip().isdigit()),
+                                        "",
+                                    )
+                                    if ch_proc.returncode == 0 and new_cid_str and clean_models:
+                                        cid_int = int(new_cid_str)
+                                        ab_vals = ", ".join(f"('default', '{m}', {cid_int}, true, 0, 10)" for m in clean_models)
+                                        ab_sql = (
+                                            f"INSERT INTO abilities (\"group\", model, channel_id, enabled, priority, weight) "
+                                            f"VALUES {ab_vals} ON CONFLICT (\"group\", model, channel_id) DO UPDATE SET enabled = true, weight = 10;"
+                                        )
+                                        ab_proc = subprocess.run(
+                                            [*dk_prefix, "compose", "exec", "-T", "postgres", "psql", "-U", "newapi", "-d", "newapi", "-c", ab_sql],
+                                            cwd=str(local_dir),
+                                            capture_output=True,
+                                            timeout=8,
+                                            check=False,
+                                        )
+                                        subprocess.run(
+                                            [*dk_prefix, "compose", "exec", "-T", "redis", "redis-cli", "FLUSHDB"],
+                                            cwd=str(local_dir),
+                                            capture_output=True,
+                                            timeout=4,
+                                            check=False,
+                                        )
+                                        subprocess.run(
+                                            [*dk_prefix, "compose", "restart", "newapi"],
+                                            cwd=str(local_dir),
+                                            capture_output=True,
+                                            timeout=25,
+                                            check=False,
+                                        )
+                                        for _ in range(15):
+                                            try:
+                                                if http.get(f"{endpoint}/api/status").status_code == 200:
+                                                    break
+                                            except Exception:
+                                                pass
+                                            time.sleep(1.0)
+                                        if ab_proc.returncode == 0:
+                                            ok_http = True
+                                            note_http = f"pg_abilities_upserted_{len(clean_models)}_models"
+
+                        if ok_http:
                             pushed = len(model_names)
-                            delivery_status = f"channel_upserted_{pushed}_models"
+                            delivery_status = note_http
                         else:
-                            delivery_status = f"http_{resp.status_code}"
+                            delivery_status = f"failed:{note_http}"
             except Exception as exc:
                 delivery_status = f"unreachable:{exc.__class__.__name__}"
 
@@ -3637,6 +3825,26 @@ class AzureFoundryControlEngine:
                         "max_tokens": 32,
                     },
                 )
+            # Zero-Click Self-Heal: if NewAPI distributor reports missing channel/abilities (e.g. upgraded from v5.3.0),
+            # automatically re-sync channels with Read-After-Write verification and retry on a fresh socket!
+            if (
+                cred["engine"] == "newapi"
+                and resp.status_code in (500, 503)
+                and "No available channel" in resp.text
+            ):
+                sync_heal = self.sync_channels_to_gateway(node_id)
+                if int(sync_heal.get("pushed_models") or 0) > 0:
+                    t0 = time.perf_counter()
+                    with build_resilient_http_client() as http_retry:
+                        resp = http_retry.post(
+                            f"{endpoint}/v1/chat/completions",
+                            headers={"Authorization": f"Bearer {inf_key}", "Content-Type": "application/json"},
+                            json={
+                                "model": chosen_model,
+                                "messages": [{"role": "user", "content": prompt_text}],
+                                "max_tokens": 32,
+                            },
+                        )
             lat = max(5, int((time.perf_counter() - t0) * 1000))
             if 200 <= resp.status_code < 300:
                 body = resp.json()

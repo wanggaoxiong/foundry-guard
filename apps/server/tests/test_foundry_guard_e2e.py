@@ -3035,6 +3035,111 @@ def test_v53_three_layer_key_lifecycle_zero_leak_hygiene_and_ubuntu_imds_shield(
     assert "imds-shield.conf" in ubuntu_txt
 
 
+def test_v531_newapi_mode_single_anti_false_200_and_zero_click_503_self_heal(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from foundry_guard import security_and_azure
+
+    gw_na = client.post(
+        "/api/v1/gateways/bootstrap",
+        json={"target_type": "local", "engine": "newapi", "port": 59615, "dry_run": True},
+    ).json()
+    nid = gw_na["node_id"]
+
+    state: dict[str, object] = {
+        "saved_channel": None,
+        "fix_called": False,
+        "post_payloads": [],
+        "chat_calls": 0,
+    }
+
+    class _FakeNewApiResp:
+        def __init__(self, status_code: int, payload: dict) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeNewApiClient:
+        def __init__(self, headers: dict[str, str] | None = None) -> None:
+            self.headers = headers or {}
+
+        def __enter__(self) -> "_FakeNewApiClient":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def get(self, url: str, **kwargs: object) -> _FakeNewApiResp:
+            if "/api/channel/" in url:
+                saved = state["saved_channel"]
+                if isinstance(saved, dict):
+                    return _FakeNewApiResp(200, {"success": True, "data": {"items": [{"id": 1, **saved}]}})
+                return _FakeNewApiResp(200, {"success": True, "data": {"items": []}})
+            return _FakeNewApiResp(200, {"success": True})
+
+        def post(self, url: str, headers: dict[str, str] | None = None, json: dict | None = None, **kwargs: object) -> _FakeNewApiResp:  # noqa: A002
+            if url.endswith("/api/channel/"):
+                assert isinstance(json, dict)
+                cast_list = state["post_payloads"]
+                assert isinstance(cast_list, list)
+                cast_list.append(json)
+                # Reproduce exact QuantumNous/new-api v0.11+ behavior: flat JSON returns HTTP 200 with success=False!
+                if json.get("mode") != "single" or not isinstance(json.get("channel"), dict):
+                    return _FakeNewApiResp(200, {"success": False, "message": "Unsupported add mode"})
+                ch = json["channel"]
+                assert ch.get("group") == "default"
+                state["saved_channel"] = ch
+                return _FakeNewApiResp(200, {"success": True, "data": {"id": 1}})
+            if url.endswith("/api/channel/fix"):
+                state["fix_called"] = True
+                return _FakeNewApiResp(200, {"success": True, "data": {"success": 6, "fails": 0}})
+            if url.endswith("/v1/chat/completions"):
+                state["chat_calls"] = int(state["chat_calls"]) + 1  # type: ignore[arg-type]
+                if not isinstance(state["saved_channel"], dict):
+                    return _FakeNewApiResp(
+                        503,
+                        {
+                            "error": {
+                                "code": "model_not_found",
+                                "message": "No available channel for model gpt-6.2-sol under group default (distributor)",
+                            }
+                        },
+                    )
+                return _FakeNewApiResp(
+                    200,
+                    {"choices": [{"message": {"content": "OK from healed NewAPI channel!"}}]},
+                )
+            return _FakeNewApiResp(200, {"success": True})
+
+    monkeypatch.setattr(security_and_azure, "build_resilient_http_client", _FakeNewApiClient)
+
+    # Clicking 1-click test-inference when NewAPI returns 503 No available channel MUST auto-heal via mode='single' + /api/channel/fix and succeed 200 OK!
+    tr = client.post(f"/api/v1/gateways/{nid}/test-inference", json={"model": "gpt-6.2-sol"}).json()
+    assert tr["ok"] is True
+    assert tr["status_code"] == 200
+    assert "OK from healed NewAPI" in tr["reply_preview"]
+    assert isinstance(state["saved_channel"], dict)
+    assert state["fix_called"] is True
+    assert int(state["chat_calls"]) == 2  # type: ignore[arg-type]
+
+    # Also verify False-200 rejection when external API rejects both modes with HTTP 200 + {"success": false}
+    class _AlwaysFalse200Client(_FakeNewApiClient):
+        def get(self, url: str, **kwargs: object) -> _FakeNewApiResp:
+            return _FakeNewApiResp(200, {"success": False, "message": "unauthorized"})
+
+        def post(self, url: str, headers: dict[str, str] | None = None, json: dict | None = None, **kwargs: object) -> _FakeNewApiResp:  # noqa: A002
+            return _FakeNewApiResp(200, {"success": False, "message": "Unsupported add mode"})
+
+    monkeypatch.setattr(security_and_azure, "build_resilient_http_client", _AlwaysFalse200Client)
+    sync_fail = client.post(f"/api/v1/gateways/{nid}/sync-channels").json()
+    assert sync_fail["pushed_models"] == 0
+    assert str(sync_fail["status"]).startswith("failed:")
+
+
+
 
 
 

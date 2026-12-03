@@ -830,7 +830,12 @@ export const GatewaysBootstrapView: React.FC<{
 
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11.5px] font-mono-tabular text-[#86868B]">
                       <span>{gw.endpoint}</span>
-                      <span>· 绑定 {boundModels.length || gw.synced_models_count} 个模型</span>
+                      <span>
+                        ·{" "}
+                        {gw.synced_models_count > 0
+                          ? `已同步 ${gw.synced_models_count} 个模型`
+                          : `可同步 ${boundModels.length} 个模型`}
+                      </span>
                       <span>· 已归集 {gw.ingested_count ?? 0} 条日志</span>
                       <span>· {gw.upstream_mode === "azure_direct" ? "直连热推令牌" : ":8787 免密桥接"}</span>
                     </div>

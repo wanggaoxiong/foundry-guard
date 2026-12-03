@@ -148,17 +148,18 @@ class PlatformAISentinelEngine:
         t_key = f"{req.target_type}:{t_val}"
         now_dt = datetime.now(timezone.utc).replace(microsecond=0)
 
-        with self.db.connect() as conn:
-            if req.mode == "release":
+        if req.mode == "release":
+            with self.db.connect() as conn:
                 conn.execute("DELETE FROM sentinel_countermeasures WHERE target_key = ?", (t_key,))
                 conn.execute(
                     "UPDATE sentinel_security_events SET status = 'mitigated' WHERE source_ip = ? OR principal_email = ?",
                     (t_val, t_val),
                 )
-                self.db.log_business_event("sentinel_countermeasure_released", entity_id=t_key, detail=req.reason)
-                return {"target_key": t_key, "status": "released"}
+            self.db.log_business_event("sentinel_countermeasure_released", entity_id=t_key, detail=req.reason)
+            return {"target_key": t_key, "status": "released"}
 
-            exp_iso = (now_dt + timedelta(hours=req.ttl_hours)).isoformat()
+        exp_iso = (now_dt + timedelta(hours=req.ttl_hours)).isoformat()
+        with self.db.connect() as conn:
             conn.execute(
                 """
                 INSERT INTO sentinel_countermeasures (

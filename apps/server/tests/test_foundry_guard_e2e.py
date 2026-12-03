@@ -3622,6 +3622,17 @@ def test_v600_harnesses_one_link_onboarding_personal_5w1h_and_ai_sentinel_tarpit
         ).json()
         assert lb_guard["mode"] == "skipped_loopback_protection"
 
+        # Releasing active countermeasure on file-backed SQLite MUST succeed in <50ms without nested-lock 500 error!
+        rel_resp = lc.post(
+            "/api/v1/sentinel/countermeasure",
+            headers=adm_hdr,
+            json={"target_type": "ip", "target_value": "198.51.100.77", "mode": "release", "reason": "Admin HITL release"},
+        )
+        assert rel_resp.status_code == 200
+        assert rel_resp.json()["status"] == "released"
+        ov_after = lc.get("/api/v1/sentinel/overview", headers=adm_hdr).json()
+        assert all(c["target_value"] != "198.51.100.77" for c in ov_after["countermeasures"])
+
 
 
 

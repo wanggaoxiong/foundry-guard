@@ -84,6 +84,7 @@ class Database:
             key_dir = parent
         self.cipher = EnvelopeCipher(key_dir=key_dir)
         self._lock = threading.RLock()
+        self._tls = threading.local()
         self._init_schema()
         self._enforce_file_permissions()
         self._seed_if_empty()
@@ -107,6 +108,10 @@ class Database:
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
+        active = getattr(self._tls, "conn", None)
+        if active is not None:
+            yield active
+            return
         with self._lock:
             conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
@@ -115,6 +120,7 @@ class Database:
             conn.execute("PRAGMA busy_timeout=15000;")
             conn.execute("PRAGMA foreign_keys=ON;")
             conn.execute("PRAGMA wal_autocheckpoint=1000;")
+            self._tls.conn = conn
             try:
                 yield conn
                 conn.commit()
@@ -122,6 +128,7 @@ class Database:
                 conn.rollback()
                 raise
             finally:
+                self._tls.conn = None
                 conn.close()
 
     def checkpoint_and_optimize(self) -> None:

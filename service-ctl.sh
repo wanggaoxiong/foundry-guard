@@ -165,7 +165,19 @@ ensure_built() {
     echo "[foundry-guard] Building Web Console dist..."
     rm -f "${REPO_DIR}/apps/web/tsconfig.tsbuildinfo" 2>/dev/null || true
     if [[ ! -d "${REPO_DIR}/apps/web/node_modules" ]]; then
-      (cd "${REPO_DIR}/apps/web" && npm install --no-audit --no-fund)
+      if [[ -f "${REPO_DIR}/apps/web/package-lock.json" ]] && grep -q "pkgs.visualstudio.com" "${REPO_DIR}/apps/web/package-lock.json" 2>/dev/null; then
+        python3 - "${REPO_DIR}/apps/web/package-lock.json" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+d = json.loads(p.read_text(encoding="utf-8"))
+for v in (d.get("packages") or {}).values():
+    if isinstance(v, dict):
+        v.pop("resolved", None)
+        v.pop("integrity", None)
+p.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
+PY
+      fi
+      (cd "${REPO_DIR}/apps/web" && (npm ci --no-audit --no-fund || npm install --no-audit --no-fund))
     fi
     (cd "${REPO_DIR}/apps/web" && npm run build)
   fi

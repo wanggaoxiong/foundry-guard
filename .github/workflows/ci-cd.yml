@@ -42,7 +42,9 @@ jobs:
           toml_v = re.search(r'version\s*=\s*"([^"]+)"', pathlib.Path("apps/server/pyproject.toml").read_text()).group(1)
           pkg_v = json.loads(pathlib.Path("apps/web/package.json").read_text())["version"]
           assert init_v == toml_v == pkg_v, f"Version mismatch: {init_v} vs {toml_v} vs {pkg_v}"
-          print(f"Verified unified release version: {init_v}")
+          lock_txt = pathlib.Path("apps/web/package-lock.json").read_text()
+          assert "pkgs.visualstudio.com" not in lock_txt, "Corporate npm feed URL leaked into package-lock.json (triggers EALLOWREMOTE on Ubuntu VMs)!"
+          print(f"Verified unified release version: {init_v} & registry-agnostic lockfile")
           PY
 
       - name: Build & test Apple Minimalist Web Console

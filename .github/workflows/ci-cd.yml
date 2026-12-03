@@ -35,7 +35,7 @@ jobs:
 
       - name: Verify operational shell scripts & version parity
         run: |
-          bash -n service-ctl.sh start-mac.sh deploy/install-ubuntu.sh deploy/guardian-sidecar.sh packages/bootstrap/bootstrap-gateway.sh packages/bootstrap/remote-deploy.sh packages/bootstrap/entra-token-daemon.sh
+          bash -n service-ctl.sh start-mac.sh deploy/install-ubuntu.sh deploy/setup-cloudflare-tunnel.sh deploy/guardian-sidecar.sh packages/bootstrap/bootstrap-gateway.sh packages/bootstrap/remote-deploy.sh packages/bootstrap/entra-token-daemon.sh
           python3 - <<'PY'
           import json, pathlib, re
           init_v = re.search(r'__version__\s*=\s*"([^"]+)"', pathlib.Path("apps/server/foundry_guard/__init__.py").read_text()).group(1)

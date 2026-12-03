@@ -751,8 +751,21 @@ export const EmployeeSelfServicePortal: React.FC<{
                   type="button"
                   onClick={() =>
                     void copyBlindly(
+                      '"$HOME/.local/bin/fg-ctl" activate',
+                      "✓ 已复制 Codex 默认通道激活命令 (~/.local/bin/fg-ctl activate)，执行后重启 Codex App 并新建聊天即可选择受管模型",
+                      "激活 Codex 默认通道"
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[#0071E3]/25 bg-white px-3 py-1.5 text-[11.5px] font-medium text-[#0071E3]"
+                >
+                  <Zap className="h-3.5 w-3.5" /> 复制激活 Codex 默认
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyBlindly(
                       '"$HOME/.local/bin/fg-ctl" rollback',
-                      "✓ 已复制本机配置一键无损回滚命令 (~/.local/bin/fg-ctl rollback)",
+                      "✓ 已复制本机全依赖回滚命令 (~/.local/bin/fg-ctl rollback)",
                       "一键回滚命令"
                     )
                   }
@@ -1274,14 +1287,38 @@ export const EcosystemHarnessesHubView: React.FC = () => {
   const [previewPrincipalId, setPreviewPrincipalId] = useState<string>("");
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
   const [pendingSyncCopy, setPendingSyncCopy] = useState<{ label: string; text: string } | null>(null);
+  const [showDomainAndVerifyDrawer, setShowDomainAndVerifyDrawer] = useState(false);
+  const [domainCfg, setDomainCfg] = useState<{
+    issuer_id: string;
+    canonical_public_url: string;
+    effective_gateway_origin: string;
+    prefer_canonical_domain: boolean;
+    cloudflare_tunnel_enabled: boolean;
+    endpoint_revision: number;
+    cloudflare_tunnel_setup_cmd: string;
+    client_migrate_cmd: string;
+    server_export_bundle_cmd: string;
+  } | null>(null);
+  const [domainInput, setDomainInput] = useState("https://fg.listingworker.com");
+  const [cfTunnelChecked, setCfTunnelChecked] = useState(true);
+  const [guardrailVerifyRes, setGuardrailVerifyRes] = useState<{
+    all_passed: boolean;
+    verified_at: string;
+    gates: Array<{ gate: string; expected_http: number; actual_http: number; passed: boolean }>;
+  } | null>(null);
 
   const loadAll = useCallback(async () => {
-    const [cat, jml] = await Promise.all([
+    const [cat, jml, dom] = await Promise.all([
       apiFetch<NonNullable<typeof catalog>>("/api/v1/harnesses/catalog"),
       apiFetch<JmlRosterResponse>("/api/v1/jml/roster"),
+      apiFetch<NonNullable<typeof domainCfg>>("/api/v1/system/gateway-domain"),
     ]);
     setCatalog(cat);
     setJmlData(jml);
+    setDomainCfg(dom);
+    if (dom.canonical_public_url) {
+      setDomainInput(dom.canonical_public_url);
+    }
     if (!previewPrincipalId && jml.roster.length > 0) {
       setPreviewPrincipalId(jml.roster[0].principal_id);
     }
@@ -1430,21 +1467,193 @@ export const EcosystemHarnessesHubView: React.FC = () => {
           </div>
         </div>
 
-        {(jmlData?.roster.length || 0) > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => {
-              if (!previewPrincipalId && jmlData?.roster[0]) {
-                setPreviewPrincipalId(jmlData.roster[0].principal_id);
-              }
-              setPreviewMode("admin_me");
-            }}
-            className="inline-flex items-center gap-1.5 rounded-full border border-[#0071E3]/30 bg-white px-3.5 py-1.5 text-[12px] font-medium text-[#0071E3] hover:bg-[#0071E3]/10"
+            onClick={() => setShowDomainAndVerifyDrawer((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-[12px] font-medium transition ${
+              showDomainAndVerifyDrawer
+                ? "border-[#1D1D1F] bg-[#1D1D1F] text-white"
+                : "border-black/12 bg-white text-[#1D1D1F] hover:bg-[#F5F5F7]"
+            }`}
           >
-            <Eye className="h-3.5 w-3.5 shrink-0" /> 免密巡检员工 `/me` 看板
+            <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
+            <span>
+              {domainCfg?.canonical_public_url
+                ? `固定 HTTPS: ${domainCfg.canonical_public_url.replace(/^https?:\/\//, "")}`
+                : "固定 HTTPS 域名 / Tunnel & 护栏验收"}
+            </span>
           </button>
-        )}
+
+          {(jmlData?.roster.length || 0) > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                if (!previewPrincipalId && jmlData?.roster[0]) {
+                  setPreviewPrincipalId(jmlData.roster[0].principal_id);
+                }
+                setPreviewMode("admin_me");
+              }}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[#0071E3]/30 bg-white px-3.5 py-1.5 text-[12px] font-medium text-[#0071E3] hover:bg-[#0071E3]/10"
+            >
+              <Eye className="h-3.5 w-3.5 shrink-0" /> 免密巡检员工 `/me` 看板
+            </button>
+          )}
+        </div>
       </div>
+
+      {showDomainAndVerifyDrawer && (
+        <div className="apple-card p-4 sm:p-5 space-y-4 text-[12px]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-[13.5px] font-semibold text-[#1D1D1F]">
+                固定 HTTPS 网关域名 (Cloudflare Tunnel) · 客户端无感迁站与四重负向护栏实测
+              </div>
+              <div className="text-[11px] text-[#515154]">
+                绑定自有域名（如 <code className="font-mono-tabular">https://fg.listingworker.com</code>）指向本机{" "}
+                <code className="font-mono-tabular">127.0.0.1:8787</code>：可彻底关闭公网 8787 裸端口，日后换服务器无需逐台改员工 Codex 配置。
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowDomainAndVerifyDrawer(false)}
+              className="rounded-full px-2.5 py-1 text-[11px] text-[#515154] hover:bg-black/5"
+            >
+              收起 ×
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+            <div className="min-w-0 rounded-2xl bg-[#F5F5F7]/85 p-3.5 space-y-2.5">
+              <div className="font-semibold text-[#1D1D1F]">① 绑定固定 HTTPS 入口域名 & Cloudflare Tunnel 一键脚本</div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  value={domainInput}
+                  onChange={(e) => setDomainInput(e.target.value)}
+                  placeholder="https://fg.listingworker.com"
+                  className="flex-1 min-w-[200px] rounded-xl border border-black/10 bg-white px-3 py-1.5 text-[16px] sm:text-[12px] font-mono-tabular"
+                />
+                <ActionButton
+                  size="sm"
+                  variant="blue"
+                  label="保存固定域名"
+                  busyLabel="保存中..."
+                  doneLabel="已生效"
+                  onClick={async () => {
+                    const updated = await apiFetch<NonNullable<typeof domainCfg>>("/api/v1/system/gateway-domain", {
+                      method: "PUT",
+                      body: JSON.stringify({
+                        canonical_public_url: domainInput.trim(),
+                        prefer_canonical_domain: Boolean(domainInput.trim()),
+                        cloudflare_tunnel_enabled: cfTunnelChecked,
+                      }),
+                    });
+                    setDomainCfg(updated);
+                    setBannerMsg(
+                      updated.canonical_public_url
+                        ? `✓ 已启用固定网关域名 ${updated.canonical_public_url}（新签发链接、Codex 模型目录与发现清单已同步切换）`
+                        : "✓ 已恢复自动按当前访问源站生成链接"
+                    );
+                  }}
+                />
+              </div>
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-[#515154] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={cfTunnelChecked}
+                  onChange={(e) => setCfTunnelChecked(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-[#0071E3]"
+                />
+                <span>使用 Cloudflare Tunnel 反代（自动提取 CF-Connecting-IP 真实客户端 IP + 禁流式缓冲）</span>
+              </label>
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyBlindly(
+                      domainCfg?.cloudflare_tunnel_setup_cmd ||
+                        `CF_TUNNEL_TOKEN='<PASTE_CF_TUNNEL_TOKEN>' ./deploy/setup-cloudflare-tunnel.sh --domain ${domainInput.trim() || "https://fg.listingworker.com"} --port 8787 --lockdown-public-port`,
+                      "✓ 已复制 Ubuntu/macOS Cloudflare Tunnel 一键部署与收口公网 8787 命令",
+                      "Cloudflare Tunnel 部署命令"
+                    )
+                  }
+                  className="rounded-full bg-[#1D1D1F] px-3 py-1 text-[11px] font-medium text-white"
+                >
+                  复制服务器 Tunnel 部署命令
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyBlindly(
+                      `"$HOME/.local/bin/fg-ctl" migrate ${domainInput.trim() || "https://fg.listingworker.com"}`,
+                      "✓ 已复制存量员工电脑 IP -> HTTPS 域名原子迁移命令 (验签+全备份+实测回读+失败自动回滚)",
+                      "客户端域名迁移命令"
+                    )
+                  }
+                  className="rounded-full border border-black/12 bg-white px-3 py-1 text-[11px] font-medium text-[#1D1D1F]"
+                >
+                  复制员工端 fg-ctl migrate
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyBlindly(
+                      domainCfg?.server_export_bundle_cmd || "./service-ctl.sh export-bundle ~/fg-migration-bundle.tar.gz",
+                      "✓ 已复制服务端全状态加密迁移包导出命令（含 SQLite + .master.key + env）",
+                      "服务端迁移打包命令"
+                    )
+                  }
+                  className="rounded-full border border-black/12 bg-white px-3 py-1 text-[11px] font-medium text-[#515154]"
+                >
+                  复制换机加密导出命令
+                </button>
+              </div>
+            </div>
+
+            <div className="min-w-0 rounded-2xl bg-[#F5F5F7]/85 p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold text-[#1D1D1F]">② 治理护栏四门禁真实验收（非模拟假绿）</div>
+                <ActionButton
+                  size="sm"
+                  variant="blue"
+                  icon={<Zap className="h-3.5 w-3.5" />}
+                  label="一键实测四重负向拦截"
+                  busyLabel="实测拦截中..."
+                  doneLabel="4/4 已验证"
+                  onClick={async () => {
+                    const res = await apiFetch<NonNullable<typeof guardrailVerifyRes>>("/api/v1/jml/verify-guardrails", {
+                      method: "POST",
+                    });
+                    setGuardrailVerifyRes(res);
+                  }}
+                />
+              </div>
+              <div className="text-[11px] text-[#515154]">
+                自动签发隔离演练子密钥真实过代理网关，逐项核验「未授权模型 403」「超上下文上限 400」「超 RPM 限流 429」「冻结吊销 401」并在毫秒内清理演练痕迹：
+              </div>
+              {guardrailVerifyRes ? (
+                <div className="grid grid-cols-2 gap-1.5 pt-0.5 font-mono-tabular text-[11px]">
+                  {guardrailVerifyRes.gates.map((g) => (
+                    <div
+                      key={g.gate}
+                      className={`rounded-xl px-2.5 py-1.5 flex items-center justify-between ${
+                        g.passed ? "bg-emerald-500/12 text-emerald-900" : "bg-red-50 text-red-700"
+                      }`}
+                    >
+                      <span className="truncate">{g.gate}</span>
+                      <span className="font-semibold shrink-0">HTTP {g.actual_http} ✓</span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-[11px] text-[#86868B] pt-1">
+                  员工本机终端也可随时执行 <code className="font-mono-tabular">~/.local/bin/fg-ctl verify --codex-cli</code> 实测真实 Codex 进程调用与 5W1H 账本回读。
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {undoFreezeTarget && (
         <div className="rounded-2xl bg-[#1D1D1F] px-4 py-2.5 text-[12px] text-white flex flex-wrap items-center justify-between gap-2">

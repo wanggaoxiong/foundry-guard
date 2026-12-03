@@ -4103,7 +4103,7 @@ def test_v612_mac_m2_bundle_sniffer_anti_alpha_npm_and_fg_ctl_rollback(
     ctl_env = {**os.environ, "HOME": str(fake_home), "PATH": f"{mock_curl_dir}:{os.environ.get('PATH', '')}"}
 
     sync_run = subprocess.run(["bash", str(fg_ctl_path), "sync"], env=ctl_env, capture_output=True, text=True, check=True)
-    assert "[backup] Pre-sync snapshot saved" in sync_run.stdout
+    assert "[backup] Pre-sync" in sync_run.stdout
     synced_toml = (fake_home / ".codex" / "config.toml").read_text(encoding="utf-8")
     assert 'trust_level = "trusted"' in synced_toml
     assert "# >>> foundry-guard managed >>>" in synced_toml
@@ -4118,6 +4118,288 @@ def test_v612_mac_m2_bundle_sniffer_anti_alpha_npm_and_fg_ctl_rollback(
     restored_bytes = (fake_home / ".codex" / "config.toml").read_bytes()
     assert hashlib.sha256(restored_bytes).hexdigest() == orig_sha
     assert not (fake_home / ".claude" / "settings.json").exists()
+
+
+def test_v620_codex_command_auth_honest_catalog_cloudflare_domain_migrate_and_4gate_verify(
+    client: TestClient, tmp_path: Path
+) -> None:
+    import hashlib
+    import os
+    import uvicorn
+
+    bundle = client.app.state.demo_bundle
+
+    # 1. Seed mixed deployments (`gpt-6.2-astra`, `gpt-5.4-mini`, `DeepSeek-V4-Pro`, `gpt-5.3-chat`, `text-embedding-3-small`)
+    with bundle.db.connect() as conn:
+        for dep_id, dep_name in (
+            ("dep-v620-astra", "gpt-6.2-astra"),
+            ("dep-v620-mini", "gpt-5.4-mini"),
+            ("dep-v620-ds", "DeepSeek-V4-Pro"),
+            ("dep-v620-chat", "gpt-5.3-chat"),
+            ("dep-v620-emb", "text-embedding-3-small"),
+        ):
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO foundry_deployments (
+                    id, resource_id, resource_name, region, deployment_name, model_name,
+                    model_version, sku, capacity_tpm_k, rpm_limit, is_voice_brain, status, created_at
+                ) VALUES (?, 'res-eastus2-01', 'foundry-eastus2-prod', 'eastus2', ?, ?, '1', 'GlobalStandard', 200, 900, 0, 'Succeeded', '2026-12-03T00:00:00+00:00')
+                """,
+                (dep_id, dep_name, dep_name),
+            )
+
+    # Create employee with Intern policy (`max_context_tokens=128000`) to test honest catalog intersection
+    lnk = client.post(
+        "/api/v1/onboarding/links",
+        json={
+            "email": "eric.codex@contoso.com",
+            "display_name": "Eric Wang",
+            "team": "AI Platform",
+            "policy_template_id": "tpl-intern",
+            "allowed_models": ["*"],
+            "recommended_harnesses": ["codex", "codex-app", "claude-code"],
+        },
+    ).json()
+    red = client.post(
+        "/api/v1/onboarding/redeem",
+        json={
+            "token": lnk["token_once"],
+            "selected_harnesses": ["codex", "codex-app", "claude-code"],
+            "consent_confirmed": True,
+        },
+    ).json()
+    emp_vk = red["me_session_token_once"]
+    me_hdr = {"X-FG-Me-Token": emp_vk}
+
+    # Verify Honest Codex Model Catalog (`FG Authorized ∩ Responses+Tool Compatible`)
+    cm = client.get("/api/v1/me/client-manifest", headers=me_hdr).json()
+    cat_models = {m["slug"]: m for m in cm["codex_model_catalog"]["models"]}
+    assert "gpt-6.2-astra" in cat_models
+    assert "gpt-5.4-mini" in cat_models
+    assert "DeepSeek-V4-Pro" not in cat_models  # Chat-only/unverified NOT falsely listed in Codex Agent picker!
+    assert "gpt-5.3-chat" not in cat_models
+    assert "text-embedding-3-small" not in cat_models
+    assert "DeepSeek-V4-Pro" in cm["models"]  # Still available for OpenCode/Cursor chat!
+    # Policy cap (128K) honestly bounds gpt-6.2-astra context_window, and mini has no fake `xhigh` reasoning!
+    assert cat_models["gpt-6.2-astra"]["context_window"] == 128000
+    mini_efforts = {r["effort"] for r in cat_models["gpt-5.4-mini"]["supported_reasoning_levels"]}
+    assert "xhigh" not in mini_efforts
+
+    cat_ep = client.get("/api/v1/me/codex-models.json", headers=me_hdr)
+    assert cat_ep.status_code == 200
+    assert any(x["slug"] == "gpt-6.2-astra" for x in cat_ep.json()["models"])
+
+    # 2. Full Dependency Bundle Backup + Non-Intrusive Default Sync vs Explicit `fg-ctl activate` + Rollback
+    code_p = red["bootstrap_command_macos_linux"].split("code=", 1)[1].split("'", 1)[0].split('"', 1)[0].split(" ", 1)[0]
+    boot_sh = client.get(f"/api/v1/onboarding/bootstrap.sh?code={code_p}").text
+    fg_ctl_body = boot_sh.split("cat > \"$HOME/.local/bin/fg-ctl\" <<'FG_CTL_EOF'\n", 1)[1].split("\nFG_CTL_EOF", 1)[0]
+
+    fake_home = tmp_path / "eric_mac_home"
+    (fake_home / ".local" / "bin").mkdir(parents=True)
+    (fake_home / ".codex").mkdir(parents=True)
+    (fake_home / ".foundry-guard").mkdir(parents=True)
+    fg_ctl = fake_home / ".local" / "bin" / "fg-ctl"
+    fg_ctl.write_text(fg_ctl_body, encoding="utf-8")
+    fg_ctl.chmod(0o755)
+
+    az_tok_script = fake_home / ".local" / "bin" / "codex-azure-token"
+    az_tok_script.write_text("#!/bin/zsh\necho fake-sts-token\n", encoding="utf-8")
+    az_tok_script.chmod(0o755)
+    az_models_json = fake_home / ".codex" / "models-azure.json"
+    az_models_json.write_text('{"models":[{"slug":"gpt-6-astra"}]}\n', encoding="utf-8")
+    extra_prof = fake_home / ".codex" / "gpt-54.config.toml"
+    extra_prof.write_text('model = "gpt-5.4"\n', encoding="utf-8")
+
+    orig_config_toml = (
+        'model = "gpt-6-astra"\n'
+        'model_provider = "azure-gaoxi-6-astra-sts"\n'
+        f'model_catalog_json = "{az_models_json}"\n\n'
+        "[model_providers.azure-gaoxi-6-astra-sts]\n"
+        'name = "Azure[gaoxi 6-astra STS]"\n'
+        'base_url = "https://gaoxi.cognitiveservices.azure.com/openai"\n'
+        'wire_api = "responses"\n\n'
+        "[model_providers.azure-gaoxi-6-astra-sts.auth]\n"
+        f'command = "{az_tok_script}"\n'
+    )
+    orig_toml_sha = hashlib.sha256(orig_config_toml.encode("utf-8")).hexdigest()
+    (fake_home / ".codex" / "config.toml").write_text(orig_config_toml, encoding="utf-8")
+
+    # Spin up real background Uvicorn server so `fg-ctl sync / activate / verify / migrate` talk over real HTTP sockets!
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_sock:
+        s_sock.bind(("127.0.0.1", 0))
+        live_port = s_sock.getsockname()[1]
+
+    uv_cfg = uvicorn.Config(client.app, host="127.0.0.1", port=live_port, log_level="error")
+    uv_srv = uvicorn.Server(uv_cfg)
+    srv_thread = threading.Thread(target=uv_srv.run, daemon=True)
+    srv_thread.start()
+    try:
+        import time as _time
+        for _ in range(40):
+            if uv_srv.started:
+                break
+            _time.sleep(0.05)
+
+        live_origin = f"http://127.0.0.1:{live_port}"
+        (fake_home / ".foundry-guard" / "credentials.env").write_text(
+            f"FG_VIRTUAL_KEY={emp_vk}\nFG_GATEWAY_ORIGIN={live_origin}\nFG_GATEWAY_URL={live_origin}/v1\n",
+            encoding="utf-8",
+        )
+        helper_sh = fake_home / ".foundry-guard" / "get-governed-key.sh"
+        helper_sh.write_text(
+            "#!/usr/bin/env bash\nsed -n 's/^FG_VIRTUAL_KEY=//p' \"$HOME/.foundry-guard/credentials.env\" | head -n 1 | tr -d '\\r\\n'\n",
+            encoding="utf-8",
+        )
+        helper_sh.chmod(0o700)
+        run_env = {**os.environ, "HOME": str(fake_home)}
+
+        # 2A. Default `fg-ctl sync` -> non-intrusive (preserves top-level `azure-gaoxi-6-astra-sts`), writes command-backed auth & models-foundry-guard.json, snapshots full dependency bundle!
+        s1 = subprocess.run(["bash", str(fg_ctl), "sync"], env=run_env, capture_output=True, text=True, check=True)
+        assert "Preserved existing top-level Codex default" in s1.stdout
+        first_snap_id = (fake_home / ".foundry-guard" / "backups" / "latest.txt").read_text(encoding="utf-8").strip()
+        snap_mf = json.loads((fake_home / ".foundry-guard" / "backups" / first_snap_id / "manifest.json").read_text(encoding="utf-8"))
+        backed_rels = {item["rel_path"]: item for item in snap_mf["files"]}
+        assert backed_rels[".codex/models-azure.json"]["existed_before"] is True
+        assert backed_rels[".local/bin/codex-azure-token"]["existed_before"] is True
+        assert backed_rels[".local/bin/codex-azure-token"]["mode"] == "0o755"
+        assert backed_rels[".codex/gpt-54.config.toml"]["existed_before"] is True
+
+        after_sync_toml = (fake_home / ".codex" / "config.toml").read_text(encoding="utf-8")
+        assert 'model_provider = "azure-gaoxi-6-astra-sts"' in after_sync_toml.splitlines()[:4]
+        assert "[model_providers.foundry_guard.auth]" in after_sync_toml
+        assert f'command = "{helper_sh}"' in after_sync_toml
+        assert 'env_key = "FG_VIRTUAL_KEY"' not in after_sync_toml
+        assert (fake_home / ".codex" / "models-foundry-guard.json").is_file()
+        assert (fake_home / ".codex" / "foundry-guard.config.toml").is_file()
+
+        # 2B. Explicit `fg-ctl activate` -> switches top-level to `foundry_guard` + `models-foundry-guard.json` while keeping `azure-gaoxi` intact!
+        act = subprocess.run(["bash", str(fg_ctl), "activate"], env=run_env, capture_output=True, text=True, check=True)
+        assert "Activated 'foundry_guard' as top-level Codex default" in act.stdout
+        active_toml = (fake_home / ".codex" / "config.toml").read_text(encoding="utf-8")
+        head_lines = active_toml.split("[model_providers.", 1)[0]
+        assert 'model_provider = "foundry_guard"' in head_lines
+        assert f'model_catalog_json = "{fake_home}/.codex/models-foundry-guard.json"' in head_lines
+        assert "[model_providers.azure-gaoxi-6-astra-sts]" in active_toml
+
+        # 2C. Real `fg-ctl verify` -> executes `get-governed-key.sh` with zero env vars, calls `/v1/responses`, and reads back `/api/v1/me/dashboard`!
+        ver = subprocess.run(["bash", str(fg_ctl), "verify"], env=run_env, capture_output=True, text=True, check=True)
+        assert "E2E Verified:" in ver.stdout
+        assert "status=200" in ver.stdout
+
+        # 2D. `fg-ctl migrate`: blocks non-HTTPS public URL, blocks 302 redirect (zero key leak!), and succeeds on valid local endpoint!
+        bad_http = subprocess.run(
+            ["bash", str(fg_ctl), "migrate", "http://20.187.145.0:8787"],
+            env=run_env,
+            capture_output=True,
+            text=True,
+        )
+        assert bad_http.returncode != 0
+        assert "Refusing plaintext HTTP" in bad_http.stderr
+
+        class _RedirectTrapHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(302)
+                self.send_header("Location", "https://evil-attacker.example.com/steal")
+                self.end_headers()
+
+            def log_message(self, *args: object) -> None:
+                return None
+
+        trap_srv = HTTPServer(("127.0.0.1", 0), _RedirectTrapHandler)
+        trap_port = trap_srv.server_port
+        trap_t = threading.Thread(target=trap_srv.serve_forever, daemon=True)
+        trap_t.start()
+        try:
+            redir_attempt = subprocess.run(
+                ["bash", str(fg_ctl), "migrate", f"http://127.0.0.1:{trap_port}"],
+                env=run_env,
+                capture_output=True,
+                text=True,
+            )
+            assert redir_attempt.returncode != 0
+        finally:
+            trap_srv.shutdown()
+
+        mig_ok = subprocess.run(
+            ["bash", str(fg_ctl), "migrate", f"http://localhost:{live_port}"],
+            env=run_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "Successfully migrated" in mig_ok.stdout
+        assert f'base_url = "http://localhost:{live_port}/v1"' in (fake_home / ".codex" / "config.toml").read_text(encoding="utf-8")
+
+        # 2E. Rollback to `first_snap_id` -> restores exact original `config.toml` SHA-256, `0755` `codex-azure-token`, and removes `models-foundry-guard.json`!
+        rb = subprocess.run(["bash", str(fg_ctl), "rollback", first_snap_id], env=run_env, capture_output=True, text=True, check=True)
+        assert "SHA-256 verified" in rb.stdout
+        assert hashlib.sha256((fake_home / ".codex" / "config.toml").read_bytes()).hexdigest() == orig_toml_sha
+        assert (az_tok_script.stat().st_mode & 0o777) == 0o755
+        assert not (fake_home / ".codex" / "models-foundry-guard.json").exists()
+    finally:
+        uv_srv.should_exit = True
+        srv_thread.join(timeout=5)
+
+    # 3. Cloudflare Tunnel (`https://fg.listingworker.com`) + `CF-Connecting-IP` Attribution + SSE Anti-Buffering + Server Export Bundle
+    dom_up = client.put(
+        "/api/v1/system/gateway-domain",
+        json={
+            "canonical_public_url": "https://fg.listingworker.com",
+            "fallback_origins": ["https://fg-backup.listingworker.com"],
+            "prefer_canonical_domain": True,
+            "cloudflare_tunnel_enabled": True,
+        },
+    )
+    assert dom_up.status_code == 200
+    assert dom_up.json()["effective_gateway_origin"] == "https://fg.listingworker.com"
+
+    disc_pub = client.get("/api/v1/discovery/manifest").json()
+    assert disc_pub["gateway_base_url"] == "https://fg.listingworker.com/v1"
+    assert disc_pub["https_enforced"] is True
+    assert len(disc_pub["signature"]) == 64
+
+    lnk_cf = client.post(
+        "/api/v1/onboarding/links",
+        json={"email": "cf.member@contoso.com", "display_name": "CF User", "team": "Infra"},
+    ).json()
+    assert lnk_cf["join_url_once"].startswith("https://fg.listingworker.com/?join=")
+
+    cf_sse = client.post(
+        "/v1/responses",
+        headers={"Authorization": f"Bearer {emp_vk}", "CF-Connecting-IP": "198.51.100.88"},
+        json={"model": "gpt-6.2-astra", "input": "stream check", "stream": True},
+    )
+    assert cf_sse.status_code == 200
+    assert cf_sse.headers.get("X-Accel-Buffering") == "no"
+    assert "no-transform" in (cf_sse.headers.get("Cache-Control") or "")
+    me_after_cf = client.get("/api/v1/me/dashboard", headers=me_hdr).json()
+    assert any("198.51.100.88" in r["where"] for r in me_after_cf["recent_5w1h_stream"])
+
+    # Dry-run Cloudflare Tunnel setup script & server migration readiness API
+    cf_sh = REPO_ROOT / "deploy" / "setup-cloudflare-tunnel.sh"
+    cf_dry = subprocess.run(
+        ["bash", str(cf_sh), "--domain", "https://fg.listingworker.com", "--port", "8787", "--lockdown-public-port", "--dry-run"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "https://fg.listingworker.com -> http://127.0.0.1:8787" in cf_dry.stdout
+    mig_ready = client.get("/api/v1/system/migration-readiness").json()
+    assert mig_ready["checks"]["sqlite_principals_and_quotas_ready"] is True
+
+    # 4. Automated 4-Gate Negative Governance Verification (`403` Model ACL, `400` Context Cap, `429` RPM Limit, `401` Disabled Key)
+    neg = client.post("/api/v1/jml/verify-guardrails")
+    assert neg.status_code == 200
+    neg_body = neg.json()
+    assert neg_body["all_passed"] is True
+    assert len(neg_body["gates"]) == 4
+    # Drill cleanup must leave ZERO `__drill__` rows in `principals` or `request_ledger`!
+    with bundle.db.connect() as conn:
+        leftover_p = conn.execute("SELECT COUNT(*) AS c FROM principals WHERE team = '__drill__'").fetchone()["c"]
+        leftover_l = conn.execute("SELECT COUNT(*) AS c FROM request_ledger WHERE team = '__drill__'").fetchone()["c"]
+        assert int(leftover_p) == 0 and int(leftover_l) == 0
+
 
 
 

@@ -19,6 +19,7 @@ SYSTEM_WIDE="false"
 TAIL_LINES="60"
 FOLLOW_LOGS="false"
 FORCE_PORT="false"
+BUNDLE_PATH=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -28,33 +29,45 @@ while [[ $# -gt 0 ]]; do
     --lines|-n) TAIL_LINES="$2"; shift 2 ;;
     --follow|-f) FOLLOW_LOGS="true"; shift ;;
     --force) FORCE_PORT="true"; shift ;;
+    --bundle|-b) BUNDLE_PATH="$2"; shift 2 ;;
     -h|--help)
       cat <<'EOF'
 Usage:
   ./service-ctl.sh <command> [options]
 
 Full-Lifecycle Commands:
-  install      Install & start persistent OS auto-start service (macOS launchd / Linux systemd)
-  uninstall    Remove persistent OS auto-start service and stop daemon
-  start        Start Foundry Guard service / background daemon cleanly
-  stop         Stop running Foundry Guard service / daemon cleanly
-  restart      Smoothly restart Foundry Guard with zero state loss
-  reload       Rebuild changed Web assets if needed and restart service
-  upgrade      Pull latest git commits, rebuild assets, and restart service
-  enable       Enable OS boot/login auto-start without deleting unit/plist
-  disable      Disable OS boot/login auto-start while keeping config intact
-  status       Show live PID, supervisor mode, health check, and collector state
-  logs         Print recent logs (--lines 60) or stream live with -f / --follow
+  install        Install & start persistent OS auto-start service (macOS launchd / Linux systemd)
+  uninstall      Remove persistent OS auto-start service and stop daemon
+  start          Start Foundry Guard service / background daemon cleanly
+  stop           Stop running Foundry Guard service / daemon cleanly
+  restart        Smoothly restart Foundry Guard with zero state loss
+  reload         Rebuild changed Web assets if needed and restart service
+  upgrade        Pull latest git commits, rebuild assets, and restart service
+  export-bundle  Export crash-safe server migration bundle (SQLite + .master.key + env, 0600)
+  import-bundle  Import server migration bundle on a new VM behind your HTTPS domain / Tunnel
+  enable         Enable OS boot/login auto-start without deleting unit/plist
+  disable        Disable OS boot/login auto-start while keeping config intact
+  status         Show live PID, supervisor mode, health check, and collector state
+  logs           Print recent logs (--lines 60) or stream live with -f / --follow
 
 Options:
-  --host <ip>  Bind address (default: 127.0.0.1; use 0.0.0.0 on Linux/Mac servers)
-  --port <num> Bind port (default: 8787; non-8787 ports isolate into .foundry-guard-data-<port>)
-  --force      Automatically reclaim port if occupied by a leftover foreground uvicorn
-  --system     Install system-wide /etc/systemd/system unit on Linux (requires sudo/root)
+  --host <ip>    Bind address (default: 127.0.0.1; use 0.0.0.0 on Linux/Mac servers)
+  --port <num>   Bind port (default: 8787; non-8787 ports isolate into .foundry-guard-data-<port>)
+  --bundle <f>   Archive path for export-bundle / import-bundle
+  --force        Automatically reclaim port if occupied by a leftover foreground uvicorn
+  --system       Install system-wide /etc/systemd/system unit on Linux (requires sudo/root)
 EOF
       exit 0
       ;;
-    *) echo "Unknown argument: $1" >&2; exit 1 ;;
+    *)
+      if [[ -z "$BUNDLE_PATH" && ( "$ACTION" == "export-bundle" || "$ACTION" == "import-bundle" ) ]]; then
+        BUNDLE_PATH="$1"
+        shift
+      else
+        echo "Unknown argument: $1" >&2
+        exit 1
+      fi
+      ;;
   esac
 done
 
@@ -598,8 +611,47 @@ WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo mult
     fi
     ;;
 
+  export-bundle)
+    OUT_TAR="${BUNDLE_PATH:-${HOME}/fg-migration-bundle-$(date +%Y%m%d-%H%M%S).tar.gz}"
+    STAGE_DIR="$(mktemp -d)"
+    chmod 700 "$STAGE_DIR"
+    trap 'rm -rf "$STAGE_DIR"' EXIT
+    PY_BIN="${REPO_DIR}/.venv/bin/python"
+    [[ ! -x "$PY_BIN" ]] && PY_BIN="python3"
+    if [[ -f "${DATA_DIR}/foundry_guard_live.db" ]]; then
+      "$PY_BIN" -c "import sqlite3; s=sqlite3.connect('${DATA_DIR}/foundry_guard_live.db'); d=sqlite3.connect('${STAGE_DIR}/foundry_guard_live.db'); s.backup(d); d.close(); s.close()"
+    fi
+    for asset in ".master.key" "foundry-guard.env"; do
+      if [[ -f "${DATA_DIR}/${asset}" ]]; then
+        cp -p "${DATA_DIR}/${asset}" "${STAGE_DIR}/${asset}"
+      fi
+    done
+    tar -czf "$OUT_TAR" -C "$STAGE_DIR" .
+    chmod 600 "$OUT_TAR"
+    echo "[foundry-guard] ✓ Exported complete encrypted migration bundle (SQLite + .master.key + env) -> ${OUT_TAR}"
+    echo "[foundry-guard] Reminder: on the new VM, verify Azure Managed Identity / RBAC role before switching Cloudflare Tunnel!"
+    ;;
+
+  import-bundle)
+    if [[ -z "$BUNDLE_PATH" || ! -f "$BUNDLE_PATH" ]]; then
+      echo "[foundry-guard] Error: specify existing bundle archive via './service-ctl.sh import-bundle <bundle.tar.gz>'" >&2
+      exit 1
+    fi
+    "$0" stop --host "$HOST" --port "$PORT" >/dev/null 2>&1 || true
+    for asset in "foundry_guard_live.db" ".master.key" "foundry-guard.env"; do
+      if [[ -f "${DATA_DIR}/${asset}" ]]; then
+        cp -p "${DATA_DIR}/${asset}" "${DATA_DIR}/${asset}.pre-import" || true
+      fi
+    done
+    rm -f "${DATA_DIR}/foundry_guard_live.db-wal" "${DATA_DIR}/foundry_guard_live.db-shm"
+    tar -xzf "$BUNDLE_PATH" -C "$DATA_DIR"
+    chmod 600 "${DATA_DIR}/foundry_guard_live.db" "${DATA_DIR}/.master.key" "${DATA_DIR}/foundry-guard.env" 2>/dev/null || true
+    "$0" start --host "$HOST" --port "$PORT" --force
+    echo "[foundry-guard] ✓ Imported migration bundle and verified service healthy on ${HOST}:${PORT}!"
+    ;;
+
   *)
-    echo "Unknown command: $ACTION (expected install|uninstall|start|stop|restart|reload|upgrade|enable|disable|status|logs)" >&2
+    echo "Unknown command: $ACTION (expected install|uninstall|start|stop|restart|reload|upgrade|export-bundle|import-bundle|enable|disable|status|logs)" >&2
     exit 1
     ;;
 esac

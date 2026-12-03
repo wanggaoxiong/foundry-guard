@@ -166,6 +166,13 @@ class GovernedInferenceProxy:
         trusted_raw = os.environ.get("FG_TRUSTED_PROXIES", "127.0.0.1/32,::1/128,172.16.0.0/12")
         trusted_cidrs = [c.strip() for c in trusted_raw.split(",") if c.strip()]
         if peer in ("127.0.0.1", "::1", "testclient") or _ip_permitted(peer, trusted_cidrs):
+            cf_ip = request.headers.get("CF-Connecting-IP", "").strip()
+            if cf_ip:
+                try:
+                    ipaddress.ip_address(cf_ip)
+                    return cf_ip
+                except ValueError:
+                    pass
             xff = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
             if xff:
                 return xff
@@ -206,7 +213,13 @@ class GovernedInferenceProxy:
             return {"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"}
         return None
 
-    def _build_upstream_target(self, resource_row: dict[str, Any], deployment_name: str, wire_api: str) -> tuple[str, dict[str, str]] | None:
+    def _build_upstream_target(
+        self,
+        resource_row: dict[str, Any],
+        deployment_name: str,
+        wire_api: str,
+        legacy_responses_fallback: bool = False,
+    ) -> tuple[str, dict[str, str]] | None:
         if self._is_demo_sandbox_mode():
             return None
         endpoint = str(resource_row.get("endpoint") or "").rstrip("/")
@@ -218,7 +231,10 @@ class GovernedInferenceProxy:
             return None
 
         if wire_api == "responses":
-            url = f"{endpoint}/openai/v1/responses"
+            if legacy_responses_fallback:
+                url = f"{endpoint}/openai/responses?api-version=2025-04-01-preview"
+            else:
+                url = f"{endpoint}/openai/v1/responses"
         elif wire_api == "embeddings":
             url = f"{endpoint}/openai/deployments/{deployment_name}/embeddings?api-version=2025-04-01-preview"
         elif wire_api == "messages":
@@ -787,6 +803,28 @@ class GovernedInferenceProxy:
                     req_stream = client.build_request("POST", upstream_url, headers=upstream_headers, json=body)
                     resp = await client.send(req_stream, stream=True)
 
+                    # Dual-Path Responses API Fallback for preview Azure deployments (`/openai/v1/responses` -> `/openai/responses?api-version=2025-04-01-preview`)
+                    if wire_api == "responses" and resp.status_code in (400, 404):
+                        peek_err = (await resp.aread()).decode("utf-8", errors="ignore")
+                        await resp.aclose()
+                        if resp.status_code == 404 or "OperationNotSupported" in peek_err or "Resource not found" in peek_err:
+                            fb_up = self._build_upstream_target(
+                                res_row,
+                                primary_dep["deployment_name"] if primary_dep else requested_model,
+                                "responses",
+                                legacy_responses_fallback=True,
+                            )
+                            if fb_up is not None:
+                                req_stream_fb = client.build_request("POST", fb_up[0], headers=fb_up[1], json=body)
+                                resp = await client.send(req_stream_fb, stream=True)
+                        else:
+                            elapsed_ms = max(15, int((time.perf_counter() - t0) * 1000))
+                            try:
+                                err_j0 = json.loads(peek_err)
+                            except Exception:
+                                err_j0 = {"error": {"message": peek_err[:300]}}
+                            return JSONResponse(status_code=resp.status_code, content=err_j0)
+
                     if resp.status_code in (429, 503) and len(cand_deps) > 1:
                         await resp.aclose()
                         alt_dep = cand_deps[1]
@@ -900,7 +938,13 @@ class GovernedInferenceProxy:
                     return StreamingResponse(
                         _sse_generator(),
                         media_type="text/event-stream",
-                        headers={"X-Foundry-Resource": resolved_resource, "X-Foundry-Region": resolved_region},
+                        headers={
+                            "X-Foundry-Resource": resolved_resource,
+                            "X-Foundry-Region": resolved_region,
+                            "Cache-Control": "no-cache, no-transform",
+                            "X-Accel-Buffering": "no",
+                            **budget_extra_hdrs,
+                        },
                     )
 
                 # Non-streaming real upstream request (with max_completion_tokens normalization, Chat->Responses bridge & Cross-Region 429/503 Failover)
@@ -912,6 +956,17 @@ class GovernedInferenceProxy:
                             req_body["max_completion_tokens"] = req_body.pop("max_tokens")
 
                     resp = await client.post(upstream_url, headers=upstream_headers, json=req_body)
+                    if wire_api == "responses" and resp.status_code in (400, 404) and (
+                        resp.status_code == 404 or "OperationNotSupported" in resp.text or "Resource not found" in resp.text
+                    ):
+                        fb_up_sync = self._build_upstream_target(
+                            res_row,
+                            primary_dep["deployment_name"] if primary_dep else requested_model,
+                            "responses",
+                            legacy_responses_fallback=True,
+                        )
+                        if fb_up_sync is not None:
+                            resp = await client.post(fb_up_sync[0], headers=fb_up_sync[1], json=req_body)
                     if resp.status_code in (429, 503) and len(cand_deps) > 1:
                         alt_dep = cand_deps[1]
                         alt_res = res_lookup.get(alt_dep["resource_id"], {})
@@ -1087,7 +1142,11 @@ class GovernedInferenceProxy:
                     yield f'data: {json.dumps({"type": "response.completed", "response": {"usage": usage_payload}})}\n\n'.encode("utf-8")
                     yield b"data: [DONE]\n\n"
 
-                return StreamingResponse(_twin_sse(), media_type="text/event-stream", headers=res_hdrs)
+                return StreamingResponse(
+                    _twin_sse(),
+                    media_type="text/event-stream",
+                    headers={**res_hdrs, "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+                )
 
             if wire_api == "embeddings":
                 return JSONResponse(

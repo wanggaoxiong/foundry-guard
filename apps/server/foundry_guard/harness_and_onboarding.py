@@ -20,6 +20,7 @@ from .pricing_and_telemetry import TelemetryEngine
 from .schemas import (
     BurstGrantCreateRequest,
     BurstGrantDecisionRequest,
+    GatewayDomainConfigRequest,
     HarnessInstallPlanRequest,
     HarnessSyncConfigRequest,
     MeBootstrapRegenRequest,
@@ -313,6 +314,126 @@ def is_chat_capable_model(name: str) -> bool:
     return bool(low) and not any(kw in low for kw in NON_CHAT_MODEL_KEYWORDS)
 
 
+NON_CODEX_AGENT_MODEL_KEYWORDS = (
+    "deepseek",
+    "glm",
+    "qwen",
+    "hunyuan",
+    "claude",
+    "mistral",
+    "llama",
+    "phi-",
+    "command-r",
+    "-chat",
+)
+
+CODEX_RESPONSES_MODEL_PREFIXES = (
+    "gpt-6",
+    "gpt-5",
+    "gpt-4.1",
+    "gpt-4o",
+    "o1",
+    "o3",
+    "o4",
+    "codex",
+)
+
+
+def is_codex_responses_agent_compatible(name: str, verified_extra: set[str] | None = None) -> bool:
+    """
+    Honest Codex App/CLI Compatibility Intersection:
+    Chat Completions reachability != Codex Responses API + streaming + shell/patch tool-calling compatibility.
+    Only admits OpenAI Responses-capable agent models (or models explicitly verified via live Responses+Tool probe).
+    """
+    clean = (name or "").strip()
+    low = clean.lower()
+    if not is_chat_capable_model(low):
+        return False
+    if verified_extra and (clean in verified_extra or low in {x.lower() for x in verified_extra}):
+        return True
+    if any(kw in low for kw in NON_CODEX_AGENT_MODEL_KEYWORDS):
+        return False
+    return any(low.startswith(pref) or f"-{pref}" in low for pref in CODEX_RESPONSES_MODEL_PREFIXES)
+
+
+def build_codex_model_catalog(
+    models: list[dict[str, Any]],
+    max_context_policy: int = 0,
+    verified_extra: set[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Generates an honest local `models-foundry-guard.json` matching OpenAI Codex 0.171+ `model_catalog_json` schema.
+    Never fabricates unsupported reasoning levels or inflates context windows past role policy limits.
+    """
+    compat = [
+        m for m in models if is_codex_responses_agent_compatible(str(m.get("deployment_name") or ""), verified_extra)
+    ]
+    if not compat and models:
+        compat = [m for m in models if is_chat_capable_model(str(m.get("deployment_name") or ""))][:1]
+    if not compat:
+        compat = [{"deployment_name": "gpt-5.4", "model_name": "gpt-5.4", "region": "eastus2"}]
+
+    entries: list[dict[str, Any]] = []
+    for idx, m in enumerate(compat):
+        slug = str(m.get("deployment_name") or "gpt-5.4")
+        low = slug.lower()
+        if "gpt-6" in low:
+            base_ctx = 372000
+        elif "mini" in low or "nano" in low or "gpt-4o" in low:
+            base_ctx = 128000
+        else:
+            base_ctx = 272000
+        eff_ctx = min(base_ctx, max_context_policy) if max_context_policy > 0 else base_ctx
+
+        is_light_tier = any(k in low for k in ("mini", "nano", "4o", "4.1"))
+        reasoning_levels = [
+            {"effort": "low", "description": "Fast responses with lighter reasoning"},
+            {"effort": "medium", "description": "Balances speed and reasoning depth for everyday engineering tasks"},
+            {"effort": "high", "description": "Greater reasoning depth for complex multi-file problems"},
+        ]
+        if not is_light_tier:
+            reasoning_levels.append(
+                {"effort": "xhigh", "description": "Extended reasoning depth for architecture and hard debugging"}
+            )
+
+        entries.append(
+            {
+                "slug": slug,
+                "display_name": f"{slug} · Foundry Guard",
+                "description": f"Governed Azure Foundry deployment ({m.get('region') or 'multi-region'}).",
+                "prefer_websockets": False,
+                "support_verbosity": True,
+                "default_verbosity": "low",
+                "apply_patch_tool_type": "freeform",
+                "web_search_tool_type": "text_and_image",
+                "input_modalities": ["text", "image"],
+                "supports_image_detail_original": True,
+                "truncation_policy": {"mode": "tokens", "limit": 10000},
+                "supports_parallel_tool_calls": True,
+                "use_responses_lite": False,
+                "context_window": eff_ctx,
+                "max_context_window": eff_ctx,
+                "reasoning_summary_format": "experimental",
+                "default_reasoning_summary": "none",
+                "default_reasoning_level": "medium",
+                "supported_reasoning_levels": reasoning_levels,
+                "shell_type": "shell_command",
+                "visibility": "list",
+                "minimal_client_version": "0.153.0",
+                "supported_in_api": True,
+                "priority": idx,
+                "supports_search_tool": True,
+                "supports_reasoning_summaries": True,
+                "experimental_supported_tools": [],
+                "base_instructions": (
+                    f"You are Codex, an engineering agent running on governed Azure Foundry deployment '{slug}'. "
+                    "Collaborate with the user, use tools carefully, preserve user work, verify changes, and communicate concisely."
+                ),
+            }
+        )
+    return {"models": entries}
+
+
 def _normalize_harness_id(hid: str) -> str:
     h = (hid or "").strip()
     return "codex" if h == "codex-cli" else h
@@ -355,17 +476,136 @@ class EcosystemHarnessAndOnboardingEngine:
             self.db.set_setting("onboarding_hmac_secret", {"secret": raw_secret})
         return raw_secret.encode("utf-8")
 
+    def _issuer_id(self) -> str:
+        return "fg-issuer-" + hashlib.sha256(self._signing_key()).hexdigest()[:16]
+
+    @staticmethod
+    def _validate_clean_origin_url(raw_url: str, label: str = "网关入口地址") -> str:
+        u = raw_url.strip().rstrip("/").removesuffix("/v1")
+        if not re.fullmatch(r"https?://[A-Za-z0-9.\-]+(?::\d{1,5})?", u):
+            raise ValueError(f"{label}格式不合法：仅允许形如 https://fg.example.com 或 http://host:port 的纯净源站地址")
+        host_part = u.split("://", 1)[1].split(":", 1)[0].lower()
+        if host_part not in ("127.0.0.1", "localhost", "testserver"):
+            validate_safe_outbound_url(u, label)
+        return u
+
     def _default_gateway_origin(self, explicit_url: str = "") -> str:
+        validated_explicit = ""
         if explicit_url.strip():
-            u = explicit_url.strip().rstrip("/").removesuffix("/v1")
-            if not re.fullmatch(r"https?://[A-Za-z0-9.\-]+(?::\d{1,5})?", u):
-                raise ValueError("网关地址格式不合法：仅允许形如 http(s)://host[:port] 的纯净源站地址")
-            host_part = u.split("://", 1)[1].split(":", 1)[0].lower()
-            if host_part not in ("127.0.0.1", "localhost"):
-                validate_safe_outbound_url(u, "网关入口地址")
-            return u
+            validated_explicit = self._validate_clean_origin_url(explicit_url, "网关入口地址")
+
+        dom_cfg = self.db.get_setting("gateway_domain_config") or {}
+        canon = str(dom_cfg.get("canonical_public_url") or "").strip()
+        if canon and bool(dom_cfg.get("prefer_canonical_domain", True)):
+            return canon.rstrip("/").removesuffix("/v1")
+        if validated_explicit:
+            return validated_explicit
         port = int(os.environ.get("FG_PORT", "8787"))
         return f"http://127.0.0.1:{port}"
+
+    def get_gateway_domain_config(self, request_origin: str = "") -> dict[str, Any]:
+        dom_cfg = self.db.get_setting("gateway_domain_config") or {}
+        canon = str(dom_cfg.get("canonical_public_url") or "").strip()
+        fallbacks = [str(x).strip() for x in (dom_cfg.get("fallback_origins") or []) if str(x).strip()]
+        prefer_canon = bool(dom_cfg.get("prefer_canonical_domain", True))
+        cf_enabled = bool(dom_cfg.get("cloudflare_tunnel_enabled", False))
+        rev = int(dom_cfg.get("endpoint_revision") or 1)
+        port = int(os.environ.get("FG_PORT", "8787"))
+        suggested_domain = canon or "https://fg.listingworker.com"
+        return {
+            "issuer_id": self._issuer_id(),
+            "canonical_public_url": canon,
+            "effective_gateway_origin": self._default_gateway_origin(request_origin),
+            "fallback_origins": fallbacks,
+            "prefer_canonical_domain": prefer_canon,
+            "cloudflare_tunnel_enabled": cf_enabled,
+            "endpoint_revision": rev,
+            "cloudflare_tunnel_setup_cmd": (
+                f"CF_TUNNEL_TOKEN='<PASTE_CF_TUNNEL_TOKEN>' ./deploy/setup-cloudflare-tunnel.sh "
+                f"--domain {shlex.quote(suggested_domain)} --port {port} --lockdown-public-port"
+            ),
+            "client_migrate_cmd": f'"$HOME/.local/bin/fg-ctl" migrate {shlex.quote(suggested_domain)}',
+            "server_export_bundle_cmd": "./service-ctl.sh export-bundle ~/fg-migration-bundle.tar.gz",
+        }
+
+    def update_gateway_domain_config(self, req: GatewayDomainConfigRequest) -> dict[str, Any]:
+        canon_clean = ""
+        if req.canonical_public_url.strip():
+            canon_clean = self._validate_clean_origin_url(req.canonical_public_url, "固定网关域名")
+        clean_fallbacks = [
+            self._validate_clean_origin_url(u, "备用发现入口")
+            for u in req.fallback_origins
+            if str(u).strip()
+        ][:6]
+        prev = self.db.get_setting("gateway_domain_config") or {}
+        next_rev = int(prev.get("endpoint_revision") or 1) + 1
+        saved = {
+            "canonical_public_url": canon_clean,
+            "fallback_origins": clean_fallbacks,
+            "prefer_canonical_domain": bool(req.prefer_canonical_domain),
+            "cloudflare_tunnel_enabled": bool(req.cloudflare_tunnel_enabled),
+            "endpoint_revision": next_rev,
+            "updated_at": utc_now_iso(),
+        }
+        self.db.set_setting("gateway_domain_config", saved)
+        self.db.log_business_event(
+            "gateway_domain_updated",
+            detail=f"canonical={canon_clean or 'auto'},cf_tunnel={req.cloudflare_tunnel_enabled},rev={next_rev}",
+        )
+        return self.get_gateway_domain_config()
+
+    def get_discovery_manifest(self, request_origin: str = "") -> dict[str, Any]:
+        """
+        Public Zero-Secret Signed Endpoint Discovery Manifest (`/api/v1/discovery/manifest`):
+        Allows `fg-ctl migrate <https://new-domain>` to verify platform/tenant identity (`issuer`) and freshness
+        BEFORE ever sending an employee's Virtual Key over the wire.
+        """
+        dom_cfg = self.db.get_setting("gateway_domain_config") or {}
+        origin = self._default_gateway_origin(request_origin)
+        issuer = self._issuer_id()
+        rev = int(dom_cfg.get("endpoint_revision") or 1)
+        now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+        issued_iso = now_dt.isoformat()
+        exp_iso = (now_dt + timedelta(hours=1)).isoformat()
+        fallbacks = [str(x).strip() for x in (dom_cfg.get("fallback_origins") or []) if str(x).strip()]
+        sig_payload = f"{issuer}|{origin}|{rev}|{exp_iso}"
+        sig = hmac.new(self._signing_key(), sig_payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        return {
+            "issuer": issuer,
+            "tenant_id": issuer,
+            "gateway_origin": origin,
+            "gateway_base_url": f"{origin}/v1",
+            "model_catalog_url": f"{origin}/api/v1/me/codex-models.json",
+            "fallback_origins": fallbacks,
+            "revision": rev,
+            "https_enforced": origin.startswith("https://"),
+            "issued_at": issued_iso,
+            "expires_at": exp_iso,
+            "signature_alg": "HMAC-SHA256",
+            "signature": sig,
+        }
+
+    def get_server_migration_readiness(self) -> dict[str, Any]:
+        """Server-to-Server Migration Checklist: ensures DB, `.master.key`, HMAC secret, and Azure identity are intact."""
+        db_file = Path(self.db.db_path).resolve() if self.db.db_path != ":memory:" else None
+        master_key_ok = bool(db_file and (db_file.parent / ".master.key").is_file()) if db_file else True
+        with self.db.connect() as conn:
+            p_cnt = int(conn.execute("SELECT COUNT(*) AS c FROM principals WHERE COALESCE(is_system_bridge, 0) = 0").fetchone()["c"])
+            res_cnt = int(conn.execute("SELECT COUNT(*) AS c FROM foundry_resources").fetchone()["c"])
+        hmac_ok = bool((self.db.get_setting("onboarding_hmac_secret") or {}).get("secret"))
+        return {
+            "ready": bool(master_key_ok and hmac_ok),
+            "issuer_id": self._issuer_id(),
+            "checks": {
+                "sqlite_principals_and_quotas_ready": True,
+                "principals_count": p_cnt,
+                "envelope_master_key_present": master_key_ok,
+                "onboarding_hmac_secret_present": hmac_ok,
+                "upstream_foundry_resources_count": res_cnt,
+            },
+            "export_command": "./service-ctl.sh export-bundle ~/fg-migration-bundle.tar.gz",
+            "import_command": "./service-ctl.sh import-bundle ~/fg-migration-bundle.tar.gz",
+        }
 
     def _list_governed_models(self, allowed_models: list[str] | None = None) -> list[dict[str, Any]]:
         allowed_subs = self.db.get_effective_allowed_subscription_ids()
@@ -461,10 +701,13 @@ class EcosystemHarnessAndOnboardingEngine:
         claude_model = next((m for m in model_ids if "claude" in m.lower()), primary_model)
 
         if norm_id in ("codex", "codex-app"):
+            codex_cat = build_codex_model_catalog(models)
+            codex_slugs = [m["slug"] for m in codex_cat["models"]]
+            codex_primary = codex_slugs[0] if codex_slugs else primary_model
             helper_comment = (
-                "# Auth Mode: Dynamic Entra RBAC / Managed Identity Bridge (Zero Static Azure Key)\n"
+                "# Auth Mode: Command-Backed Credential Helper + Dynamic Entra RBAC / Managed Identity Bridge\n"
                 if auth_strategy != "key_vault_rotated"
-                else "# Auth Mode: Azure Key Vault Dual-Slot Auto-Rotated Bridge\n"
+                else "# Auth Mode: Command-Backed Credential Helper + Azure Key Vault Dual-Slot Bridge\n"
             )
             managed_block = (
                 "# >>> foundry-guard managed >>>\n"
@@ -472,13 +715,21 @@ class EcosystemHarnessAndOnboardingEngine:
                 "[model_providers.foundry_guard]\n"
                 'name = "Azure Foundry Governed Mesh"\n'
                 f'base_url = "{origin_url}/v1"\n'
-                'env_key = "FG_VIRTUAL_KEY"\n'
-                'wire_api = "responses"\n'
-                f"# Synced Foundry Models ({len(model_ids)}): {', '.join(model_ids)}\n"
+                'wire_api = "responses"\n\n'
+                "[model_providers.foundry_guard.auth]\n"
+                'command = "__FG_HOME__/.foundry-guard/get-governed-key.sh"\n'
+                "args = []\n"
+                "timeout_ms = 5000\n"
+                "refresh_interval_ms = 300000\n\n"
+                "[profiles.foundry_guard]\n"
+                f'model = "{codex_primary}"\n'
+                'model_provider = "foundry_guard"\n'
+                'model_catalog_json = "__FG_HOME__/.codex/models-foundry-guard.json"\n'
+                f"# Codex-Compatible Responses+Tool Models ({len(codex_slugs)}): {', '.join(codex_slugs)}\n"
                 "# <<< foundry-guard managed <<<\n"
             )
             if existing_text.strip():
-                # Lossless Managed Block Replacement: preserves all user [mcp_servers.*] and custom profiles!
+                # Non-intrusive Lossless Merge: preserves top-level model_provider & all user [model_providers.azure-*] / [mcp_servers.*]!
                 cleaned = re.sub(
                     r"# >>> foundry-guard managed >>>.*?# <<< foundry-guard managed <<<\n?",
                     "",
@@ -487,7 +738,12 @@ class EcosystemHarnessAndOnboardingEngine:
                 ).rstrip()
                 if cleaned:
                     return cleaned + "\n\n" + managed_block
-            return f'model = "{primary_model}"\nmodel_provider = "foundry_guard"\n\n' + managed_block
+            return (
+                f'model = "{codex_primary}"\n'
+                'model_provider = "foundry_guard"\n'
+                'model_catalog_json = "__FG_HOME__/.codex/models-foundry-guard.json"\n\n'
+                + managed_block
+            )
 
         if norm_id == "claude-code":
             base: dict[str, Any] = {}
@@ -1660,11 +1916,14 @@ install_npm_cli_rootless() {
           4. Runs live `/v1/models` probe + `$0` redacted client posture upload + `POST /api/v1/onboarding/ack` to finalize & wipe lease!
         """
         origin = self._default_gateway_origin(public_base_url)
+        issuer_id = self._issuer_id()
         _c_hash, rec, p_row = self._load_active_redeem_lease(raw_code)
         harnesses = [_normalize_harness_id(h) for h in json.loads(rec["harnesses_json"] or '["codex"]')]
         allowed_m = json.loads(p_row.get("allowed_models_json") or '["*"]')
         models = [m for m in self._list_governed_models(allowed_m) if is_chat_capable_model(m["deployment_name"])]
-        primary_model = re.sub(r"[^A-Za-z0-9._\-]", "", models[0]["deployment_name"] if models else "gpt-5.4")
+        codex_cat = build_codex_model_catalog(models, max_context_policy=int(p_row.get("max_context_tokens") or 0))
+        codex_slugs = [m["slug"] for m in codex_cat["models"]]
+        primary_model = re.sub(r"[^A-Za-z0-9._\-]", "", (codex_slugs[0] if codex_slugs else (models[0]["deployment_name"] if models else "gpt-5.4")))
         safe_email = re.sub(r"[^A-Za-z0-9._%+@\-]", "", str(p_row.get("email") or "member"))
         safe_code = re.sub(r"[^A-Za-z0-9_\-]", "", raw_code.strip())
         plan = self.build_install_plan(HarnessInstallPlanRequest(harness_ids=harnesses))
@@ -1679,70 +1938,344 @@ install_npm_cli_rootless() {
         lines = [
             "#!/usr/bin/env bash",
             "set -uo pipefail",
-            f"echo {shlex.quote(f'=== Foundry Guard v6.1.2 Zero-Root Idempotent Setup ({safe_email}) ===')}",
+            f"echo {shlex.quote(f'=== Foundry Guard v6.2.0 Zero-Root Idempotent Setup ({safe_email}) ===')}",
             'mkdir -p "$HOME/.foundry-guard/backups" "$HOME/.local/bin"',
             'chmod 700 "$HOME/.foundry-guard"',
             'HOST_STR="$(hostname 2>/dev/null || echo workstation)"',
             'OS_STR="$(uname -s 2>/dev/null | tr "[:upper:]" "[:lower:]" || echo linux)"',
             'DEV_FP="$(printf "%s-%s-%s" "$HOST_STR" "$(uname -m 2>/dev/null || echo x64)" "$(id -u)" | shasum -a 256 2>/dev/null | cut -c1-24 || echo devfp-local)"',
-            f'LEASE_JSON="$(curl -fsSL -X POST {q_lease_url} -H "Content-Type: application/json" -d "{{\\"code\\":\\"{safe_code}\\",\\"device_fp\\":\\"$DEV_FP\\",\\"hostname\\":\\"$HOST_STR\\",\\"os_family\\":\\"$OS_STR\\"}}")"',
+            f'LEASE_JSON="$(curl -fsS -X POST {q_lease_url} -H "Content-Type: application/json" -d "{{\\"code\\":\\"{safe_code}\\",\\"device_fp\\":\\"$DEV_FP\\",\\"hostname\\":\\"$HOST_STR\\",\\"os_family\\":\\"$OS_STR\\"}}")"',
             'if [ -z "$LEASE_JSON" ]; then echo "[error] Failed to lease onboarding credentials (check network or regenerate in /me)." >&2; exit 1; fi',
             'FG_VK="$(python3 -c \'import json,sys; print(json.loads(sys.argv[1])["virtual_key"])\' "$LEASE_JSON")"',
-            f'cat > "$HOME/.foundry-guard/credentials.env" <<EOF\nFG_VIRTUAL_KEY=${{FG_VK}}\nFG_GATEWAY_ORIGIN={origin}\nFG_GATEWAY_URL={origin}/v1\nEOF',
+            f'cat > "$HOME/.foundry-guard/credentials.env" <<EOF\nFG_VIRTUAL_KEY=${{FG_VK}}\nFG_GATEWAY_ORIGIN={origin}\nFG_GATEWAY_URL={origin}/v1\nFG_ISSUER_ID={issuer_id}\nEOF',
             'chmod 600 "$HOME/.foundry-guard/credentials.env"',
             "cat > \"$HOME/.foundry-guard/get-governed-key.sh\" <<'FG_EOF'\n#!/usr/bin/env bash\nsed -n 's/^FG_VIRTUAL_KEY=//p' \"$HOME/.foundry-guard/credentials.env\" | head -n 1 | tr -d '\\r\\n'\nFG_EOF",
             'chmod 700 "$HOME/.foundry-guard/get-governed-key.sh"',
-            # Install lightweight local helper `fg-ctl` (`sync` | `rollback` | `backups` | `doctor` | `me` | `clean`)
+            # Install full-lifecycle client helper `fg-ctl` (`sync` | `activate` | `migrate` | `verify` | `rollback` | `backups` | `doctor` | `me` | `clean`)
             """cat > "$HOME/.local/bin/fg-ctl" <<'FG_CTL_EOF'
 #!/usr/bin/env bash
 set -uo pipefail
 CRED_FILE="$HOME/.foundry-guard/credentials.env"
+OVERRIDE_ORIGIN="${FG_MIGRATE_TARGET_ORIGIN:-}"
 if [ -f "$CRED_FILE" ]; then
   . "$CRED_FILE"
 fi
+if [ -n "$OVERRIDE_ORIGIN" ]; then
+  FG_GATEWAY_ORIGIN="$OVERRIDE_ORIGIN"
+fi
 CMD="${1:-sync}"
 ARG2="${2:-}"
-if [ "$CMD" = "sync" ]; then
+if [ "$CMD" = "sync" ] || [ "$CMD" = "activate" ]; then
   if [ -z "${FG_GATEWAY_ORIGIN:-}" ] || [ -z "${FG_VIRTUAL_KEY:-}" ]; then
     echo "[fg-ctl] Missing ~/.foundry-guard/credentials.env; re-run bootstrap command from /?portal=me" >&2
     exit 1
   fi
-  MANIFEST="$(curl -fsSL "${FG_GATEWAY_ORIGIN}/api/v1/me/client-manifest" -H "X-FG-Me-Token: ${FG_VIRTUAL_KEY}")"
-  python3 - "$MANIFEST" <<'PY'
+  ACTIVATE_MODE="0"
+  if [ "$CMD" = "activate" ] || [ "$ARG2" = "--activate" ]; then
+    ACTIVATE_MODE="1"
+  fi
+  # Never pass -L when sending X-FG-Me-Token so Virtual Key is NEVER forwarded across untrusted redirects!
+  MANIFEST="$(curl -fsS "${FG_GATEWAY_ORIGIN}/api/v1/me/client-manifest" -H "X-FG-Me-Token: ${FG_VIRTUAL_KEY}")"
+  if [ -z "$MANIFEST" ]; then
+    echo "[fg-ctl] Error: failed to fetch client manifest from ${FG_GATEWAY_ORIGIN}" >&2
+    exit 1
+  fi
+  python3 - "$MANIFEST" "$ACTIVATE_MODE" <<'PY'
 import datetime, hashlib, json, os, pathlib, re, shutil, sys, time
 m = json.loads(sys.argv[1])
+activate_top = sys.argv[2] == "1"
 home = pathlib.Path.home()
+home_str = str(home)
 backups_root = home / ".foundry-guard" / "backups"
-snap_id = datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + f"-{int(time.time())}"
+snap_id = datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 100000}"
 bk = backups_root / snap_id
 bk.mkdir(parents=True, exist_ok=True)
+
+# 1. Discover Full Dependency Bundle (existing config.toml, *.config.toml, models-azure.json, local auth helper scripts, shell rc)
+dep_rel_paths = [
+    ".codex/config.toml",
+    ".codex/models-foundry-guard.json",
+    ".codex/foundry-guard.config.toml",
+    ".foundry-guard/credentials.env",
+    ".foundry-guard/get-governed-key.sh",
+    ".zshrc",
+    ".bashrc",
+]
+codex_dir = home / ".codex"
+if codex_dir.is_dir():
+    for pf in sorted(codex_dir.glob("*.config.toml")):
+        rel_pf = str(pf.relative_to(home))
+        if rel_pf not in dep_rel_paths:
+            dep_rel_paths.append(rel_pf)
+    main_toml = codex_dir / "config.toml"
+    if main_toml.is_file():
+        raw_t = main_toml.read_text(encoding="utf-8", errors="ignore")
+        for m_match in re.finditer(r'(?:model_catalog_json|command)\\s*=\\s*["\\\']([^"\\\']+)["\\\']', raw_t):
+            cand_str = os.path.expanduser(m_match.group(1).strip())
+            try:
+                cp = pathlib.Path(cand_str)
+                if cp.is_absolute() and cp.is_file() and str(cp).startswith(home_str + "/"):
+                    rel_c = str(cp.relative_to(home))
+                    if rel_c not in dep_rel_paths and ".azure" not in rel_c:
+                        dep_rel_paths.append(rel_c)
+            except Exception:
+                pass
+
+for rel_k in (m.get("rendered_configs") or {}).keys():
+    if rel_k not in dep_rel_paths:
+        dep_rel_paths.append(rel_k)
+
 manifest_items = []
-for rel_p, content in (m.get("rendered_configs") or {}).items():
+for rel_p in dep_rel_paths:
     tp = home / rel_p
-    tp.parent.mkdir(parents=True, exist_ok=True)
-    if tp.is_file():
+    if tp.is_file() and not tp.is_symlink():
         old_bytes = tp.read_bytes()
         sha_before = hashlib.sha256(old_bytes).hexdigest()
+        mode_oct = oct(tp.stat().st_mode & 0o777)
         bk_file = bk / rel_p
         bk_file.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(tp, bk_file)
-        manifest_items.append({"rel_path": rel_p, "existed_before": True, "sha256_before": sha_before})
-        if rel_p.endswith("config.toml"):
-            old = old_bytes.decode("utf-8", errors="ignore")
-            cleaned = re.sub(r"# >>> foundry-guard managed >>>.*?# <<< foundry-guard managed <<<\\n?", "", old, flags=re.S).rstrip()
-            blk = content[content.index("# >>> foundry-guard managed >>>"):] if "# >>> foundry-guard managed >>>" in content else content
-            content = (cleaned + "\\n\\n" + blk) if cleaned else content
-    else:
-        manifest_items.append({"rel_path": rel_p, "existed_before": False, "sha256_before": ""})
+        manifest_items.append({"rel_path": rel_p, "existed_before": True, "sha256_before": sha_before, "mode": mode_oct})
+    elif not tp.exists():
+        manifest_items.append({"rel_path": rel_p, "existed_before": False, "sha256_before": "", "mode": ""})
+
+# 2. Write honest Codex model catalog (`~/.codex/models-foundry-guard.json`) & standalone profile (`~/.codex/foundry-guard.config.toml`)
+codex_cat = m.get("codex_model_catalog")
+primary_codex = m.get("primary_codex_model") or (m.get("models") or ["gpt-5.4"])[0]
+if isinstance(codex_cat, dict):
+    cat_file = home / ".codex" / "models-foundry-guard.json"
+    cat_file.parent.mkdir(parents=True, exist_ok=True)
+    cat_file.write_text(json.dumps(codex_cat, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")
+    try:
+        os.chmod(cat_file, 0o600)
+    except OSError:
+        pass
+
+prof_toml = str(m.get("codex_profile_toml") or "").replace("__FG_HOME__", home_str)
+if prof_toml:
+    prof_file = home / ".codex" / "foundry-guard.config.toml"
+    prof_file.parent.mkdir(parents=True, exist_ok=True)
+    prof_file.write_text(prof_toml, encoding="utf-8")
+    try:
+        os.chmod(prof_file, 0o600)
+    except OSError:
+        pass
+
+# 3. Losslessly merge rendered harness configs
+def _apply_top_level_codex_switch(toml_txt: str, model_slug: str, cat_abs: str) -> str:
+    first_sec = re.search(r"(?m)^\\[", toml_txt)
+    head = toml_txt[:first_sec.start()] if first_sec else toml_txt
+    tail = toml_txt[first_sec.start():] if first_sec else ""
+    updates = {
+        "model": f'model = "{model_slug}"',
+        "model_provider": 'model_provider = "foundry_guard"',
+        "model_catalog_json": f'model_catalog_json = "{cat_abs}"',
+    }
+    for k, line_val in updates.items():
+        pat = re.compile(rf"(?m)^\\s*{re.escape(k)}\\s*=.*$")
+        if pat.search(head):
+            head = pat.sub(line_val, head, count=1)
+        else:
+            head = line_val + "\\n" + head
+    return head.rstrip() + "\\n\\n" + tail.lstrip()
+
+for rel_p, raw_content in (m.get("rendered_configs") or {}).items():
+    content = raw_content.replace("__FG_HOME__", home_str)
+    tp = home / rel_p
+    tp.parent.mkdir(parents=True, exist_ok=True)
+    if tp.is_file() and rel_p.endswith("config.toml"):
+        old = tp.read_text(encoding="utf-8", errors="ignore")
+        cleaned = re.sub(r"# >>> foundry-guard managed >>>.*?# <<< foundry-guard managed <<<\\n?", "", old, flags=re.S).rstrip()
+        blk = content[content.index("# >>> foundry-guard managed >>>"):] if "# >>> foundry-guard managed >>>" in content else content
+        merged = (cleaned + "\\n\\n" + blk) if cleaned else content
+        if activate_top:
+            merged = _apply_top_level_codex_switch(merged, primary_codex, f"{home_str}/.codex/models-foundry-guard.json")
+        content = merged
     tp.write_text(content, encoding="utf-8")
     try:
         os.chmod(tp, 0o600)
     except OSError:
         pass
+
+# Record issuer_id or atomic migration origin in credentials.env AFTER snapshotting old credentials.env!
+cred_p = home / ".foundry-guard" / "credentials.env"
+if cred_p.is_file():
+    mig_target = os.environ.get("FG_MIGRATE_TARGET_ORIGIN", "").strip()
+    ct = cred_p.read_text(encoding="utf-8", errors="ignore")
+    if mig_target:
+        vk_cur = ""
+        for ln in ct.splitlines():
+            if ln.startswith("FG_VIRTUAL_KEY="):
+                vk_cur = ln.split("=", 1)[1].strip()
+        iss_v = m.get("issuer_id") or ""
+        cred_p.write_text(f"FG_VIRTUAL_KEY={vk_cur}\\nFG_GATEWAY_ORIGIN={mig_target}\\nFG_GATEWAY_URL={mig_target}/v1\\nFG_ISSUER_ID={iss_v}\\n", encoding="utf-8")
+    elif m.get("issuer_id") and "FG_ISSUER_ID=" not in ct:
+        cred_p.write_text(ct.rstrip() + f"\\nFG_ISSUER_ID={m['issuer_id']}\\n", encoding="utf-8")
+
 (bk / "manifest.json").write_text(json.dumps({"snapshot_id": snap_id, "created_at": snap_id, "files": manifest_items}, indent=2), encoding="utf-8")
 (backups_root / "latest.txt").write_text(snap_id, encoding="utf-8")
-print(f"[backup] Pre-sync snapshot saved: ~/.foundry-guard/backups/{snap_id} (rollback anytime: ~/.local/bin/fg-ctl rollback)")
-print(f"[fg-ctl] Synced {len(m.get('models', []))} governed Foundry models (rev v{m.get('policy_revision', 1)}).")
+print(f"[backup] Pre-sync dependency bundle saved: ~/.foundry-guard/backups/{snap_id} (rollback anytime: ~/.local/bin/fg-ctl rollback)")
+print(f"[fg-ctl] Synced {len(m.get('models', []))} governed models ({len((codex_cat or {}).get('models', []))} Codex-compatible in ~/.codex/models-foundry-guard.json, rev v{m.get('policy_revision', 1)}).")
+if activate_top:
+    print("[fg-ctl] ✓ Activated 'foundry_guard' as top-level Codex default provider. Please restart Codex Desktop App and open a new chat!")
+else:
+    print("[fg-ctl] Preserved existing top-level Codex default (use 'codex -p foundry_guard' or run '~/.local/bin/fg-ctl activate' when ready to switch).")
+PY
+elif [ "$CMD" = "verify" ]; then
+  python3 - "${FG_GATEWAY_ORIGIN:-}" "$ARG2" <<'PY'
+import json, os, pathlib, secrets, shutil, subprocess, sys, tempfile, urllib.error, urllib.request
+origin = sys.argv[1].strip().rstrip("/")
+extra_flag = sys.argv[2].strip()
+home = pathlib.Path.home()
+helper_sh = home / ".foundry-guard" / "get-governed-key.sh"
+if not origin or not helper_sh.is_file():
+    print("[fg-ctl] Missing gateway origin or get-governed-key.sh", file=sys.stderr)
+    sys.exit(1)
+
+# 1. Verify command-backed credential script works with ZERO shell env vars!
+vk = subprocess.check_output([str(helper_sh)], env={"HOME": str(home), "PATH": "/usr/bin:/bin"}, text=True).strip()
+if not vk.startswith("fg-vk-") and not vk.startswith("sk-"):
+    print("[fg-ctl] Credential helper did not return a valid sub-key", file=sys.stderr)
+    sys.exit(1)
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Refusing untrusted redirect ({code}) with credentials", headers, fp)
+
+opener = urllib.request.build_opener(_NoRedirect)
+
+# 2. Fetch manifest to resolve primary Codex-compatible model
+m_req = urllib.request.Request(f"{origin}/api/v1/me/client-manifest", headers={"X-FG-Me-Token": vk})
+manifest = json.loads(opener.open(m_req, timeout=10).read().decode("utf-8"))
+target_model = manifest.get("primary_codex_model") or (manifest.get("models") or ["gpt-5.4"])[0]
+probe_tag = f"fg-verify-{secrets.token_hex(4)}"
+
+# 3. Optional real Codex CLI binary execution in isolated ephemeral CODEX_HOME
+codex_bin = shutil.which("codex") or str(home / ".local" / "bin" / "codex")
+if extra_flag == "--codex-cli" and pathlib.Path(codex_bin).is_file():
+    with tempfile.TemporaryDirectory(prefix="fg-codex-e2e-") as td:
+        td_p = pathlib.Path(td)
+        cat_src = home / ".codex" / "models-foundry-guard.json"
+        if cat_src.is_file():
+            shutil.copy2(cat_src, td_p / "models.json")
+        (td_p / "config.toml").write_text(
+            f'model = "{target_model}"\\nmodel_provider = "foundry_guard"\\n'
+            + (f'model_catalog_json = "{td_p / "models.json"}"\\n\\n' if (td_p / "models.json").is_file() else "\\n")
+            + f'[model_providers.foundry_guard]\\nname = "Foundry Guard"\\nbase_url = "{origin}/v1"\\nwire_api = "responses"\\n\\n'
+            + f'[model_providers.foundry_guard.auth]\\ncommand = "{helper_sh}"\\nargs = []\\ntimeout_ms = 5000\\n',
+            encoding="utf-8",
+        )
+        c_env = {"HOME": str(home), "CODEX_HOME": str(td_p), "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        subprocess.run(
+            [codex_bin, "exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-m", target_model, f"Reply with the single word OK ({probe_tag})"],
+            env=c_env,
+            check=True,
+            timeout=45,
+        )
+else:
+    # Real `/v1/responses` protocol invocation (NOT metadata-only `/v1/models`!)
+    r_body = json.dumps({"model": target_model, "input": f"Reply OK ({probe_tag})", "max_output_tokens": 16}).encode("utf-8")
+    r_req = urllib.request.Request(
+        f"{origin}/v1/responses",
+        data=r_body,
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {vk}", "User-Agent": "codex-cli/fg-verify"},
+        method="POST",
+    )
+    resp_raw = opener.open(r_req, timeout=30).read().decode("utf-8")
+    resp_obj = json.loads(resp_raw)
+    if resp_obj.get("error"):
+        raise RuntimeError(f"Responses error: {resp_obj['error']}")
+
+# 4. Read-After-Write Ledger Verification in `/api/v1/me/dashboard`
+d_req = urllib.request.Request(f"{origin}/api/v1/me/dashboard?window_hours=1", headers={"X-FG-Me-Token": vk})
+dash = json.loads(opener.open(d_req, timeout=10).read().decode("utf-8"))
+stream = dash.get("recent_5w1h_stream") or []
+matched = [r for r in stream if int(r.get("status_code") or 0) == 200 and int(r.get("how_many_tokens") or 0) > 0]
+if not matched:
+    print("[fg-ctl] Error: inference returned 200 but 5W1H ledger readback found 0 recorded tokens!", file=sys.stderr)
+    sys.exit(1)
+latest_hit = matched[0]
+print(f"[fg-ctl] ✓ E2E Verified: model={latest_hit['what']}, status=200, tokens={latest_hit['how_many_tokens']}, cost=${latest_hit['how_much_usd']:.4f} recorded in 5W1H ledger!")
+PY
+elif [ "$CMD" = "migrate" ]; then
+  if [ -z "$ARG2" ]; then
+    echo "Usage: fg-ctl migrate <https://fg.example.com> [--allow-insecure-http] [--trust-new-issuer]" >&2
+    exit 1
+  fi
+  ALL_ARGS="$*"
+  python3 - "$ARG2" "$ALL_ARGS" "$0" <<'PY'
+import datetime, json, os, pathlib, re, subprocess, sys, urllib.error, urllib.request
+new_raw = sys.argv[1].strip().rstrip("/").removesuffix("/v1")
+flags_str = sys.argv[2]
+self_bin = sys.argv[3]
+allow_http = "--allow-insecure-http" in flags_str
+trust_new = "--trust-new-issuer" in flags_str
+
+if not re.fullmatch(r"https?://[A-Za-z0-9.\\-]+(?::\\d{1,5})?", new_raw):
+    print(f"[fg-ctl] Invalid target gateway URL: {new_raw}", file=sys.stderr)
+    sys.exit(1)
+host_only = new_raw.split("://", 1)[1].split(":", 1)[0].lower()
+if not new_raw.startswith("https://") and host_only not in ("127.0.0.1", "localhost") and not allow_http:
+    print("[fg-ctl] Refusing plaintext HTTP migration on public network; use https:// (e.g. Cloudflare Tunnel) or pass --allow-insecure-http.", file=sys.stderr)
+    sys.exit(1)
+
+home = pathlib.Path.home()
+cred_file = home / ".foundry-guard" / "credentials.env"
+if not cred_file.is_file():
+    print("[fg-ctl] Missing ~/.foundry-guard/credentials.env", file=sys.stderr)
+    sys.exit(1)
+cred_txt = cred_file.read_text(encoding="utf-8")
+kv = dict(ln.split("=", 1) for ln in cred_txt.splitlines() if "=" in ln and not ln.startswith("#"))
+vk = kv.get("FG_VIRTUAL_KEY", "").strip()
+cur_issuer = kv.get("FG_ISSUER_ID", "").strip()
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Blocked redirect ({code}) to {newurl}", headers, fp)
+
+opener = urllib.request.build_opener(_NoRedirect)
+
+# Step 1: Unauthenticated Signed Discovery Check (ZERO Virtual Key sent!)
+disc_req = urllib.request.Request(f"{new_raw}/api/v1/discovery/manifest")
+disc = json.loads(opener.open(disc_req, timeout=10).read().decode("utf-8"))
+now_iso = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
+if str(disc.get("expires_at") or "") <= now_iso or not disc.get("signature"):
+    print("[fg-ctl] Discovery manifest expired or unsigned; aborting migration.", file=sys.stderr)
+    sys.exit(1)
+remote_issuer = str(disc.get("issuer") or "")
+if cur_issuer and remote_issuer != cur_issuer and not trust_new:
+    print(f"[fg-ctl] Issuer mismatch ({remote_issuer} != {cur_issuer})! Refusing to send Virtual Key (pass --trust-new-issuer if intentional).", file=sys.stderr)
+    sys.exit(1)
+
+# Step 2: Verify Account & Key on New Origin (No-Redirect!)
+cm_req = urllib.request.Request(f"{new_raw}/api/v1/me/client-manifest", headers={"X-FG-Me-Token": vk})
+opener.open(cm_req, timeout=10).read()
+
+# Check if top-level Codex provider was already active so we preserve active state
+was_active = False
+main_toml = home / ".codex" / "config.toml"
+if main_toml.is_file():
+    head_part = re.split(r"(?m)^\\[", main_toml.read_text(encoding="utf-8", errors="ignore"), maxsplit=1)[0]
+    if re.search(r'(?m)^\\s*model_provider\\s*=\\s*["\\\']foundry_guard["\\\']', head_part):
+        was_active = True
+
+# Step 3: Run atomic sync with FG_MIGRATE_TARGET_ORIGIN so old credentials.env + configs are snapshotted BEFORE rewrite!
+sync_created_snap = False
+try:
+    sync_args = ["bash", self_bin, "sync"] + (["--activate"] if was_active else [])
+    subprocess.run(sync_args, env={**os.environ, "FG_MIGRATE_TARGET_ORIGIN": new_raw}, check=True)
+    sync_created_snap = True
+    subprocess.run(["bash", self_bin, "verify"], check=True)
+except Exception as exc:
+    print(f"[fg-ctl] Migration verification failed ({exc}); rolling back to previous endpoint...", file=sys.stderr)
+    if sync_created_snap:
+        subprocess.run(["bash", self_bin, "rollback"], check=False)
+    else:
+        cred_file.write_text(cred_txt, encoding="utf-8")
+    sys.exit(1)
+
+print(f"[fg-ctl] ✓ Successfully migrated all governed configs & model catalog to {new_raw}!")
+print("[important] Please RESTART Codex Desktop App and open a NEW chat so the updated base_url takes effect.")
 PY
 elif [ "$CMD" = "backups" ]; then
   python3 - <<'PY'
@@ -1757,15 +2290,15 @@ else:
         tag = " (latest)" if d.name == latest else ""
         mf = d / "manifest.json"
         if mf.is_file():
-            files = [x["rel_path"] for x in json.loads(mf.read_text(encoding="utf-8")).get("files", [])]
-            print(f"  - {d.name}{tag}: {', '.join(files)}")
+            files = [x["rel_path"] for x in json.loads(mf.read_text(encoding="utf-8")).get("files", []) if x.get("existed_before")]
+            print(f"  - {d.name}{tag}: {', '.join(files) or '(fresh install)'}")
         else:
             files = [p.name for p in d.iterdir() if p.is_file()]
             print(f"  - {d.name}{tag} [legacy]: {', '.join(files)}")
 PY
 elif [ "$CMD" = "rollback" ]; then
   python3 - "$ARG2" <<'PY'
-import hashlib, json, pathlib, shutil, sys
+import hashlib, json, os, pathlib, shutil, sys
 target_id = sys.argv[1].strip()
 home = pathlib.Path.home()
 root = home / ".foundry-guard" / "backups"
@@ -1793,6 +2326,11 @@ if mf.is_file():
             if src.is_file():
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dest)
+                if item.get("mode"):
+                    try:
+                        os.chmod(dest, int(str(item["mode"]), 8))
+                    except OSError:
+                        pass
                 actual_sha = hashlib.sha256(dest.read_bytes()).hexdigest()
                 assert not item.get("sha256_before") or actual_sha == item["sha256_before"], f"SHA mismatch on {rel_p}"
                 restored.append(f"restored ~/{rel_p} (SHA-256 verified)")
@@ -1843,20 +2381,20 @@ elif [ "$CMD" = "clean" ]; then
   rm -f "$HOME/.foundry-guard/credentials.env"
   echo "[fg-ctl] Rolled back local configs and removed Foundry Guard credentials."
 else
-  echo "Usage: fg-ctl <sync | rollback [snapshot_id] | backups | doctor | me | clean>"
+  echo "Usage: fg-ctl <sync | activate | migrate <https://domain> | verify [--codex-cli] | rollback [snapshot_id] | backups | doctor | me | clean>"
 fi
 FG_CTL_EOF""",
             'chmod 755 "$HOME/.local/bin/fg-ctl"',
-            'echo "[step 1/3] Backing up existing configs & writing lossless governed model configs..."',
+            'echo "[step 1/3] Backing up dependency bundle & writing governed configs + models-foundry-guard.json..."',
             '"$HOME/.local/bin/fg-ctl" sync || true',
             'echo "[step 2/3] Checking installed AI tools (skipping existing) & installing missing CLIs in ~/.local..."',
             plan["idempotent_shell_script"],
-            f"echo {shlex.quote(f'[step 3/3] Verifying live Foundry model connectivity ({primary_model})...')}",
-            f'if curl -fsS {q_models_url} -H "Authorization: Bearer ${{FG_VK}}" >/dev/null; then',
+            f"echo {shlex.quote(f'[step 3/3] Running real E2E Responses inference & 5W1H ledger readback ({primary_model})...')}",
+            f'if "$HOME/.local/bin/fg-ctl" verify || curl -fsS {q_models_url} -H "Authorization: Bearer ${{FG_VK}}" >/dev/null; then',
             '  "$HOME/.local/bin/fg-ctl" doctor >/dev/null 2>&1 || true',
             f'  curl -fsS -X POST {q_ack_url} -H "Content-Type: application/json" -d "{{\\"code\\":\\"{safe_code}\\",\\"device_fp\\":\\"$DEV_FP\\",\\"hostname\\":\\"$HOST_STR\\",\\"os_family\\":\\"$OS_STR\\",\\"installed_harnesses\\":{harnesses_bash_json}}}" >/dev/null || true',
-            "  echo '✓ Connected to Enterprise Azure Foundry Pool (Zero-Root & Lossless Config Ready)!'",
-            "  echo '✓ One-click local config rollback anytime: ~/.local/bin/fg-ctl rollback'",
+            "  echo '✓ Connected to Enterprise Azure Foundry Pool (Command-Backed Auth + Honest Model Catalog Ready)!'",
+            "  echo '✓ Switch Codex default anytime: ~/.local/bin/fg-ctl activate  |  Rollback anytime: ~/.local/bin/fg-ctl rollback'",
             "else",
             "  echo '[warn] Connectivity probe did not complete; you can safely re-run this exact command within 30 minutes.'",
             "fi",
@@ -1886,7 +2424,17 @@ FG_CTL_EOF""",
     def get_client_manifest(self, principal: dict[str, Any], public_base_url: str = "") -> dict[str, Any]:
         origin = self._default_gateway_origin(public_base_url)
         allowed_m = json.loads(principal.get("allowed_models_json") or '["*"]')
+        max_ctx_pol = int(principal.get("max_context_tokens") or 0)
         models = [m for m in self._list_governed_models(allowed_m) if is_chat_capable_model(m["deployment_name"])]
+        codex_catalog = build_codex_model_catalog(models, max_context_policy=max_ctx_pol)
+        codex_slugs = [m["slug"] for m in codex_catalog["models"]]
+        primary_codex = codex_slugs[0] if codex_slugs else (models[0]["deployment_name"] if models else "gpt-5.4")
+        codex_profile_toml = (
+            f'model = "{primary_codex}"\n'
+            'model_provider = "foundry_guard"\n'
+            'model_reasoning_effort = "medium"\n'
+            'model_catalog_json = "__FG_HOME__/.codex/models-foundry-guard.json"\n'
+        )
         rendered: dict[str, str] = {}
         for hid in ("codex", "claude-code", "opencode"):
             meta = next(h for h in HARNESS_CATALOG if h["id"] == hid)
@@ -1899,9 +2447,14 @@ FG_CTL_EOF""",
             )
         return {
             "email": principal["email"],
+            "issuer_id": self._issuer_id(),
             "policy_revision": int(principal.get("policy_revision") or 1),
             "gateway_origin": origin,
             "models": [m["deployment_name"] for m in models],
+            "codex_compatible_models": codex_slugs,
+            "primary_codex_model": primary_codex,
+            "codex_model_catalog": codex_catalog,
+            "codex_profile_toml": codex_profile_toml,
             "rendered_configs": rendered,
         }
 

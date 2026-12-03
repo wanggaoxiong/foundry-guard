@@ -53,6 +53,7 @@ from .schemas import (
     DeploymentCreateRequest,
     DeploymentScaleRequest,
     GatewayBootstrapRequest,
+    GatewayDomainConfigRequest,
     GatewayRotateKeysRequest,
     GatewayTestInferenceRequest,
     GatewayUpstreamResourcesUpdateRequest,
@@ -260,6 +261,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         is_employee_or_canary_api = (
             path
             in (
+                "/api/v1/discovery/manifest",
                 "/api/v1/onboarding/verify",
                 "/api/v1/onboarding/redeem",
                 "/api/v1/onboarding/bootstrap.sh",
@@ -1985,6 +1987,130 @@ def create_app(db_path: str | None = None) -> FastAPI:
             raise HTTPException(status_code=403, detail="Temporary access lease expired")
         return p
 
+    @app.get("/api/v1/discovery/manifest")
+    def get_public_discovery_manifest_api(request: Request, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        req_origin = f"{request.url.scheme}://{request.url.netloc}" if request.url.netloc else ""
+        return ctx().ecosystem.get_discovery_manifest(request_origin=req_origin)
+
+    @app.get("/api/v1/system/gateway-domain")
+    def get_gateway_domain_config_api(request: Request) -> dict[str, Any]:
+        req_origin = f"{request.url.scheme}://{request.url.netloc}" if request.url.netloc else ""
+        return ctx().ecosystem.get_gateway_domain_config(request_origin=req_origin)
+
+    @app.put("/api/v1/system/gateway-domain")
+    def update_gateway_domain_config_api(req: GatewayDomainConfigRequest) -> dict[str, Any]:
+        try:
+            return ctx().ecosystem.update_gateway_domain_config(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/system/migration-readiness")
+    def get_server_migration_readiness_api() -> dict[str, Any]:
+        return ctx().ecosystem.get_server_migration_readiness()
+
+    @app.post("/api/v1/jml/verify-guardrails")
+    async def verify_negative_guardrails_api() -> dict[str, Any]:
+        """
+        4-Gate Automated Negative Governance Verification:
+        Mints a short-lived isolated drill principal (`rpm_limit=1`, `allowed_models=['gpt-5.4']`, `max_context_tokens=4096`),
+        verifies Model ACL (403), Context Cap (400), Rate Limit (429), and Suspended/Revoked Key (401/403), then cleans up!
+        """
+        b = ctx()
+        drill_id = f"usr-drill-{secrets.token_hex(4)}"
+        drill_email = f"guardrail-drill-{secrets.token_hex(3)}@drill.foundry-guard.internal"
+        drill_vk = f"fg-vk-drill-{secrets.token_hex(12)}"
+        now_iso = utc_now_iso()
+
+        async def _invoke_proxy(vk: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            raw_body = json.dumps(payload).encode("utf-8")
+            sent = False
+
+            async def _receive() -> dict[str, Any]:
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": raw_body, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/v1/responses",
+                "raw_path": b"/v1/responses",
+                "query_string": b"",
+                "headers": [
+                    (b"authorization", f"Bearer {vk}".encode("utf-8")),
+                    (b"content-type", b"application/json"),
+                    (b"x-fg-dry-run", b"true"),
+                    (b"user-agent", b"fg-guardrail-verifier/6.2"),
+                ],
+                "client": ("127.0.0.1", 0),
+                "server": ("127.0.0.1", 8787),
+            }
+            req_obj = Request(scope, _receive)
+            resp_obj = await b.proxy.handle_request(req_obj, wire_api="responses")
+            body_obj: dict[str, Any] = {}
+            if isinstance(resp_obj, JSONResponse):
+                try:
+                    body_obj = json.loads(bytes(resp_obj.body).decode("utf-8"))
+                except Exception:
+                    body_obj = {}
+            return int(resp_obj.status_code), body_obj
+
+        try:
+            with b.db.connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO principals (
+                        id, email, display_name, team, role, auth_mode, virtual_key, virtual_key_masked,
+                        allowed_regions_json, allowed_models_json, allowed_resources_json, rpm_limit, tpm_limit,
+                        daily_budget_usd, allowed_ips_json, status, created_at, virtual_key_hash, monthly_budget_usd,
+                        is_system_bridge, policy_template_id, subject_type, max_context_tokens, onboarding_state
+                    ) VALUES (?, ?, 'Guardrail Drill', '__drill__', 'developer', 'entra_rbac', '', 'fg-vk-drill••••', '[]', ?, '["*"]', 1, 50000, 5.0, '[]', 'active', ?, ?, 20.0, 1, 'tpl-intern', 'drill', 4096, 'active')
+                    """,
+                    (drill_id, drill_email, json.dumps(["gpt-5.4"]), now_iso, hash_virtual_key(drill_vk)),
+                )
+
+            # Gate 1: Unpermitted model (`gpt-6.2-astra` when only `gpt-5.4` is granted) -> 403 `model_not_permitted`
+            s_model, b_model = await _invoke_proxy(drill_vk, {"model": "gpt-6.2-astra", "input": "ping"})
+            ok_model = s_model == 403 and (b_model.get("error") or {}).get("code") == "model_not_permitted"
+
+            # Gate 2: Context window cap (`>4096` tokens) -> 400 `context_length_exceeded_by_policy`
+            s_ctx, b_ctx = await _invoke_proxy(drill_vk, {"model": "gpt-5.4", "input": "hello world " * 2000})
+            ok_ctx = s_ctx == 400 and (b_ctx.get("error") or {}).get("code") == "context_length_exceeded_by_policy"
+
+            # Gate 3: RPM Rate Limit (`rpm_limit=1`: 1st allowed call -> 200, 2nd immediate call -> 429 `rate_limit_exceeded`)
+            s_ok1, _ = await _invoke_proxy(drill_vk, {"model": "gpt-5.4", "input": "ok"})
+            s_rpm, b_rpm = await _invoke_proxy(drill_vk, {"model": "gpt-5.4", "input": "second burst"})
+            ok_rpm = s_ok1 == 200 and s_rpm == 429 and (b_rpm.get("error") or {}).get("code") == "rate_limit_exceeded"
+
+            # Gate 4: Disabled / Suspended Key -> 401 or 403
+            with b.db.connect() as conn:
+                conn.execute("UPDATE principals SET status = 'suspended' WHERE id = ?", (drill_id,))
+            s_dis, _ = await _invoke_proxy(drill_vk, {"model": "gpt-5.4", "input": "after suspend"})
+            ok_dis = s_dis in (401, 403)
+
+            all_passed = bool(ok_model and ok_ctx and ok_rpm and ok_dis)
+            return {
+                "all_passed": all_passed,
+                "verified_at": utc_now_iso(),
+                "gates": [
+                    {"gate": "model_acl_restriction", "expected_http": 403, "actual_http": s_model, "passed": ok_model},
+                    {"gate": "context_cap_guardrail", "expected_http": 400, "actual_http": s_ctx, "passed": ok_ctx},
+                    {"gate": "rpm_sliding_window_limit", "expected_http": 429, "actual_http": s_rpm, "passed": ok_rpm},
+                    {"gate": "disabled_key_rejection", "expected_http": 401, "actual_http": s_dis, "passed": ok_dis},
+                ],
+            }
+        finally:
+            with b.db.connect() as conn:
+                conn.execute("DELETE FROM request_ledger WHERE principal_email = ?", (drill_email,))
+                conn.execute("DELETE FROM alert_events WHERE detail LIKE ?", (f"%{drill_email}%",))
+                conn.execute("DELETE FROM principals WHERE id = ?", (drill_id,))
+
     @app.get("/api/v1/jml/roster")
     def get_jml_roster_api() -> dict[str, Any]:
         return ctx().ecosystem.list_jml_roster()
@@ -2133,6 +2259,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
         p = _require_employee_principal(request)
         base_u = f"{request.url.scheme}://{request.url.netloc}" if request.url.netloc else ""
         return ctx().ecosystem.get_client_manifest(p, public_base_url=base_u)
+
+    @app.get("/api/v1/me/codex-models.json")
+    def get_employee_codex_model_catalog_api(request: Request, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        p = _require_employee_principal(request)
+        base_u = f"{request.url.scheme}://{request.url.netloc}" if request.url.netloc else ""
+        return ctx().ecosystem.get_client_manifest(p, public_base_url=base_u)["codex_model_catalog"]
 
     @app.post("/api/v1/me/posture-attestation")
     def upload_employee_client_posture_api(request: Request, req: MeClientPostureUploadRequest) -> dict[str, Any]:

@@ -498,6 +498,14 @@ class SentinelSimulateAttackRequest(BaseModel):
     scenario: Literal["canary_recon_chain", "prompt_injection_matrix", "distillation_scraping"] = "canary_recon_chain"
 
 
+class GatewayDomainConfigRequest(BaseModel):
+    canonical_public_url: str = Field(default="", max_length=240)
+    fallback_origins: list[str] = Field(default_factory=list)
+    prefer_canonical_domain: bool = True
+    cloudflare_tunnel_enabled: bool = False
+
+
+
 
 
 

@@ -469,6 +469,7 @@ class Database:
                     last_checked_at TEXT NOT NULL,
                     upstream_mode TEXT NOT NULL DEFAULT 'fg_bridge',
                     upstream_resource_name TEXT NOT NULL DEFAULT '',
+                    upstream_resources_json TEXT NOT NULL DEFAULT '[]',
                     upstream_region TEXT NOT NULL DEFAULT '',
                     fg_bridge_url TEXT NOT NULL DEFAULT '',
                     bind_host TEXT NOT NULL DEFAULT '127.0.0.1',
@@ -688,6 +689,7 @@ class Database:
             for col_name, col_def in [
                 ("upstream_mode", "TEXT NOT NULL DEFAULT 'fg_bridge'"),
                 ("upstream_resource_name", "TEXT NOT NULL DEFAULT ''"),
+                ("upstream_resources_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("upstream_region", "TEXT NOT NULL DEFAULT ''"),
                 ("fg_bridge_url", "TEXT NOT NULL DEFAULT ''"),
                 ("bind_host", "TEXT NOT NULL DEFAULT '127.0.0.1'"),

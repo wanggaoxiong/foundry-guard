@@ -51,6 +51,7 @@ from .schemas import (
     GatewayBootstrapRequest,
     GatewayRotateKeysRequest,
     GatewayTestInferenceRequest,
+    GatewayUpstreamResourcesUpdateRequest,
     GitHubCopilotConfigUpdate,
     GovernanceStageUpdateRequest,
     KeyHygieneApproveRequest,
@@ -1460,7 +1461,16 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     else ("dry_run_preview" if d.get("action") == "dry_run_prepared" else ("ready" if d.get("has_admin_key") else "missing_admin_key"))
                 )
                 d["last_poll_status"] = ps.get("status", default_st)
-                bound = b.azure_ctl.resolve_gateway_bound_models(str(d.get("upstream_resource_name") or ""))
+                up_res_list = b.azure_ctl.parse_gateway_selected_resources(
+                    str(d.get("upstream_resources_json") or ""),
+                    str(d.get("upstream_resource_name") or ""),
+                )
+                d["upstream_resources"] = up_res_list
+                d["is_auto_all_resources"] = len(up_res_list) == 0
+                bound = b.azure_ctl.resolve_gateway_bound_models(
+                    str(d.get("upstream_resource_name") or ""),
+                    str(d.get("upstream_resources_json") or ""),
+                )
                 d["bound_models"] = bound
                 d["recommended_test_model"] = next(
                     (m["deployment_name"] for m in bound if m["is_chat"]),
@@ -1494,6 +1504,18 @@ def create_app(db_path: str | None = None) -> FastAPI:
             return ctx().azure_ctl.sync_channels_to_gateway(node_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.patch("/api/v1/gateways/{node_id}/upstream-resources")
+    def update_gateway_upstream_resources_api(
+        node_id: str,
+        req: GatewayUpstreamResourcesUpdateRequest,
+    ) -> dict[str, Any]:
+        try:
+            return ctx().azure_ctl.update_gateway_upstream_resources(node_id, req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/gateways/{node_id}/credentials")
     def get_gateway_node_credentials_api(node_id: str, response: Response, masked: bool = False) -> dict[str, Any]:
@@ -1885,6 +1907,41 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return JSONResponse(
             status_code=404,
             content={"error": {"message": f"Unsupported OpenAI/Foundry proxy endpoint '/v1/{unmatched_v1}'", "code": "unknown_endpoint"}},
+        )
+
+    # Resource-Pinned Data-Plane Proxy (/res/{resource_name}/v1/*) for Multi-Resource LiteLLM & NewAPI Channels
+    @app.get("/res/{resource_name}/v1/models", response_model=None)
+    async def pinned_openai_list_models_proxy(resource_name: str, request: Request) -> JSONResponse:
+        return await ctx().proxy.handle_list_models(request, resource_override=resource_name)
+
+    @app.post("/res/{resource_name}/v1/responses", response_model=None)
+    async def pinned_openai_responses_proxy(resource_name: str, request: Request) -> JSONResponse | StreamingResponse:
+        return await ctx().proxy.handle_request(request, "responses", resource_override=resource_name)
+
+    @app.post("/res/{resource_name}/v1/chat/completions", response_model=None)
+    async def pinned_openai_chat_proxy(resource_name: str, request: Request) -> JSONResponse | StreamingResponse:
+        return await ctx().proxy.handle_request(request, "chat", resource_override=resource_name)
+
+    @app.post("/res/{resource_name}/v1/embeddings", response_model=None)
+    async def pinned_openai_embeddings_proxy(resource_name: str, request: Request) -> JSONResponse | StreamingResponse:
+        return await ctx().proxy.handle_request(request, "embeddings", resource_override=resource_name)
+
+    @app.post("/res/{resource_name}/v1/messages", response_model=None)
+    async def pinned_anthropic_messages_proxy(resource_name: str, request: Request) -> JSONResponse | StreamingResponse:
+        return await ctx().proxy.handle_request(request, "messages", resource_override=resource_name)
+
+    @app.api_route("/res/{resource_name}/v1/{unmatched_v1:path}", methods=["GET", "POST", "PUT", "DELETE"], response_model=None)
+    async def pinned_unmatched_v1_json_404(resource_name: str, unmatched_v1: str) -> JSONResponse:
+        return JSONResponse(
+            status_code=404,
+            content={"error": {"message": f"Unsupported pinned resource proxy endpoint '/res/{resource_name}/v1/{unmatched_v1}'", "code": "unknown_endpoint"}},
+        )
+
+    @app.api_route("/api/{unmatched_api:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"], response_model=None)
+    async def unmatched_api_json_404(unmatched_api: str) -> JSONResponse:
+        return JSONResponse(
+            status_code=404,
+            content={"detail": f"Unknown control-plane endpoint '/api/{unmatched_api}'", "code": "unknown_api_endpoint"},
         )
 
     # Serve compiled Apple-minimalist SPA if built (strictly confined to web_dist_resolved against path traversal!)

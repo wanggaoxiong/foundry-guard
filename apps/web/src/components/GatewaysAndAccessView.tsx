@@ -35,6 +35,7 @@ interface GatewayBoundModel {
   deployment_name: string;
   model_name: string;
   resource_name: string;
+  resources_serving?: string[];
   region: string;
   capacity_tpm_k: number;
   is_chat: boolean;
@@ -72,6 +73,8 @@ interface GatewayNode {
   ingested_count?: number;
   upstream_mode?: string;
   upstream_resource_name?: string;
+  upstream_resources?: string[];
+  is_auto_all_resources?: boolean;
   fg_bridge_url?: string;
   bind_host?: string;
   archived_at?: string;
@@ -95,7 +98,7 @@ export const GatewaysBootstrapView: React.FC<{
   const [callbackBase, setCallbackBase] = useState("");
   const [engine, setEngine] = useState<"litellm" | "newapi">("litellm");
   const [upstreamMode, setUpstreamMode] = useState<"fg_bridge" | "azure_direct">("fg_bridge");
-  const [upstreamResourceName, setUpstreamResourceName] = useState<string>("");
+  const [deploySelectedRes, setDeploySelectedRes] = useState<string[]>([]);
   const [fgBridgeUrl, setFgBridgeUrl] = useState<string>("http://host.docker.internal:8787/v1");
   const [bindHost, setBindHost] = useState<"127.0.0.1" | "0.0.0.0">("127.0.0.1");
   const [imageRegistry, setImageRegistry] = useState("");
@@ -108,6 +111,8 @@ export const GatewaysBootstrapView: React.FC<{
   const [showAllModelPills, setShowAllModelPills] = useState<Record<string, boolean>>({});
   const [showMaskedCurl, setShowMaskedCurl] = useState<Record<string, boolean>>({});
   const [openMenuGwId, setOpenMenuGwId] = useState<string | null>(null);
+  const [editingUpstreamGwId, setEditingUpstreamGwId] = useState<string | null>(null);
+  const [draftUpstreamRes, setDraftUpstreamRes] = useState<string[]>([]);
   const [selectedTestModels, setSelectedTestModels] = useState<Record<string, string>>({});
   const [gwTestResults, setGwTestResults] = useState<Record<string, GatewayInferenceTestResult>>({});
   const [gwMaskedCurls, setGwMaskedCurls] = useState<Record<string, string>>({});
@@ -202,7 +207,8 @@ export const GatewaysBootstrapView: React.FC<{
     dry_run: dryRun,
     wire_foundry_channels: true,
     upstream_mode: upstreamMode,
-    upstream_resource_name: upstreamResourceName,
+    upstream_resource_name: deploySelectedRes.length === 1 ? deploySelectedRes[0] : "",
+    upstream_resource_names: deploySelectedRes,
     fg_bridge_url: fgBridgeUrl,
     image_registry: imageRegistry,
     async_provision: !dryRun && targetType !== "external_url",
@@ -436,21 +442,71 @@ export const GatewaysBootstrapView: React.FC<{
             </div>
 
             <div>
-              <label className="block text-[11px] font-medium text-[#515154] mb-1.5">③ 自动注入的 Foundry 资源</label>
-              <select
-                value={upstreamResourceName}
-                onChange={(e) => setUpstreamResourceName(e.target.value)}
-                className="w-full rounded-xl border border-black/10 bg-[#F5F5F7]/70 px-3 py-2 text-[12px]"
-              >
-                <option value="">全部已勾选订阅的 Foundry 资源 (自动聚合)</option>
-                {resources
-                  .filter((r) => !r.is_classic_empty_openai)
-                  .map((r) => (
-                    <option key={r.id} value={r.name}>
-                      {r.name} ({r.region} · {r.subscription_name || r.account_alias || "Azure"})
-                    </option>
-                  ))}
-              </select>
+              <label className="block text-[11px] font-medium text-[#515154] mb-1.5">
+                ③ 上游 Foundry 资源路由池
+                <HelpTip
+                  term="多资源聚合与免密路由策略"
+                  what="默认自动聚合当前勾选订阅下的全部 Foundry 资源：经 :8787/res/{resource}/v1 托管身份免密桥接，在 NewAPI 按容量权重分渠道、在 LiteLLM 多后端负载均衡并在 429 时自动故障转移。"
+                />
+              </label>
+              <div className="space-y-1.5">
+                <div className="grid grid-cols-2 gap-1 rounded-xl bg-[#F5F5F7] p-1 text-[11.5px]">
+                  <button
+                    type="button"
+                    onClick={() => setDeploySelectedRes([])}
+                    className={`rounded-lg py-1.5 font-medium transition ${
+                      deploySelectedRes.length === 0 ? "bg-white shadow-xs text-[#1D1D1F]" : "text-[#86868B]"
+                    }`}
+                  >
+                    🌐 自动聚合全部资源
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nonEmpty = resources.filter((r) => !r.is_classic_empty_openai);
+                      if (deploySelectedRes.length === 0 && nonEmpty.length > 0) {
+                        setDeploySelectedRes([nonEmpty[0].name]);
+                      }
+                    }}
+                    className={`rounded-lg py-1.5 font-medium transition ${
+                      deploySelectedRes.length > 0 ? "bg-white shadow-xs text-[#1D1D1F]" : "text-[#86868B]"
+                    }`}
+                  >
+                    🎯 指定 1~N 个资源
+                  </button>
+                </div>
+                {deploySelectedRes.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    {resources
+                      .filter((r) => !r.is_classic_empty_openai)
+                      .map((r) => {
+                        const checked = deploySelectedRes.includes(r.name);
+                        return (
+                          <label
+                            key={r.id}
+                            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-mono-tabular cursor-pointer transition ${
+                              checked
+                                ? "border-[#0071E3] bg-[#0071E3]/10 text-[#0071E3] font-semibold"
+                                : "border-black/10 bg-white text-[#515154]"
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => {
+                                setDeploySelectedRes((prev) =>
+                                  prev.includes(r.name) ? prev.filter((x) => x !== r.name) : [...prev, r.name]
+                                );
+                              }}
+                              className="h-3 w-3 accent-[#0071E3]"
+                            />
+                            <span>{r.name} ({r.region})</span>
+                          </label>
+                        );
+                      })}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
@@ -821,11 +877,38 @@ export const GatewaysBootstrapView: React.FC<{
                           ? "✓ 存量无损纳管"
                           : "✓ 容器在线"}
                       </span>
-                      {gw.upstream_resource_name && (
-                        <span className="rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[11px] font-mono-tabular text-[#515154]">
-                          上游: {gw.upstream_resource_name}
-                        </span>
-                      )}
+                      {(() => {
+                        const upList = gw.upstream_resources || (gw.upstream_resource_name ? [gw.upstream_resource_name] : []);
+                        const isAutoAll = gw.is_auto_all_resources ?? upList.length === 0;
+                        const pillLabel = isAutoAll
+                          ? "上游: 🌐 自动聚合全部资源 ▾"
+                          : upList.length === 1
+                          ? `上游: ${upList[0]} ▾`
+                          : `上游: 已选 ${upList.length} 个资源 ▾`;
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (editingUpstreamGwId === gw.id) {
+                                setEditingUpstreamGwId(null);
+                              } else {
+                                setDraftUpstreamRes(upList);
+                                setEditingUpstreamGwId(gw.id);
+                              }
+                            }}
+                            title="点击热切换或勾选多个上游 Azure Foundry 资源（无需重建容器）"
+                            className={`rounded-full border px-2.5 py-0.5 text-[11px] font-mono-tabular transition ${
+                              editingUpstreamGwId === gw.id
+                                ? "border-[#0071E3] bg-[#0071E3] text-white font-semibold"
+                                : isAutoAll
+                                ? "border-indigo-500/25 bg-indigo-50/70 text-indigo-900 hover:border-indigo-500/50"
+                                : "border-black/10 bg-[#F5F5F7] text-[#515154] hover:border-[#0071E3]/40 hover:text-[#1D1D1F]"
+                            }`}
+                          >
+                            {pillLabel}
+                          </button>
+                        );
+                      })()}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11.5px] font-mono-tabular text-[#86868B]">
@@ -862,7 +945,11 @@ export const GatewaysBootstrapView: React.FC<{
                               dry_run: false,
                               wire_foundry_channels: true,
                               upstream_mode: gw.upstream_mode || "fg_bridge",
-                              upstream_resource_name: gw.upstream_resource_name || "",
+                              upstream_resource_name:
+                                gw.upstream_resources && gw.upstream_resources.length === 1
+                                  ? gw.upstream_resources[0]
+                                  : gw.upstream_resource_name || "",
+                              upstream_resource_names: gw.upstream_resources || [],
                               fg_bridge_url: gw.fg_bridge_url || "http://host.docker.internal:8787/v1",
                               async_provision: true,
                             }),
@@ -1090,18 +1177,119 @@ export const GatewaysBootstrapView: React.FC<{
                   </div>
                 </div>
 
+                {/* Inline Multi-Resource Hot-Switcher Popover Drawer (Zero Container Rebuild!) */}
+                {editingUpstreamGwId === gw.id && (
+                  <div className="rounded-2xl border border-[#0071E3]/25 bg-[#F5F5F7]/85 p-3.5 space-y-3 text-[12px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="font-semibold text-[#1D1D1F]">
+                          切换 {gw.name} 上游 Azure Foundry 资源池（免重启容器 · 秒级热同步渠道）
+                        </div>
+                        <div className="text-[11px] text-[#515154]">
+                          经 `:8787/res/&#123;resource&#125;/v1` 托管身份免密路由：支持单选固定资源、勾选多资源容灾，或自动聚合全部已纳管资源。
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setEditingUpstreamGwId(null)}
+                        className="rounded-full px-2.5 py-0.5 text-[11px] text-[#515154] hover:bg-black/5"
+                      >
+                        收起 ×
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setDraftUpstreamRes([])}
+                        className={`rounded-full border px-3 py-1 text-[11.5px] font-medium transition ${
+                          draftUpstreamRes.length === 0
+                            ? "border-[#1D1D1F] bg-[#1D1D1F] text-white shadow-2xs"
+                            : "border-black/12 bg-white text-[#515154] hover:text-[#1D1D1F]"
+                        }`}
+                      >
+                        🌐 自动聚合全部资源 ({resources.filter((r) => !r.is_classic_empty_openai).length} 资源)
+                      </button>
+
+                      {resources
+                        .filter((r) => !r.is_classic_empty_openai)
+                        .map((r) => {
+                          const checked = draftUpstreamRes.includes(r.name);
+                          return (
+                            <label
+                              key={r.id}
+                              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] font-mono-tabular cursor-pointer transition ${
+                                checked
+                                  ? "border-[#0071E3] bg-[#0071E3]/12 text-[#0071E3] font-semibold"
+                                  : "border-black/10 bg-white text-[#1D1D1F] hover:border-[#0071E3]/40"
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => {
+                                  setDraftUpstreamRes((prev) =>
+                                    prev.includes(r.name) ? prev.filter((x) => x !== r.name) : [...prev, r.name]
+                                  );
+                                }}
+                                className="h-3.5 w-3.5 accent-[#0071E3]"
+                              />
+                              <span>
+                                {r.name} ({r.region}
+                                {typeof r.deployments_count === "number" ? ` · ${r.deployments_count}模` : ""})
+                              </span>
+                            </label>
+                          );
+                        })}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 pt-1 border-t border-black/[0.06]">
+                      <span className="text-[11px] text-[#86868B]">
+                        {draftUpstreamRes.length === 0
+                          ? "当前模式：自动聚合全部可用资源（NewAPI 按 TPM 权重建多渠道，LiteLLM 同名模型自动负载均衡）"
+                          : `当前已勾选 ${draftUpstreamRes.length} 个资源：${draftUpstreamRes.join(" + ")}`}
+                      </span>
+                      <ActionButton
+                        size="sm"
+                        variant="blue"
+                        label="保存并热同步渠道"
+                        busyLabel="热同步中..."
+                        doneLabel="已切换"
+                        onClick={async () => {
+                          const res = await apiFetch<{
+                            bound_models_count: number;
+                            is_auto_all_resources: boolean;
+                            upstream_resources: string[];
+                          }>(`/api/v1/gateways/${gw.id}/upstream-resources`, {
+                            method: "PATCH",
+                            body: JSON.stringify({ upstream_resource_names: draftUpstreamRes }),
+                          });
+                          setEditingUpstreamGwId(null);
+                          setProbeMsg(
+                            `已将 ${gw.name} 上游切换为「${
+                              res.is_auto_all_resources ? "自动聚合全部资源" : res.upstream_resources.join(", ")
+                            }」，并热同步 ${res.bound_models_count} 个去重模型！`
+                          );
+                          await onRefreshGateways();
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
                 {/* Row 2: Single-Track Model Pill Selector (Zero Duplicate Model Boxes!) */}
                 {boundModels.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 border-t border-black/[0.05] pt-2.5">
                     <span className="text-[11px] text-[#86868B] mr-0.5">切换实测 / 调用模型：</span>
                     {displayedModels.map((bm) => {
                       const selected = activeModelForTest === bm.deployment_name;
+                      const resServing = bm.resources_serving || [bm.resource_name];
                       return (
                         <button
                           key={bm.deployment_name}
                           type="button"
                           onClick={() => setSelectedTestModels((prev) => ({ ...prev, [gw.id]: bm.deployment_name }))}
-                          title={`${bm.resource_name} (${bm.region}) · 点击选为实测与 curl 模型`}
+                          title={`承载资源: ${resServing.join(" + ")} (${bm.capacity_tpm_k}K TPM) · 点击选为实测与 curl 模型`}
                           className={`rounded-full px-2.5 py-0.5 text-[11px] font-mono-tabular border transition ${
                             selected
                               ? "border-[#0071E3] bg-[#0071E3] text-white font-semibold shadow-2xs"
@@ -1109,6 +1297,7 @@ export const GatewaysBootstrapView: React.FC<{
                           }`}
                         >
                           {bm.deployment_name}
+                          {resServing.length > 1 ? ` ×${resServing.length}` : ""}
                         </button>
                       );
                     })}

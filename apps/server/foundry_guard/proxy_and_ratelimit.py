@@ -227,7 +227,13 @@ class GovernedInferenceProxy:
             url = f"{endpoint}/openai/deployments/{deployment_name}/chat/completions?api-version=2025-04-01-preview"
         return url, headers
 
-    async def handle_list_models(self, request: Request) -> JSONResponse:
+    async def handle_list_models(self, request: Request, resource_override: str = "") -> JSONResponse:
+        if resource_override != "" and not resource_override.strip():
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"message": "Pinned resource name cannot be empty.", "code": "invalid_pinned_resource"}},
+            )
+        resource_override = resource_override.strip()
         """OpenAI-compatible GET /v1/models endpoint so Cursor, Claude Code, Continue & SDKs never hit SPA HTML."""
         bearer = self._extract_bearer(request)
         principal = self.db.find_principal_by_virtual_key(bearer)
@@ -239,6 +245,16 @@ class GovernedInferenceProxy:
         allowed_models = json.loads(principal["allowed_models_json"])
         allowed_regions = set(json.loads(principal["allowed_regions_json"]))
         allowed_resources = json.loads(principal.get("allowed_resources_json") or '["*"]')
+        if resource_override and "*" not in allowed_resources and resource_override not in allowed_resources:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error": {
+                        "message": f"Resource boundary blocks {principal['email']} from listing models on '{resource_override}'.",
+                        "code": "resource_not_permitted",
+                    }
+                },
+            )
         with self.db.connect() as conn:
             deps = [
                 dict(r)
@@ -247,6 +263,8 @@ class GovernedInferenceProxy:
         visible = []
         seen: set[str] = set()
         for d in deps:
+            if resource_override and d["resource_name"] != resource_override:
+                continue
             if allowed_regions and d["region"] not in allowed_regions:
                 continue
             if "*" not in allowed_resources and d["resource_name"] not in allowed_resources:
@@ -266,7 +284,13 @@ class GovernedInferenceProxy:
             )
         return JSONResponse(content={"object": "list", "data": visible})
 
-    async def handle_request(self, request: Request, wire_api: str) -> JSONResponse | StreamingResponse:
+    async def handle_request(self, request: Request, wire_api: str, resource_override: str = "") -> JSONResponse | StreamingResponse:
+        if resource_override != "" and not resource_override.strip():
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"message": "Pinned resource name cannot be empty.", "code": "invalid_pinned_resource"}},
+            )
+        pinned_url_resource = resource_override.strip()
         t0 = time.perf_counter()
         bearer = self._extract_bearer(request)
         client_ip = self._extract_client_ip(request)
@@ -277,7 +301,7 @@ class GovernedInferenceProxy:
         except Exception:
             body = {}
         raw_model_field = str(body.get("model", "text-embedding-3-small" if wire_api == "embeddings" else "gpt-5.4")).strip()
-        explicit_resource = request.headers.get("X-Foundry-Resource", "").strip()
+        explicit_resource = pinned_url_resource or request.headers.get("X-Foundry-Resource", "").strip()
         if raw_model_field.startswith(("openai/", "azure/", "anthropic/")):
             raw_model_field = raw_model_field.split("/", 1)[1]
         elif "/" in raw_model_field:
@@ -285,6 +309,16 @@ class GovernedInferenceProxy:
             with self.db.connect() as conn:
                 has_pref_res = conn.execute("SELECT 1 FROM foundry_resources WHERE name = ?", (cand_prefix,)).fetchone()
             if has_pref_res:
+                if pinned_url_resource and cand_prefix != pinned_url_resource:
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "error": {
+                                "message": f"Model resource prefix '{cand_prefix}' conflicts with URL-pinned resource '{pinned_url_resource}'.",
+                                "code": "pinned_resource_mismatch",
+                            }
+                        },
+                    )
                 explicit_resource = cand_prefix
                 raw_model_field = cand_rest
                 body["model"] = raw_model_field
@@ -530,6 +564,18 @@ class GovernedInferenceProxy:
                     content={"error": {"message": f"Rate limit exceeded ({rate_meta['reason']}: limit={rate_meta['limit']})", "code": "rate_limit_exceeded"}},
                 )
 
+            # Enforce explicit resource ACL FIRST (prevents cross-resource enumeration even when model isn't deployed on the other resource!)
+            if explicit_resource and "*" not in allowed_resources and explicit_resource not in allowed_resources:
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "error": {
+                            "message": f"Tenant/Resource boundary blocks {principal['email']} from invoking pinned Azure resource '{explicit_resource}'. Allowed resources: {allowed_resources}",
+                            "code": "resource_not_permitted",
+                        }
+                    },
+                )
+
             # Resolve Candidate Deployments Strictly Within Permitted Regions AND Permitted Resources (Zero Cross-Tenant Bleed!)
             with self.db.connect() as conn:
                 all_matching_deps = [
@@ -566,6 +612,16 @@ class GovernedInferenceProxy:
                             "error": {
                                 "message": f"Tenant/Resource boundary blocks {principal['email']} from invoking '{requested_model}' on unpermitted Azure resource '{region_filtered[0]['resource_name']}'. Allowed resources: {allowed_resources}",
                                 "code": "resource_not_permitted",
+                            }
+                        },
+                    )
+                if explicit_resource and not cand_deps:
+                    return JSONResponse(
+                        status_code=404,
+                        content={
+                            "error": {
+                                "message": f"Model '{requested_model}' is not deployed on pinned Foundry resource '{explicit_resource}'.",
+                                "code": "model_not_found_on_resource",
                             }
                         },
                     )
@@ -723,7 +779,11 @@ class GovernedInferenceProxy:
                             )
                             self.alerts.evaluate_post_invocation(inv)
 
-                    return StreamingResponse(_sse_generator(), media_type="text/event-stream")
+                    return StreamingResponse(
+                        _sse_generator(),
+                        media_type="text/event-stream",
+                        headers={"X-Foundry-Resource": resolved_resource, "X-Foundry-Region": resolved_region},
+                    )
 
                 # Non-streaming real upstream request (with max_completion_tokens normalization, Chat->Responses bridge & Cross-Region 429/503 Failover)
                 try:
@@ -814,7 +874,11 @@ class GovernedInferenceProxy:
                                     prompt_preview="[Live Azure Foundry Inference · Auto Chat->Responses]",
                                 )
                                 self.alerts.evaluate_post_invocation(inv)
-                                return JSONResponse(status_code=200, content=synth_chat)
+                                return JSONResponse(
+                                    status_code=200,
+                                    headers={"X-Foundry-Resource": resolved_resource, "X-Foundry-Region": resolved_region},
+                                    content=synth_chat,
+                                )
 
                     elapsed_ms = max(20, int((time.perf_counter() - t0) * 1000))
                     resp_json = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {"raw": resp.text}
@@ -838,7 +902,11 @@ class GovernedInferenceProxy:
                         prompt_preview="[Live Azure Foundry Inference]",
                     )
                     self.alerts.evaluate_post_invocation(inv)
-                    return JSONResponse(status_code=resp.status_code, content=resp_json)
+                    return JSONResponse(
+                        status_code=resp.status_code,
+                        headers={"X-Foundry-Resource": resolved_resource, "X-Foundry-Region": resolved_region},
+                        content=resp_json,
+                    )
                 except Exception as exc:
                     elapsed_ms = max(20, int((time.perf_counter() - t0) * 1000))
                     self.telemetry.record_invocation(
@@ -892,6 +960,8 @@ class GovernedInferenceProxy:
             )
             self.alerts.evaluate_post_invocation(inv)
 
+            res_hdrs = {"X-Foundry-Resource": resolved_resource, "X-Foundry-Region": resolved_region}
+
             if is_stream:
                 async def _twin_sse() -> AsyncIterator[bytes]:
                     chunk_text = f"[Foundry Guard Governed Stream via {resolved_region}/{requested_model}]"
@@ -899,20 +969,22 @@ class GovernedInferenceProxy:
                     yield f'data: {json.dumps({"type": "response.completed", "response": {"usage": usage_payload}})}\n\n'.encode("utf-8")
                     yield b"data: [DONE]\n\n"
 
-                return StreamingResponse(_twin_sse(), media_type="text/event-stream")
+                return StreamingResponse(_twin_sse(), media_type="text/event-stream", headers=res_hdrs)
 
             if wire_api == "embeddings":
                 return JSONResponse(
+                    headers=res_hdrs,
                     content={
                         "object": "list",
                         "model": requested_model,
                         "data": [{"object": "embedding", "index": 0, "embedding": [0.0125, -0.0241, 0.0412, 0.0089]}],
                         "usage": {"prompt_tokens": est_in, "total_tokens": est_in},
-                    }
+                    },
                 )
 
             if wire_api == "messages":
                 return JSONResponse(
+                    headers=res_hdrs,
                     content={
                         "id": f"msg_{secrets.token_hex(8)}",
                         "type": "message",
@@ -920,11 +992,12 @@ class GovernedInferenceProxy:
                         "model": requested_model,
                         "content": [{"type": "text", "text": f"[Foundry Guard Governed Claude Message via {resolved_region}/{requested_model}]"}],
                         "usage": {"input_tokens": est_in, "cache_read_input_tokens": cached_hit, "output_tokens": out_toks},
-                    }
+                    },
                 )
 
             if wire_api == "responses":
                 return JSONResponse(
+                    headers=res_hdrs,
                     content={
                         "id": f"resp_{secrets.token_hex(8)}",
                         "object": "response",
@@ -933,9 +1006,10 @@ class GovernedInferenceProxy:
                         "output_text": f"[Foundry Guard Governed Response via {resolved_region}/{requested_model}] Request verified under {principal['auth_mode']}.",
                         "usage": usage_payload,
                         "foundry_guard": {"invocation_id": inv["id"], "cost_usd": inv["cost_usd"], "cache_savings_usd": inv["cache_savings_usd"]},
-                    }
+                    },
                 )
             return JSONResponse(
+                headers=res_hdrs,
                 content={
                     "id": f"chatcmpl-{secrets.token_hex(8)}",
                     "object": "chat.completion",

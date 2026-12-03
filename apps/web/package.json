@@ -1,7 +1,7 @@
 {
   "name": "foundry-guard-web",
   "private": true,
-  "version": "5.3.1",
+  "version": "5.4.0",
   "type": "module",
   "scripts": {
     "dev": "vite --port 5173",

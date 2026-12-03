@@ -19,11 +19,215 @@ import {
   X,
 } from "lucide-react";
 import { API_BASE, apiFetch, formatNumber, formatUsd, getConsoleSessionToken } from "../lib/api";
-import type { Principal, TabId, UnifiedLedgerAnalytics, UnifiedStreamRow } from "../types/api";
+import type {
+  GitHubCopilotAccountView,
+  GitHubCopilotLocalUsage,
+  GitHubCopilotQuotaSnapshot,
+  GitHubCopilotShadowEval,
+  Principal,
+  TabId,
+  UnifiedLedgerAnalytics,
+  UnifiedStreamRow,
+} from "../types/api";
 import { ActionButton, HelpTip, MaskedSecretInput } from "./ActionPrimitives";
 import { formatBucketClock } from "./AnalyticsCharts";
 
 type LedgerDim = "stream" | "keys" | "models" | "time" | "org" | "copilot";
+
+function buildClientShadowEval(
+  pq: GitHubCopilotQuotaSnapshot | null | undefined,
+  localU: GitHubCopilotLocalUsage | undefined
+): GitHubCopilotShadowEval {
+  const lt = localU?.totals || {};
+  const planNorm = String(pq?.copilot_plan || "enterprise").toLowerCase();
+  const creditsUsed = Number(pq?.credits_used || Math.round(Number(lt.ai_credits || 0)));
+  const entitlement = Number(pq?.entitlement || 0);
+  let observedPru = Number(lt.classic_pru || 0);
+  if (observedPru <= 0 && creditsUsed > 0) {
+    observedPru =
+      pq?.token_based_billing && entitlement >= 10000
+        ? Math.round((creditsUsed / 10) * 10) / 10
+        : creditsUsed;
+  }
+  if (planNorm === "free" && creditsUsed <= 0 && observedPru <= 0) {
+    return {
+      observed_ai_credits: 0,
+      observed_classic_pru: 0,
+      internal_actual_overage_usd: 0,
+      external_enterprise_1seat_usd: 0,
+      external_enterprise_overage_usd: 0,
+      external_business_1seat_usd: 0,
+      self_hosted_foundry_cached_usd: 0,
+      verdict: "当前个人 Free / Basic 账号未消耗高级请求 (PRU / AI Credit)，不纳入企业席位月费或微软云 ACR 结算。",
+    };
+  }
+  const entOver = Math.max(0, observedPru - 1000);
+  const entUsd = Math.round((39 + entOver * 0.04) * 100) / 100;
+  const bizOver = Math.max(0, observedPru - 300);
+  const bizUsd = Math.round((19 + bizOver * 0.04) * 100) / 100;
+  const eqFoundry = Math.round(Number(lt.equivalent_foundry_usd || observedPru * 0.065) * 100) / 100;
+  return {
+    observed_ai_credits: creditsUsed,
+    observed_classic_pru: Math.round(observedPru * 10) / 10,
+    internal_actual_overage_usd: Math.round(Number(pq?.overage_count || 0) * 0.04 * 100) / 100,
+    external_enterprise_1seat_usd: entUsd,
+    external_enterprise_overage_usd: Math.round(entOver * 0.04 * 100) / 100,
+    external_business_1seat_usd: bizUsd,
+    self_hosted_foundry_cached_usd: eqFoundry,
+    verdict:
+      eqFoundry > 0 && entUsd < eqFoundry * 0.75
+        ? "高频交互式 Agent 编程在商业版 Copilot Enterprise ($39+PRU) 下比纯 API 按量直连更省成本；批量无人值守任务建议接自家 Azure Foundry。"
+        : "重度长上下文批处理可结合自家 Azure Foundry Prompt Cache (1折缓存读) 分流，避免单席位超额 PRU 持续冲高客户 ACR。",
+  };
+}
+
+function aggregateCheckedAccountViews(
+  accountViews: Record<string, GitHubCopilotAccountView>,
+  checkedLogins: string[]
+): GitHubCopilotAccountView {
+  const views = checkedLogins.map((lg) => accountViews[lg]).filter(Boolean);
+  if (views.length === 0) {
+    const emptyQ: GitHubCopilotQuotaSnapshot = {
+      login: "未勾选账号",
+      copilot_plan: "free",
+      organizations: [],
+      seat_price_usd: 0,
+      counts_toward_org_acr: false,
+      governance_channel: "请勾选上方至少一个 GitHub 账号纳入统计",
+      token_based_billing: false,
+      quota_reset_date: "",
+      entitlement: 0,
+      credits_used: 0,
+      remaining: 0,
+      used_pct: 0,
+      remaining_pct: 0,
+      unlimited_chat: false,
+      overage_count: 0,
+      overage_permitted: false,
+      is_internal_mega_pool: false,
+    };
+    const emptyU: GitHubCopilotLocalUsage = {
+      available: false,
+      cycle_label: "",
+      attribution_note: "当前未勾选任何账号。",
+      totals: {},
+      by_model: [],
+    };
+    return {
+      quota: emptyQ,
+      local_client_usage: emptyU,
+      commercial_shadow_eval: buildClientShadowEval(emptyQ, emptyU),
+      paid_seat_count: 0,
+      base_seat_commitment_usd: 0,
+      overage_acr_usd: 0,
+    };
+  }
+
+  const totEnt = views.reduce((s, v) => s + Number(v.quota?.entitlement || 0), 0);
+  const totUsed = views.reduce((s, v) => s + Number(v.quota?.credits_used || 0), 0);
+  const totRem = views.reduce((s, v) => s + Number(v.quota?.remaining || 0), 0);
+  const totOver = views.reduce((s, v) => s + Number(v.quota?.overage_count || 0), 0);
+  const orgs = Array.from(new Set(views.flatMap((v) => v.quota?.organizations || [])));
+  const paidSeats = views.filter((v) => v.quota?.counts_toward_org_acr).length;
+  const baseSeatUsd =
+    Math.round(
+      views
+        .filter((v) => v.quota?.counts_toward_org_acr)
+        .reduce((s, v) => s + Number(v.quota?.seat_price_usd || 0), 0) * 100
+    ) / 100;
+  const overageUsd = Math.round(totOver * 0.04 * 100) / 100;
+  const rank: Record<string, number> = { enterprise: 4, business: 3, pro: 2, free: 1 };
+  const topPlan = views
+    .map((v) => String(v.quota?.copilot_plan || "free"))
+    .sort((a, b) => (rank[b] || 0) - (rank[a] || 0))[0];
+  const usedPct = totEnt > 0 ? Math.round((totUsed / totEnt) * 1000) / 10 : 0;
+
+  const aggQuota: GitHubCopilotQuotaSnapshot = {
+    login: views.length > 1 ? `全部已选 (${views.length})` : views[0].quota.login,
+    copilot_plan: topPlan,
+    organizations: orgs,
+    seat_price_usd: baseSeatUsd,
+    counts_toward_org_acr: paidSeats > 0,
+    governance_channel: `已合并 ${views.length} 个勾选账号（含 ${paidSeats} 个企业/组织 ACR 席位）`,
+    token_based_billing: views.some((v) => Boolean(v.quota?.token_based_billing)),
+    quota_reset_date: views.find((v) => v.quota?.quota_reset_date)?.quota.quota_reset_date || "",
+    entitlement: totEnt,
+    credits_used: totUsed,
+    remaining: totRem,
+    used_pct: usedPct,
+    remaining_pct: totEnt > 0 ? Math.round((100 - usedPct) * 10) / 10 : 0,
+    unlimited_chat: views.some((v) => Boolean(v.quota?.unlimited_chat)),
+    overage_count: totOver,
+    overage_permitted: views.some((v) => Boolean(v.quota?.overage_permitted)),
+    is_internal_mega_pool: totEnt >= 10000,
+  };
+
+  const mergedMap = new Map<
+    string,
+    GitHubCopilotLocalUsage["by_model"][number] & { _ttftW: number }
+  >();
+  let cycleLbl = "";
+  for (const v of views) {
+    const lu = v.local_client_usage;
+    if (lu?.cycle_label && !cycleLbl) cycleLbl = lu.cycle_label;
+    for (const m of lu?.by_model || []) {
+      const k = `${m.model}::${m.reasoning_effort}`;
+      const cur = mergedMap.get(k);
+      if (!cur) {
+        mergedMap.set(k, { ...m, _ttftW: m.avg_ttft_ms * m.calls });
+      } else {
+        cur.calls += m.calls;
+        cur.uncached_input_tokens += m.uncached_input_tokens;
+        cur.cache_read_tokens += m.cache_read_tokens;
+        cur.cache_write_tokens += m.cache_write_tokens;
+        cur.output_tokens += m.output_tokens;
+        cur.ai_credits = Math.round((cur.ai_credits + m.ai_credits) * 100) / 100;
+        cur.classic_pru = Math.round((cur.classic_pru + m.classic_pru) * 100) / 100;
+        cur.equivalent_foundry_usd = Math.round((cur.equivalent_foundry_usd + m.equivalent_foundry_usd) * 100) / 100;
+        cur._ttftW += m.avg_ttft_ms * m.calls;
+        const pt = cur.uncached_input_tokens + cur.cache_read_tokens + cur.cache_write_tokens;
+        cur.cache_hit_pct = pt > 0 ? Math.round((cur.cache_read_tokens / pt) * 1000) / 10 : 0;
+      }
+    }
+  }
+  const byModel = Array.from(mergedMap.values())
+    .sort((a, b) => b.ai_credits - a.ai_credits || b.calls - a.calls)
+    .slice(0, 15)
+    .map(({ _ttftW, ...rest }) => ({
+      ...rest,
+      avg_ttft_ms: Math.round(_ttftW / Math.max(1, rest.calls)),
+    }));
+  const totIn = byModel.reduce((s, x) => s + x.uncached_input_tokens, 0);
+  const totCr = byModel.reduce((s, x) => s + x.cache_read_tokens, 0);
+  const totCw = byModel.reduce((s, x) => s + x.cache_write_tokens, 0);
+  const totOut = byModel.reduce((s, x) => s + x.output_tokens, 0);
+  const aggUsage: GitHubCopilotLocalUsage = {
+    available: byModel.length > 0,
+    cycle_label: cycleLbl,
+    attribution_note: byModel.length > 0 ? "" : "已勾选账号在当前周期内暂无付费模型调用记录。",
+    totals: {
+      calls: byModel.reduce((s, x) => s + x.calls, 0),
+      uncached_input_tokens: totIn,
+      cache_read_tokens: totCr,
+      cache_write_tokens: totCw,
+      output_tokens: totOut,
+      total_tokens: totIn + totCr + totCw + totOut,
+      ai_credits: Math.round(byModel.reduce((s, x) => s + x.ai_credits, 0) * 100) / 100,
+      classic_pru: Math.round(byModel.reduce((s, x) => s + x.classic_pru, 0) * 100) / 100,
+      equivalent_foundry_usd: Math.round(byModel.reduce((s, x) => s + x.equivalent_foundry_usd, 0) * 100) / 100,
+    },
+    by_model: byModel,
+  };
+
+  return {
+    quota: aggQuota,
+    local_client_usage: aggUsage,
+    commercial_shadow_eval: buildClientShadowEval(aggQuota, aggUsage),
+    paid_seat_count: paidSeats,
+    base_seat_commitment_usd: baseSeatUsd,
+    overage_acr_usd: overageUsd,
+  };
+}
 
 export const UnifiedLedgerHubView: React.FC<{
   principals: Principal[];
@@ -66,7 +270,10 @@ export const UnifiedLedgerHubView: React.FC<{
   const [selectedRow, setSelectedRow] = useState<UnifiedStreamRow | null>(null);
   const [showDrills, setShowDrills] = useState(false);
   const [showOrgBillingDrawer, setShowOrgBillingDrawer] = useState(false);
+  const [showTierGuide, setShowTierGuide] = useState(false);
   const [copilotTableTab, setCopilotTableTab] = useState<"local_models" | "org_seats">("local_models");
+  const [activeCopilotTab, setActiveCopilotTab] = useState<string>("");
+  const [checkedLogins, setCheckedLogins] = useState<string[]>([]);
   const [page, setPage] = useState(1);
   const pageSize = 15;
 
@@ -96,9 +303,25 @@ export const UnifiedLedgerHubView: React.FC<{
   const loadAnalytics = useCallback(async () => {
     const res = await apiFetch<UnifiedLedgerAnalytics>(`/api/v1/ledger/analytics?${buildAnalyticsQuery()}`);
     setData(res);
-    const cfg = res.github_copilot?.config || {};
-    setGhEnabled(Boolean(res.github_copilot?.enabled));
-    setGhPreferredUser(String(cfg.preferred_gh_user || res.github_copilot?.detected_github_user || ""));
+    const ghRes = res.github_copilot;
+    const cfg = ghRes?.config || {};
+    setGhEnabled(Boolean(ghRes?.enabled));
+    const detected = String(cfg.preferred_gh_user || ghRes?.detected_github_user || "");
+    setGhPreferredUser(detected);
+    setActiveCopilotTab((prev) => {
+      if (prev === "__checked__") return "__checked__";
+      const validLogins = (ghRes?.discovered_accounts || []).map((a) => a.login);
+      if (prev && validLogins.includes(prev)) return prev;
+      return detected || validLogins[0] || "__checked__";
+    });
+    if (Array.isArray(ghRes?.checked_logins)) {
+      setCheckedLogins(ghRes.checked_logins);
+    } else {
+      const defChecked = (ghRes?.discovered_accounts || [])
+        .filter((a) => a.checked ?? a.counts_toward_org_acr ?? a.selected)
+        .map((a) => a.login);
+      setCheckedLogins(defChecked);
+    }
     setGhScopeType((cfg.scope_type as "org" | "enterprise") || "org");
     setGhOrg(String(cfg.org_or_enterprise || ""));
     setGhAuthMode((cfg.auth_mode as "gh_cli" | "pat_token") || "gh_cli");
@@ -148,12 +371,34 @@ export const UnifiedLedgerHubView: React.FC<{
     URL.revokeObjectURL(url);
   };
 
+  const persistCopilotConfigSilently = (nextPreferred: string, nextChecked: string[]) => {
+    void apiFetch("/api/v1/github-copilot", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: ghEnabled,
+        preferred_gh_user: nextPreferred,
+        selected_gh_accounts: nextChecked,
+        gh_accounts_configured: true,
+        org_or_enterprise: ghOrg.trim(),
+        scope_type: ghScopeType,
+        auth_mode: ghAuthMode,
+        github_token: "",
+        plan_tier: ghPlan,
+        assigned_seats_override: Number(ghSeatsOverride) || 0,
+        azure_acr_subscription_id: ghAcrSubId,
+        monthly_overage_cap_usd: 500.0,
+      }),
+    }).catch(() => null);
+  };
+
   const saveGitHubCopilotConfig = async () => {
     await apiFetch("/api/v1/github-copilot", {
       method: "PUT",
       body: JSON.stringify({
         enabled: ghEnabled,
         preferred_gh_user: ghPreferredUser,
+        selected_gh_accounts: checkedLogins,
+        gh_accounts_configured: true,
         org_or_enterprise: ghOrg.trim(),
         scope_type: ghScopeType,
         auth_mode: ghAuthMode,
@@ -169,10 +414,21 @@ export const UnifiedLedgerHubView: React.FC<{
     await loadAnalytics();
   };
 
-  const switchGhAccount = async (login: string) => {
-    setGhPreferredUser(login);
-    await apiFetch(`/api/v1/github-copilot?refresh=true&preferred_gh_user=${encodeURIComponent(login)}`);
-    await loadAnalytics();
+  // 0ms Apple Optimistic Switch: switches quota, shadow eval, and local 4D table instantaneously from pre-computed memory!
+  const switchGhAccount = (loginOrAll: string) => {
+    setActiveCopilotTab(loginOrAll);
+    if (loginOrAll !== "__checked__") {
+      setGhPreferredUser(loginOrAll);
+      persistCopilotConfigSilently(loginOrAll, checkedLogins);
+    }
+  };
+
+  const toggleGhAccountChecked = (login: string) => {
+    setCheckedLogins((prev) => {
+      const next = prev.includes(login) ? prev.filter((x) => x !== login) : [...prev, login];
+      persistCopilotConfigSilently(ghPreferredUser, next);
+      return next;
+    });
   };
 
   const refreshCopilotLive = async () => {
@@ -196,113 +452,116 @@ export const UnifiedLedgerHubView: React.FC<{
 
   return (
     <div className="space-y-5">
-      {/* 1. Dual-Track Enterprise AI Financial Summary (Azure Foundry 4D + Optional GitHub Copilot EMEU/ACR) */}
-      <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="apple-card p-4">
-          <div className="text-[11px] font-medium text-[#86868B]">
-            轨 1 · Azure Foundry 四维实付
-            <HelpTip
-              term="Azure Foundry 全链路去重实付"
-              what="合并云端直连旁路、内置网关 (:8787) 与远端 LiteLLM/NewAPI 流量后的真实账单（已自动剔除跨路径重复计数）。"
-            />
-          </div>
-          <div className="mt-1 flex items-baseline justify-between font-mono-tabular">
-            <span className="text-2xl font-semibold text-[#1D1D1F]">{formatUsd(t.foundry_cost_usd)}</span>
-            <span className="text-[11px] font-medium text-emerald-700">缓存省 {formatUsd(t.foundry_cache_savings_usd)}</span>
-          </div>
-          <div className="mt-1 text-[11px] text-[#515154] font-mono-tabular">
-            {t.calls} calls · 合计 {formatNumber(t.total_tokens)} tok
-          </div>
-        </div>
+      {/* 1. Dual-Track Enterprise AI Financial Summary (Rendered ONLY on Foundry 5D Ledger; Copilot & ACR has its own pure Seat+ACR header!) */}
+      {viewScope !== "copilot" && (
+        <>
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="apple-card p-4">
+              <div className="text-[11px] font-medium text-[#86868B]">
+                轨 1 · Azure Foundry 四维实付
+                <HelpTip
+                  term="Azure Foundry 全链路去重实付"
+                  what="合并云端直连旁路、内置网关 (:8787) 与远端 LiteLLM/NewAPI 流量后的真实账单（已自动剔除跨路径重复计数）。"
+                />
+              </div>
+              <div className="mt-1 flex items-baseline justify-between font-mono-tabular">
+                <span className="text-2xl font-semibold text-[#1D1D1F]">{formatUsd(t.foundry_cost_usd)}</span>
+                <span className="text-[11px] font-medium text-emerald-700">缓存省 {formatUsd(t.foundry_cache_savings_usd)}</span>
+              </div>
+              <div className="mt-1 text-[11px] text-[#515154] font-mono-tabular">
+                {t.calls} calls · 合计 {formatNumber(t.total_tokens)} tok
+              </div>
+            </div>
 
-        <div className="apple-card p-4">
-          <div className="text-[11px] font-medium text-[#86868B]">四维 Token 全景构成 (In / CR / CW / Out)</div>
-          <div className="mt-1.5 grid grid-cols-2 gap-1 text-[11px] font-mono-tabular">
-            <div>In: <strong className="text-[#1D1D1F]">{formatNumber(t.uncached_input_tokens)}</strong></div>
-            <div className="text-indigo-600">C-Read: <strong>{formatNumber(t.cache_read_tokens)}</strong></div>
-            <div className="text-amber-700">C-Write: <strong>{formatNumber(t.cache_write_tokens)}</strong></div>
-            <div className="text-[#0071E3]">Out: <strong>{formatNumber(t.output_tokens)}</strong></div>
-          </div>
-        </div>
+            <div className="apple-card p-4">
+              <div className="text-[11px] font-medium text-[#86868B]">四维 Token 全景构成 (In / CR / CW / Out)</div>
+              <div className="mt-1.5 grid grid-cols-2 gap-1 text-[11px] font-mono-tabular">
+                <div>In: <strong className="text-[#1D1D1F]">{formatNumber(t.uncached_input_tokens)}</strong></div>
+                <div className="text-indigo-600">C-Read: <strong>{formatNumber(t.cache_read_tokens)}</strong></div>
+                <div className="text-amber-700">C-Write: <strong>{formatNumber(t.cache_write_tokens)}</strong></div>
+                <div className="text-[#0071E3]">Out: <strong>{formatNumber(t.output_tokens)}</strong></div>
+              </div>
+            </div>
 
-        <div className="apple-card p-4">
-          <div className="text-[11px] font-medium text-[#86868B]">工作时段 vs 深夜非工作时段消耗</div>
-          <div className="mt-1 flex items-baseline justify-between font-mono-tabular">
-            <span className="text-xl font-semibold text-[#1D1D1F]">{formatUsd(t.work_hours_cost_usd)}</span>
-            <span className={`text-[11px] font-medium ${t.off_hours_calls > 0 ? "text-amber-700" : "text-[#86868B]"}`}>
-              夜间 {formatUsd(t.off_hours_cost_usd)} ({t.off_hours_calls} 次)
-            </span>
-          </div>
-          <div className="mt-1 text-[11px] text-[#515154]">识别下班后无人值守脚本或疑似异常盗刷</div>
-        </div>
+            <div className="apple-card p-4">
+              <div className="text-[11px] font-medium text-[#86868B]">工作时段 vs 深夜非工作时段消耗</div>
+              <div className="mt-1 flex items-baseline justify-between font-mono-tabular">
+                <span className="text-xl font-semibold text-[#1D1D1F]">{formatUsd(t.work_hours_cost_usd)}</span>
+                <span className={`text-[11px] font-medium ${t.off_hours_calls > 0 ? "text-amber-700" : "text-[#86868B]"}`}>
+                  夜间 {formatUsd(t.off_hours_cost_usd)} ({t.off_hours_calls} 次)
+                </span>
+              </div>
+              <div className="mt-1 text-[11px] text-[#515154]">识别下班后无人值守脚本或疑似异常盗刷</div>
+            </div>
 
-        <button
-          type="button"
-          onClick={() => (onNavigateTab ? onNavigateTab("copilot_acr") : setDim("copilot"))}
-          className="apple-card p-4 text-left hover:border-indigo-500/40 transition"
-        >
-          <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[#86868B]">
-            <span className="truncate">轨 2 · GitHub Copilot</span>
-            <span className="shrink-0 whitespace-nowrap rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
-              {gh.enabled ? "已并总账" : gh.personal_seat_quota ? "实时已探活" : "查看专账"}
-            </span>
+            <button
+              type="button"
+              onClick={() => (onNavigateTab ? onNavigateTab("copilot_acr") : setDim("copilot"))}
+              className="apple-card p-4 text-left hover:border-indigo-500/40 transition"
+            >
+              <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[#86868B]">
+                <span className="truncate">轨 2 · GitHub Copilot</span>
+                <span className="shrink-0 whitespace-nowrap rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                  {gh.enabled ? "已并总账" : gh.personal_seat_quota ? "实时已探活" : "查看专账"}
+                </span>
+              </div>
+              <div className="mt-1 flex items-baseline justify-between gap-2 font-mono-tabular">
+                <span className="text-2xl font-semibold text-[#1D1D1F]">
+                  {gh.enabled && gh.total_azure_acr_impact_usd > 0
+                    ? formatUsd(gh.total_azure_acr_impact_usd)
+                    : gh.personal_seat_quota && gh.personal_seat_quota.entitlement > 0
+                    ? `${gh.personal_seat_quota.used_pct}%`
+                    : "$0.00"}
+                </span>
+                {gh.personal_seat_quota && gh.personal_seat_quota.entitlement > 0 ? (
+                  <span className="text-[11px] text-indigo-700 truncate">
+                    {formatNumber(gh.personal_seat_quota.credits_used)} / {formatNumber(gh.personal_seat_quota.entitlement)}
+                  </span>
+                ) : gh.enabled && gh.zombie_seats_30d > 0 ? (
+                  <span className="text-[11px] text-amber-700">闲置 {gh.zombie_seats_30d} 席</span>
+                ) : null}
+              </div>
+              <div className="mt-1 text-[11px] text-[#515154] truncate">
+                {gh.personal_seat_quota && gh.personal_seat_quota.entitlement > 0
+                  ? `${gh.personal_seat_quota.login} · 独立席位与 ACR 专账`
+                  : gh.enabled
+                  ? `总 AI 账单 ${formatUsd(t.combined_enterprise_ai_usd)}`
+                  : "进入 Copilot Credit 与 ACR 专账 →"}
+              </div>
+            </button>
           </div>
-          <div className="mt-1 flex items-baseline justify-between gap-2 font-mono-tabular">
-            <span className="text-2xl font-semibold text-[#1D1D1F]">
-              {gh.enabled && gh.total_azure_acr_impact_usd > 0
-                ? formatUsd(gh.total_azure_acr_impact_usd)
-                : gh.personal_seat_quota && gh.personal_seat_quota.entitlement > 0
-                ? `${gh.personal_seat_quota.used_pct}%`
-                : "$0.00"}
-            </span>
-            {gh.personal_seat_quota && gh.personal_seat_quota.entitlement > 0 ? (
-              <span className="text-[11px] text-indigo-700 truncate">
-                {formatNumber(gh.personal_seat_quota.credits_used)} / {formatNumber(gh.personal_seat_quota.entitlement)}
+
+          {data.simulated_rows_detected > 0 && (
+            <div className="rounded-2xl border border-amber-500/20 bg-amber-50/55 px-4 py-2 flex flex-wrap items-center justify-between gap-3 text-[12px]">
+              <span className="text-amber-950 font-medium inline-flex items-center">
+                含 {data.simulated_rows_detected} 条内置演练记录 (`canary-sim` / 跨国测试 IP)
+                <HelpTip
+                  term="演练测试记录说明"
+                  what="canary-sim@sandbox.local 及圣保罗 45.90.12.77 / 法兰克福 185.44.91.2 均由右上角「攻防演练」按钮生成，用于验证秒级熔断与四维记账，并非外部入侵。"
+                />
               </span>
-            ) : gh.enabled && gh.zombie_seats_30d > 0 ? (
-              <span className="text-[11px] text-amber-700">闲置 {gh.zombie_seats_30d} 席</span>
-            ) : null}
-          </div>
-          <div className="mt-1 text-[11px] text-[#515154] truncate">
-            {gh.personal_seat_quota && gh.personal_seat_quota.entitlement > 0
-              ? `${gh.personal_seat_quota.login} · 超额 ACR $0.00`
-              : gh.enabled
-              ? `总 AI 账单 ${formatUsd(t.combined_enterprise_ai_usd)}`
-              : "进入 Copilot Credit 与 ACR 专账 →"}
-          </div>
-        </button>
-      </div>
-
-      {/* Compact 1-Line Simulated Drill Pill + ? Popover */}
-      {data.simulated_rows_detected > 0 && (
-        <div className="rounded-2xl border border-amber-500/20 bg-amber-50/55 px-4 py-2 flex flex-wrap items-center justify-between gap-3 text-[12px]">
-          <span className="text-amber-950 font-medium inline-flex items-center">
-            含 {data.simulated_rows_detected} 条内置演练记录 (`canary-sim` / 跨国测试 IP)
-            <HelpTip
-              term="演练测试记录说明"
-              what="canary-sim@sandbox.local 及圣保罗 45.90.12.77 / 法兰克福 185.44.91.2 均由右上角「攻防演练」按钮生成，用于验证秒级熔断与四维记账，并非外部入侵。"
-            />
-          </span>
-          <div className="flex items-center gap-2 shrink-0">
-            <label className="inline-flex items-center gap-1.5 text-[11px] text-amber-900 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={!includeSimulated}
-                onChange={(e) => setIncludeSimulated(!e.target.checked)}
-              />
-              仅看真实业务流量
-            </label>
-            <ActionButton
-              size="sm"
-              variant="amber"
-              label="一键清理历史演练数据"
-              busyLabel="清理中..."
-              doneLabel="已清空演练记录"
-              icon={<Trash2 className="h-3 w-3" />}
-              onClick={cleanupSimulatedDrills}
-            />
-          </div>
-        </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-amber-900 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={!includeSimulated}
+                    onChange={(e) => setIncludeSimulated(!e.target.checked)}
+                  />
+                  仅看真实业务流量
+                </label>
+                <ActionButton
+                  size="sm"
+                  variant="amber"
+                  label="一键清理历史演练数据"
+                  busyLabel="清理中..."
+                  doneLabel="已清空演练记录"
+                  icon={<Trash2 className="h-3 w-3" />}
+                  onClick={cleanupSimulatedDrills}
+                />
+              </div>
+            </div>
+          )}
+        </>
       )}
 
       {/* 2. Non-Waterfall Dimension Switcher + Time/Region/CSV Toolbar (Only rendered on Foundry 5D Ledger page!) */}
@@ -831,71 +1090,263 @@ export const UnifiedLedgerHubView: React.FC<{
         </div>
       )}
 
-      {/* Dedicated Zero-Config GitHub Copilot (EMEU / Mega-Credit / Local 4D AIU / Customer Shadow ACR) Workspace */}
+      {/* Dedicated Zero-Config GitHub Copilot (Seat License + Over-Quota ACR + 0ms Multi-Account Switcher) Workspace */}
       {dim === "copilot" && (() => {
-        const pq = gh.personal_seat_quota;
-        const localU = gh.local_client_usage;
-        const shadow = gh.commercial_shadow_eval;
         const discAccts = gh.discovered_accounts || [];
+        const accountViews = gh.account_views || {};
+        const liveCheckedAgg =
+          Object.keys(accountViews).length > 0
+            ? aggregateCheckedAccountViews(accountViews, checkedLogins)
+            : gh.checked_aggregate;
+        const resolvedTab =
+          activeCopilotTab === "__checked__"
+            ? "__checked__"
+            : activeCopilotTab && accountViews[activeCopilotTab]
+            ? activeCopilotTab
+            : gh.detected_github_user && accountViews[gh.detected_github_user]
+            ? gh.detected_github_user
+            : discAccts[0]?.login || "__checked__";
+
+        const activeView =
+          resolvedTab === "__checked__"
+            ? liveCheckedAgg
+            : accountViews[resolvedTab] || {
+                quota: gh.personal_seat_quota || null,
+                local_client_usage: gh.local_client_usage,
+                commercial_shadow_eval: gh.commercial_shadow_eval,
+              };
+
+        const pq = activeView?.quota ?? gh.personal_seat_quota;
+        const localU = activeView?.local_client_usage ?? gh.local_client_usage;
+        const shadow = activeView?.commercial_shadow_eval ?? gh.commercial_shadow_eval;
+
+        const checkedPaidSeats =
+          gh.seats.length > 0
+            ? gh.seats.length
+            : Number(liveCheckedAgg?.paid_seat_count ?? gh.total_seats ?? 0);
+        const baseSeatMonthlyUsd =
+          gh.seats.length > 0
+            ? gh.base_seat_commitment_usd
+            : Number(liveCheckedAgg?.base_seat_commitment_usd ?? gh.base_seat_commitment_usd ?? 0);
+        const overageAcrUsd =
+          gh.overage_acr_usd > 0
+            ? gh.overage_acr_usd
+            : Number(liveCheckedAgg?.overage_acr_usd ?? 0);
+        const totalCopilotAcrUsd = Math.round((baseSeatMonthlyUsd + overageAcrUsd) * 100) / 100;
+        const aggQuota = liveCheckedAgg?.quota;
+
+        const planLabel = (rawPlan: string) => {
+          const p = (rawPlan || "").toLowerCase();
+          if (p === "enterprise") return "Enterprise";
+          if (p === "business") return "Business";
+          if (p === "pro" || p === "individual") return "Pro";
+          return "Free";
+        };
 
         return (
           <div className="space-y-4">
-            {/* Compact Header Bar: Multi-Account Pills + Refresh + Optional Org Billing Drawer Button */}
-            <div className="apple-card px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <GitBranch className="h-4 w-4 text-indigo-600" />
-                <span className="text-[15px] font-semibold text-[#1D1D1F]">
-                  GitHub Copilot 席位额度与 ACR 对账台
-                </span>
-                <HelpTip
-                  term="零配置自动探测 vs 组织级 ACR 并账"
-                  what={gh.boundary_explanation}
-                  basis="自动扫描本机 gh 钥匙串中的全部账号（优先识别企业 EMEU 账号），实时读取云端 AI Credit 水位与本机 ~/.copilot 分模型四维消耗，无需手动申请组织管理员 PAT。"
-                />
+            {/* Pure Copilot Seat + Over-Quota ACR 4-Card Summary (Strictly decoupled from Azure Foundry API spend!) */}
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="apple-card p-4">
+                <div className="text-[11px] font-medium text-[#86868B]">
+                  已选组织席位月费基线
+                  <HelpTip
+                    term="Copilot 席位费 vs Foundry API 费用"
+                    what="Copilot & ACR 专账仅核算 GitHub Copilot 席位月费 ($19 Business / $39 Enterprise) 与耗尽包内配额后的超额 PRU ($0.04/次)，不包含 Azure Foundry 模型 API 调用费用。"
+                  />
+                </div>
+                <div className="mt-1 flex items-baseline justify-between font-mono-tabular">
+                  <span className="text-2xl font-semibold text-[#1D1D1F]">{formatUsd(baseSeatMonthlyUsd)}</span>
+                  <span className="text-[11px] font-medium text-indigo-700">{checkedPaidSeats} 付费席位/月</span>
+                </div>
+                <div className="mt-1 text-[11px] text-[#515154]">
+                  已勾选 {checkedLogins.length} 个账号（个人 Free 席位记 $0）
+                </div>
+              </div>
 
-                {discAccts.length > 0 && (
-                  <div className="inline-flex flex-wrap items-center gap-1 rounded-full bg-[#F5F5F7] p-0.5 text-[11px]">
-                    {discAccts.map((ac) => (
-                      <button
+              <div className="apple-card p-4">
+                <div className="text-[11px] font-medium text-[#86868B]">已选账号包内额度水位</div>
+                <div className="mt-1 flex items-baseline justify-between font-mono-tabular">
+                  <span className="text-2xl font-semibold text-[#1D1D1F]">
+                    {aggQuota && aggQuota.entitlement > 0 ? `${aggQuota.used_pct}%` : "0%"}
+                  </span>
+                  <span className="text-[11px] text-[#515154]">
+                    {formatNumber(aggQuota?.credits_used || 0)} / {formatNumber(aggQuota?.entitlement || 0)}
+                  </span>
+                </div>
+                <div className="mt-1 text-[11px] text-[#515154]">
+                  包内配额未耗尽前，超额 ACR 为 $0.00
+                </div>
+              </div>
+
+              <div className="apple-card p-4">
+                <div className="text-[11px] font-medium text-[#86868B]">
+                  超额溢出转 Azure ACR
+                  <HelpTip
+                    term="超额高级请求 ($0.04 / PRU)"
+                    what="当组织席位当月超过包内额度（Business >300 PRU、Enterprise >1,000 PRU）且开启超额许可时，溢出部分按 $0.04/PRU 计入绑定的微软云订阅 ACR。"
+                  />
+                </div>
+                <div className="mt-1 flex items-baseline justify-between font-mono-tabular">
+                  <span className={`text-2xl font-semibold ${overageAcrUsd > 0 ? "text-amber-700" : "text-emerald-700"}`}>
+                    {formatUsd(overageAcrUsd)}
+                  </span>
+                  <span className="text-[11px] text-[#515154]">{aggQuota?.overage_count || 0} 超额 PRU</span>
+                </div>
+                <div className="mt-1 text-[11px] text-[#515154]">单价 $0.04 / 超额 PRU</div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowTierGuide((v) => !v)}
+                className="apple-card p-4 text-left hover:border-indigo-500/40 transition"
+              >
+                <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[#86868B]">
+                  <span>当月 Copilot 总 ACR 影响</span>
+                  <span className="shrink-0 whitespace-nowrap rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                    {showTierGuide ? "收起规则 ▴" : "各版本纳管说明 ▾"}
+                  </span>
+                </div>
+                <div className="mt-1 flex items-baseline justify-between font-mono-tabular">
+                  <span className="text-2xl font-semibold text-[#1D1D1F]">{formatUsd(totalCopilotAcrUsd)}</span>
+                  {gh.reclaimable_monthly_usd > 0 && (
+                    <span className="text-[11px] text-amber-700">可回收 {formatUsd(gh.reclaimable_monthly_usd)}</span>
+                  )}
+                </div>
+                <div className="mt-1 text-[11px] text-[#515154]">席位基线 + 超额 ACR · 点击查看 Free/Biz/Ent 规则</div>
+              </button>
+            </div>
+
+            {/* Collapsible Tier Governance Matrix (Explains Basic/Free, Pro, Business, Enterprise & Org Inclusion) */}
+            {showTierGuide && (
+              <div className="apple-card p-4 border border-indigo-500/20 bg-indigo-50/25 space-y-2.5 text-[12px]">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-[#1D1D1F]">
+                    GitHub Copilot 各版本（Free / Basic / Business / Enterprise）如何被纳入企业治理与 ACR 对账
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowTierGuide(false)}
+                    className="rounded-full px-2 py-0.5 text-[11px] text-[#515154] hover:bg-black/5"
+                  >
+                    收起 ×
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  {(gh.tier_governance_guide || []).map((g) => (
+                    <div key={g.tier} className="rounded-xl border border-black/[0.06] bg-white p-3 space-y-1">
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-[#1D1D1F]">{g.tier}</span>
+                        <span className="font-mono-tabular text-[11px] font-semibold text-indigo-700">{g.seat_price}</span>
+                      </div>
+                      <div className="font-mono-tabular text-[11px] text-[#515154]">包内额度：{g.included_quota}</div>
+                      <div className="text-[11px] text-[#86868B]">{g.acr_impact}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Compact Header Bar: Non-Truncating Checkbox Account Pills + 0ms Instant Switch + Refresh + Org Settings */}
+            <div className="apple-card px-5 py-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <GitBranch className="h-4 w-4 text-indigo-600 shrink-0" />
+                  <span className="text-[15px] font-semibold text-[#1D1D1F]">
+                    GitHub Copilot 席位额度与 ACR 对账台
+                  </span>
+                  <HelpTip
+                    term="0ms 秒切账号 vs 复选框并账"
+                    what="点击任一账号名称可 0ms 即时切换下方三大面板（实时水位、商业折算、本机 4D 明细）；勾选左侧复选框决定哪些账号纳入「全部已选」与顶部企业 ACR 统计。"
+                    basis={gh.boundary_explanation}
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <ActionButton
+                    size="sm"
+                    variant="secondary"
+                    icon={<RefreshCw className="h-3 w-3" />}
+                    label="刷新实时额度"
+                    busyLabel="同步中..."
+                    doneLabel="已刷新"
+                    onClick={refreshCopilotLive}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowOrgBillingDrawer((v) => !v)}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] font-medium transition ${
+                      showOrgBillingDrawer || gh.enabled
+                        ? "border-indigo-500/35 bg-indigo-50/70 text-indigo-900"
+                        : "border-black/12 bg-white text-[#515154] hover:text-[#1D1D1F]"
+                    }`}
+                  >
+                    <Settings2 className="h-3.5 w-3.5" />
+                    {showOrgBillingDrawer ? "收起组织级设置" : "组织级席位与 ACR 设置"}
+                  </button>
+                </div>
+              </div>
+
+              {discAccts.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  {discAccts.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => switchGhAccount("__checked__")}
+                      className={`shrink-0 whitespace-nowrap rounded-full border px-3 py-1 text-[11.5px] font-mono-tabular transition ${
+                        resolvedTab === "__checked__"
+                          ? "border-[#1D1D1F] bg-[#1D1D1F] text-white font-semibold shadow-2xs"
+                          : "border-black/10 bg-[#F5F5F7] text-[#515154] hover:text-[#1D1D1F]"
+                      }`}
+                    >
+                      Σ 全部已选 ({checkedLogins.length})
+                    </button>
+                  )}
+
+                  {discAccts.map((ac) => {
+                    const isChecked = checkedLogins.includes(ac.login);
+                    const isViewing = resolvedTab === ac.login;
+                    const pBadge = planLabel(ac.copilot_plan);
+                    return (
+                      <div
                         key={ac.login}
-                        type="button"
-                        onClick={() => void switchGhAccount(ac.login)}
-                        className={`rounded-full px-2.5 py-1 font-mono-tabular transition ${
-                          ac.selected
-                            ? "bg-[#1D1D1F] text-white font-semibold shadow-2xs"
-                            : "text-[#515154] hover:text-[#1D1D1F]"
+                        className={`inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-full border pl-2.5 pr-3 py-1 text-[11.5px] font-mono-tabular transition ${
+                          isViewing
+                            ? "border-[#1D1D1F] bg-[#1D1D1F] text-white font-semibold shadow-2xs"
+                            : "border-black/10 bg-[#F5F5F7]/85 text-[#1D1D1F] hover:border-black/25"
                         }`}
                       >
-                        {ac.login} · {ac.copilot_plan === "enterprise" ? "Enterprise" : ac.copilot_plan === "business" ? "Business" : "Free"}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <div className="flex items-center gap-2">
-                <ActionButton
-                  size="sm"
-                  variant="secondary"
-                  icon={<RefreshCw className="h-3 w-3" />}
-                  label="刷新实时额度"
-                  busyLabel="同步中..."
-                  doneLabel="已刷新"
-                  onClick={refreshCopilotLive}
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowOrgBillingDrawer((v) => !v)}
-                  className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] font-medium transition ${
-                    showOrgBillingDrawer || gh.enabled
-                      ? "border-indigo-500/35 bg-indigo-50/70 text-indigo-900"
-                      : "border-black/12 bg-white text-[#515154] hover:text-[#1D1D1F]"
-                  }`}
-                >
-                  <Settings2 className="h-3.5 w-3.5" />
-                  {showOrgBillingDrawer ? "收起组织级设置" : "组织级席位与 ACR 设置"}
-                </button>
-              </div>
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          aria-label={`纳入 ${ac.login} 汇总`}
+                          title="勾选后纳入顶部企业 ACR 与「全部已选」汇总"
+                          onChange={() => toggleGhAccountChecked(ac.login)}
+                          className="h-3.5 w-3.5 cursor-pointer accent-indigo-600"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => switchGhAccount(ac.login)}
+                          className="inline-flex items-center gap-1.5 whitespace-nowrap text-left"
+                        >
+                          <span>{ac.login}</span>
+                          <span
+                            className={`rounded-full px-1.5 py-0.2 text-[10px] font-sans font-semibold ${
+                              isViewing
+                                ? "bg-white/20 text-white"
+                                : pBadge === "Enterprise" || pBadge === "Business"
+                                ? "bg-indigo-500/12 text-indigo-800"
+                                : "bg-black/[0.06] text-[#515154]"
+                            }`}
+                          >
+                            {pBadge}
+                          </span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             {/* Collapsible Org-Admin Billing & ACR Drawer (Hidden by default so zero-config view stays clean!) */}
@@ -1032,6 +1483,9 @@ export const UnifiedLedgerHubView: React.FC<{
                         ? `${pq.login} · ${pq.copilot_plan.toUpperCase()}${pq.organizations.length > 0 ? ` (${pq.organizations.join(", ")})` : ""}`
                         : gh.api_status_note || "未检测到活跃 Copilot 席位"}
                     </div>
+                    {pq?.governance_channel && (
+                      <div className="mt-0.5 text-[11px] text-[#515154]">{pq.governance_channel}</div>
+                    )}
                   </div>
                   {pq?.is_internal_mega_pool && (
                     <span className="shrink-0 whitespace-nowrap rounded-full bg-indigo-500/12 px-2.5 py-0.5 text-[10.5px] font-semibold text-indigo-800">
@@ -1077,8 +1531,17 @@ export const UnifiedLedgerHubView: React.FC<{
                     </div>
                   </div>
                 ) : (
-                  <div className="rounded-2xl bg-[#F5F5F7]/70 p-5 text-[12px] text-[#515154]">
-                    当前账号未分配企业 Copilot Premium 额度。可点击顶栏切换你的企业 EMEU 账号，或切至 Demo 沙箱体验。
+                  <div className="rounded-2xl bg-[#F5F5F7]/70 p-4 text-[12px] text-[#515154] space-y-1">
+                    <div className="font-semibold text-[#1D1D1F]">
+                      {pq?.copilot_plan === "free"
+                        ? `${pq.login} · 个人免费版 (Free / Basic · $0/月)`
+                        : "当前视图未包含付费席位配额"}
+                    </div>
+                    <div>
+                      {pq?.copilot_plan === "free"
+                        ? "该个人账号无组织付费席位配额，所有对话与补全均不计入企业席位月费或绑定 Azure 订阅的 ACR 账单。"
+                        : "请勾选或切换上方企业 EMEU 账号查看实时 AI Credit 水位。"}
+                    </div>
                   </div>
                 )}
               </div>
@@ -1225,7 +1688,8 @@ export const UnifiedLedgerHubView: React.FC<{
                   </div>
                 ) : (
                   <div className="p-8 text-center text-[12px] text-[#86868B]">
-                    尚未检测到本机 `~/.copilot/session-store.db` 模型调用统计（当你在本机使用 Copilot CLI 或 Copilot App 对话后将自动聚合展示）。
+                    {localU?.attribution_note ||
+                      "尚未检测到当前选中账号在本机 `~/.copilot/session-store.db` 的付费模型调用统计。"}
                   </div>
                 )
               ) : (

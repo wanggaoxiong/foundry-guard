@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -26,6 +27,9 @@ logger = logging.getLogger("foundry_guard.collectors")
 def _parse_foundry_resource_from_url(api_base: str) -> str:
     if not api_base:
         return "external-gateway-upstream"
+    m_bridge = re.search(r"/res/([a-zA-Z0-9_\-]+)(?:/v1)?(?:$|[/?])", api_base)
+    if m_bridge:
+        return m_bridge.group(1)
     m = re.search(r"https?://([a-zA-Z0-9\-]+)\.(?:cognitiveservices|openai|services\.ai)\.azure\.com", api_base)
     return m.group(1) if m else api_base[:40]
 
@@ -374,13 +378,14 @@ class OmniTelemetryCollector:
             api_base = str(item.get("api_base") or (item.get("litellm_params") or {}).get("api_base") or "")
             res_name = _parse_foundry_resource_from_url(api_base)
             if res_name not in res_region_map:
-                if gw_node and gw_node["upstream_resource_name"]:
-                    res_name = str(gw_node["upstream_resource_name"])
+                gw_single_res = str(gw_node["upstream_resource_name"] or "").strip() if gw_node else ""
+                if gw_single_res and gw_single_res in res_region_map:
+                    res_name = gw_single_res
                 elif dep_name in dep_lookup:
                     res_name = dep_lookup[dep_name][0]
             region = res_region_map.get(
                 res_name,
-                (str(gw_node["upstream_region"]) if gw_node and gw_node["upstream_region"] else dep_lookup.get(dep_name, ("", "eastus2", ""))[1]),
+                dep_lookup.get(dep_name, ("", "eastus2", ""))[1],
             )
 
             # Extract usage across LiteLLM webhook / spend-log shapes
@@ -535,6 +540,7 @@ class OmniTelemetryCollector:
         count = 0
         hit_existing = False
         with self.db.connect() as conn:
+            res_region_map = {r["name"]: r["region"] for r in conn.execute("SELECT name, region FROM foundry_resources").fetchall()}
             dep_lookup = {
                 r["deployment_name"]: (r["resource_name"], r["region"], r["model_name"])
                 for r in conn.execute("SELECT deployment_name, resource_name, region, model_name FROM foundry_deployments").fetchall()
@@ -577,10 +583,23 @@ class OmniTelemetryCollector:
             elif isinstance(other_raw, dict):
                 cache_read = int(other_raw.get("cache_tokens") or other_raw.get("prompt_cache_hit_tokens") or 0)
 
+            ch_name_raw = str(item.get("channel_name") or item.get("channel") or "")
+            ch_res_cand = ""
+            for pfx in ("foundry-guard-bridge-", "fg-bridge-", "azure-foundry-", "foundry-"):
+                if ch_name_cand := (ch_name_raw[len(pfx):] if ch_name_raw.startswith(pfx) else ""):
+                    if ch_name_cand in res_region_map:
+                        ch_res_cand = ch_name_cand
+                        break
             mapped_res, mapped_reg, mapped_model = dep_lookup.get(model_name, ("", "", model_name))
             resolved_model_name = mapped_model or model_name
-            final_res = upstream_res or mapped_res or f"newapi:{node_id}"
-            final_reg = upstream_reg or mapped_reg or "eastus2"
+            single_up_res = upstream_res if upstream_res in res_region_map else ""
+            final_res = ch_res_cand or single_up_res or mapped_res or f"newapi:{node_id}"
+            final_reg = (
+                res_region_map.get(final_res)
+                or (upstream_reg if upstream_reg and upstream_reg != "multi-region" else "")
+                or mapped_reg
+                or "eastus2"
+            )
 
             use_time_s = float(item.get("use_time") or 1.0)
             latency_ms = max(60, int(use_time_s * 1000))

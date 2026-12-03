@@ -618,75 +618,109 @@ export interface GitHubCopilotSeat {
   status: string;
 }
 
+export interface GitHubCopilotQuotaSnapshot {
+  login: string;
+  copilot_plan: string;
+  raw_copilot_plan?: string;
+  access_type_sku?: string;
+  organizations: string[];
+  seat_price_usd?: number;
+  included_pru_standard?: number;
+  counts_toward_org_acr?: boolean;
+  governance_channel?: string;
+  token_based_billing: boolean;
+  quota_reset_date: string;
+  entitlement: number;
+  credits_used: number;
+  remaining: number;
+  used_pct: number;
+  remaining_pct: number;
+  unlimited_chat?: boolean;
+  overage_count: number;
+  overage_permitted: boolean;
+  is_internal_mega_pool: boolean;
+}
+
+export interface GitHubCopilotLocalUsage {
+  available: boolean;
+  cycle_label: string;
+  attribution_note?: string;
+  totals: {
+    calls?: number;
+    uncached_input_tokens?: number;
+    cache_read_tokens?: number;
+    cache_write_tokens?: number;
+    output_tokens?: number;
+    total_tokens?: number;
+    ai_credits?: number;
+    classic_pru?: number;
+    equivalent_foundry_usd?: number;
+  };
+  by_model: Array<{
+    model: string;
+    reasoning_effort: string;
+    calls: number;
+    uncached_input_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
+    output_tokens: number;
+    cache_hit_pct: number;
+    ai_credits: number;
+    classic_pru: number;
+    avg_ttft_ms: number;
+    equivalent_foundry_usd: number;
+  }>;
+}
+
+export interface GitHubCopilotShadowEval {
+  observed_ai_credits: number;
+  observed_classic_pru: number;
+  internal_actual_overage_usd: number;
+  external_enterprise_1seat_usd: number;
+  external_enterprise_overage_usd: number;
+  external_business_1seat_usd: number;
+  self_hosted_foundry_cached_usd: number;
+  verdict: string;
+}
+
+export interface GitHubCopilotAccountView {
+  quota: GitHubCopilotQuotaSnapshot;
+  local_client_usage: GitHubCopilotLocalUsage;
+  commercial_shadow_eval: GitHubCopilotShadowEval;
+  paid_seat_count?: number;
+  base_seat_commitment_usd?: number;
+  overage_acr_usd?: number;
+}
+
 export interface GitHubCopilotSummary {
   enabled: boolean;
   data_source: string;
   detected_github_user?: string;
+  checked_logins?: string[];
   discovered_accounts?: Array<{
     login: string;
     copilot_plan: string;
     organizations: string[];
+    seat_price_usd?: number;
+    counts_toward_org_acr?: boolean;
+    governance_channel?: string;
     entitlement: number;
     credits_used: number;
     used_pct: number;
     selected: boolean;
+    checked?: boolean;
   }>;
-  personal_seat_quota?: {
-    login: string;
-    copilot_plan: string;
-    access_type_sku: string;
-    organizations: string[];
-    token_based_billing: boolean;
-    quota_reset_date: string;
-    entitlement: number;
-    credits_used: number;
-    remaining: number;
-    used_pct: number;
-    remaining_pct: number;
-    unlimited_chat?: boolean;
-    overage_count: number;
-    overage_permitted: boolean;
-    is_internal_mega_pool: boolean;
-  } | null;
-  local_client_usage?: {
-    available: boolean;
-    cycle_label: string;
-    totals: {
-      calls?: number;
-      uncached_input_tokens?: number;
-      cache_read_tokens?: number;
-      cache_write_tokens?: number;
-      output_tokens?: number;
-      total_tokens?: number;
-      ai_credits?: number;
-      classic_pru?: number;
-      equivalent_foundry_usd?: number;
-    };
-    by_model: Array<{
-      model: string;
-      reasoning_effort: string;
-      calls: number;
-      uncached_input_tokens: number;
-      cache_read_tokens: number;
-      cache_write_tokens: number;
-      output_tokens: number;
-      cache_hit_pct: number;
-      ai_credits: number;
-      classic_pru: number;
-      avg_ttft_ms: number;
-      equivalent_foundry_usd: number;
-    }>;
-  };
-  commercial_shadow_eval?: {
-    observed_ai_credits: number;
-    observed_classic_pru: number;
-    internal_actual_overage_usd: number;
-    external_enterprise_1seat_usd: number;
-    external_enterprise_overage_usd: number;
-    external_business_1seat_usd: number;
-    self_hosted_foundry_cached_usd: number;
-    verdict: string;
-  };
+  account_views?: Record<string, GitHubCopilotAccountView>;
+  checked_aggregate?: GitHubCopilotAccountView;
+  tier_governance_guide?: Array<{
+    tier: string;
+    seat_price: string;
+    included_quota: string;
+    acr_impact: string;
+  }>;
+  personal_seat_quota?: GitHubCopilotQuotaSnapshot | null;
+  local_client_usage?: GitHubCopilotLocalUsage;
+  commercial_shadow_eval?: GitHubCopilotShadowEval;
   api_status_note?: string;
   boundary_explanation: string;
   plan_tier: "business" | "enterprise";
@@ -706,6 +740,8 @@ export interface GitHubCopilotSummary {
   config: {
     enabled?: boolean;
     preferred_gh_user?: string;
+    selected_gh_accounts?: string[];
+    gh_accounts_configured?: boolean;
     org_or_enterprise?: string;
     scope_type?: "org" | "enterprise";
     auth_mode?: "gh_cli" | "pat_token";

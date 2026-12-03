@@ -3047,7 +3047,7 @@ def test_v531_newapi_mode_single_anti_false_200_and_zero_click_503_self_heal(
     nid = gw_na["node_id"]
 
     state: dict[str, object] = {
-        "saved_channel": None,
+        "saved_channels": {},
         "fix_called": False,
         "post_payloads": [],
         "chat_calls": 0,
@@ -3074,10 +3074,20 @@ def test_v531_newapi_mode_single_anti_false_200_and_zero_click_503_self_heal(
 
         def get(self, url: str, **kwargs: object) -> _FakeNewApiResp:
             if "/api/channel/" in url:
-                saved = state["saved_channel"]
-                if isinstance(saved, dict):
-                    return _FakeNewApiResp(200, {"success": True, "data": {"items": [{"id": 1, **saved}]}})
-                return _FakeNewApiResp(200, {"success": True, "data": {"items": []}})
+                saved_map = state["saved_channels"]
+                assert isinstance(saved_map, dict)
+                items = [{"id": idx + 1, **ch_v} for idx, ch_v in enumerate(saved_map.values())]
+                return _FakeNewApiResp(200, {"success": True, "data": {"items": items}})
+            return _FakeNewApiResp(200, {"success": True})
+
+        def delete(self, url: str, **kwargs: object) -> _FakeNewApiResp:
+            return _FakeNewApiResp(200, {"success": True})
+
+        def put(self, url: str, headers: dict[str, str] | None = None, json: dict | None = None, **kwargs: object) -> _FakeNewApiResp:  # noqa: A002
+            if isinstance(json, dict) and json.get("name"):
+                saved_map = state["saved_channels"]
+                assert isinstance(saved_map, dict)
+                saved_map[str(json["name"])] = json
             return _FakeNewApiResp(200, {"success": True})
 
         def post(self, url: str, headers: dict[str, str] | None = None, json: dict | None = None, **kwargs: object) -> _FakeNewApiResp:  # noqa: A002
@@ -3091,14 +3101,17 @@ def test_v531_newapi_mode_single_anti_false_200_and_zero_click_503_self_heal(
                     return _FakeNewApiResp(200, {"success": False, "message": "Unsupported add mode"})
                 ch = json["channel"]
                 assert ch.get("group") == "default"
-                state["saved_channel"] = ch
-                return _FakeNewApiResp(200, {"success": True, "data": {"id": 1}})
+                saved_map = state["saved_channels"]
+                assert isinstance(saved_map, dict)
+                saved_map[str(ch["name"])] = ch
+                return _FakeNewApiResp(200, {"success": True, "data": {"id": len(saved_map)}})
             if url.endswith("/api/channel/fix"):
                 state["fix_called"] = True
                 return _FakeNewApiResp(200, {"success": True, "data": {"success": 6, "fails": 0}})
             if url.endswith("/v1/chat/completions"):
                 state["chat_calls"] = int(state["chat_calls"]) + 1  # type: ignore[arg-type]
-                if not isinstance(state["saved_channel"], dict):
+                saved_map = state["saved_channels"]
+                if not isinstance(saved_map, dict) or len(saved_map) == 0:
                     return _FakeNewApiResp(
                         503,
                         {
@@ -3121,7 +3134,7 @@ def test_v531_newapi_mode_single_anti_false_200_and_zero_click_503_self_heal(
     assert tr["ok"] is True
     assert tr["status_code"] == 200
     assert "OK from healed NewAPI" in tr["reply_preview"]
-    assert isinstance(state["saved_channel"], dict)
+    assert isinstance(state["saved_channels"], dict) and len(state["saved_channels"]) >= 1
     assert state["fix_called"] is True
     assert int(state["chat_calls"]) == 2  # type: ignore[arg-type]
 
@@ -3137,6 +3150,222 @@ def test_v531_newapi_mode_single_anti_false_200_and_zero_click_503_self_heal(
     sync_fail = client.post(f"/api/v1/gateways/{nid}/sync-channels").json()
     assert sync_fail["pushed_models"] == 0
     assert str(sync_fail["status"]).startswith("failed:")
+
+
+def test_v540_multi_resource_gateways_pinned_proxy_and_copilot_multi_account_scoping(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+    from foundry_guard.github_copilot_governance import GitHubCopilotGovernanceEngine
+
+    # 1. Default gateway bootstrap (empty upstream_resource_name) MUST auto-aggregate ALL Foundry resources, never lock onto resources[0]!
+    res_list = client.get("/api/v1/foundry/inventory").json()["resources"]
+    assert len(res_list) >= 2
+    r0_name = res_list[0]["name"]
+    r1_name = res_list[1]["name"]
+
+    prev = client.post(
+        "/api/v1/gateways/preview",
+        json={"target_type": "local", "engine": "litellm", "port": 59701, "upstream_mode": "fg_bridge"},
+    ).json()
+    assert f"/res/{r0_name}/v1" in prev["litellm_config_yaml"]
+    assert f"/res/{r1_name}/v1" in prev["litellm_config_yaml"]
+
+    gw_boot = client.post(
+        "/api/v1/gateways/bootstrap",
+        json={"target_type": "local", "engine": "newapi", "port": 59702, "dry_run": True},
+    ).json()
+    nid = gw_boot["node_id"]
+
+    gw_items = client.get("/api/v1/gateways").json()["items"]
+    gw_item = next(x for x in gw_items if x["id"] == nid)
+    assert gw_item["is_auto_all_resources"] is True
+    assert gw_item["upstream_resources"] == []
+
+    # 2. Hot-switch gateway to single resource, then multi-resource subset, then back to Auto-Aggregate
+    sw_one = client.patch(
+        f"/api/v1/gateways/{nid}/upstream-resources",
+        json={"upstream_resource_names": [r1_name]},
+    )
+    assert sw_one.status_code == 200
+    assert sw_one.json()["is_auto_all_resources"] is False
+    assert sw_one.json()["upstream_resources"] == [r1_name]
+
+    sw_two = client.patch(
+        f"/api/v1/gateways/{nid}/upstream-resources",
+        json={"upstream_resource_names": [r0_name, r1_name]},
+    )
+    assert sw_two.status_code == 200
+    assert sw_two.json()["upstream_resources"] == [r0_name, r1_name]
+
+    # Rotating bridge keys on a 2-resource gateway MUST preserve ["r0", "r1"] array ACL (never ["r0,r1"])!
+    rot_two = client.post(
+        f"/api/v1/gateways/{nid}/rotate-keys",
+        json={"rotate_bridge_key": True, "rotate_client_key": False, "rotate_admin_key": False, "grace_hours": 0},
+    )
+    assert rot_two.status_code == 200
+
+    # Invalid / unknown resource name MUST fail closed with HTTP 400 instead of widening to Auto-Aggregate ["*"]!
+    sw_bad = client.patch(
+        f"/api/v1/gateways/{nid}/upstream-resources",
+        json={"upstream_resource_names": ["nonexistent-foundry-res-xyz"]},
+    )
+    assert sw_bad.status_code == 400
+
+    sw_all = client.patch(
+        f"/api/v1/gateways/{nid}/upstream-resources",
+        json={"upstream_resource_names": []},
+    )
+    assert sw_all.status_code == 200
+    assert sw_all.json()["is_auto_all_resources"] is True
+
+    # 3. Resource-pinned proxy `/res/{resource_name}/v1/*` enforces resource ACLs and routes strictly to the pinned resource
+    p_scoped = client.post(
+        "/api/v1/principals",
+        json={
+            "email": "pinned-tester@contoso.com",
+            "display_name": "Pinned Tester",
+            "team": "Platform",
+            "role": "developer",
+            "allowed_resources": [r0_name],
+            "allowed_models": ["*"],
+        },
+    ).json()
+    vk_scoped = p_scoped["virtual_key"]
+
+    # Allowed resource -> 200 OK
+    m_ok = client.get(f"/res/{r0_name}/v1/models", headers={"Authorization": f"Bearer {vk_scoped}"})
+    assert m_ok.status_code == 200
+    c_ok = client.post(
+        f"/res/{r0_name}/v1/chat/completions",
+        headers={"Authorization": f"Bearer {vk_scoped}"},
+        json={"model": m_ok.json()["data"][0]["id"], "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert c_ok.status_code == 200
+    assert c_ok.headers.get("X-Foundry-Resource") == r0_name
+
+    # Disallowed resource -> 403 Blocked by ACL!
+    c_denied = client.post(
+        f"/res/{r1_name}/v1/chat/completions",
+        headers={"Authorization": f"Bearer {vk_scoped}"},
+        json={"model": "gpt-5.4", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert c_denied.status_code == 403
+
+    # Pinned URL `/res/{r0}/v1/*` MUST reject model-prefix cross-resource override (`r1/gpt-5.4`) with 403!
+    c_override_attempt = client.post(
+        f"/res/{r0_name}/v1/chat/completions",
+        headers={"Authorization": f"Bearer {vk_scoped}"},
+        json={"model": f"{r1_name}/gpt-5.4", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert c_override_attempt.status_code == 403
+    assert c_override_attempt.json()["error"]["code"] == "pinned_resource_mismatch"
+
+    # 4. Multi-Account GitHub Copilot Governance: Free vs Enterprise separation + checkbox scoping
+    fake_store = tmp_path / "session-store.db"
+    sconn = sqlite3.connect(str(fake_store))
+    sconn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, repository TEXT)")
+    sconn.execute(
+        """
+        CREATE TABLE assistant_usage_events (
+            id TEXT PRIMARY KEY,
+            session_id TEXT,
+            model TEXT,
+            copilot_usage_model TEXT,
+            reasoning_effort TEXT,
+            input_tokens INTEGER,
+            cache_read_tokens INTEGER,
+            cache_write_tokens INTEGER,
+            output_tokens INTEGER,
+            reasoning_tokens INTEGER,
+            request_multiplier REAL,
+            total_nano_aiu INTEGER,
+            time_to_first_token_ms REAL,
+            created_at TEXT
+        )
+        """
+    )
+    sconn.execute("INSERT INTO sessions VALUES ('s1', 'wanggaoxiong/foundry-guard')")
+    sconn.execute(
+        "INSERT INTO assistant_usage_events VALUES ('e1', 's1', 'gpt-6.2-sol', 'gpt-6.2-sol', 'high', 50000, 40000, 2000, 1200, 300, 2.0, 25000000000, 240.0, '2099-01-02T10:00:00Z')"
+    )
+    sconn.commit()
+    sconn.close()
+
+    from foundry_guard.database import Database
+
+    monkeypatch.setenv("FG_AZURE_MODE", "live")
+    gov_db = Database(str(tmp_path / "gov-v54.db"))
+    gov = GitHubCopilotGovernanceEngine(gov_db, None, session_store_path=fake_store)
+    monkeypatch.setattr(gov, "_discover_gh_keyring_logins", lambda: ["wanggaoxiong", "gaoxiongwang_microsoft"])
+    monkeypatch.setattr(gov, "_get_gh_token_for_user", lambda u="": f"tok-{u}")
+
+    def _fake_probe(token: str, cache_key: str, force: bool = False) -> dict:
+        if "gaoxiongwang_microsoft" in token:
+            return {
+                "login": "gaoxiongwang_microsoft",
+                "copilot_plan": "enterprise",
+                "organizations": ["microsoftcopilot"],
+                "seat_price_usd": 39.0,
+                "counts_toward_org_acr": True,
+                "governance_channel": "组织席位 (microsoftcopilot) · 计入企业账单/ACR",
+                "token_based_billing": True,
+                "quota_reset_date": "2026-12-31",
+                "entitlement": 1000000,
+                "credits_used": 33238,
+                "remaining": 966762,
+                "used_pct": 3.3,
+                "remaining_pct": 96.7,
+                "unlimited_chat": True,
+                "overage_count": 0,
+                "overage_permitted": True,
+                "is_internal_mega_pool": True,
+            }
+        return {
+            "login": "wanggaoxiong",
+            "copilot_plan": "free",
+            "organizations": [],
+            "seat_price_usd": 0.0,
+            "counts_toward_org_acr": False,
+            "governance_channel": "个人免费席位 · 不计入企业 Azure ACR",
+            "token_based_billing": False,
+            "quota_reset_date": "",
+            "entitlement": 0,
+            "credits_used": 0,
+            "remaining": 0,
+            "used_pct": 0.0,
+            "remaining_pct": 0.0,
+            "unlimited_chat": False,
+            "overage_count": 0,
+            "overage_permitted": False,
+            "is_internal_mega_pool": False,
+        }
+
+    monkeypatch.setattr(gov, "_probe_copilot_user_quota", _fake_probe)
+    summary = gov.get_summary(workspace_mode="azure_live")
+
+    # Default checked scope includes Enterprise ($39) and excludes zero-ACR Free ($0)
+    assert summary["checked_logins"] == ["gaoxiongwang_microsoft"]
+    assert summary["base_seat_commitment_usd"] == 39.0
+    assert summary["account_views"]["gaoxiongwang_microsoft"]["local_client_usage"]["totals"]["calls"] == 1
+    # Zero-usage Free account MUST NOT falsely claim Enterprise token-billed turns or a $39 seat charge!
+    assert summary["account_views"]["wanggaoxiong"]["local_client_usage"]["totals"]["calls"] == 0
+    assert summary["account_views"]["wanggaoxiong"]["commercial_shadow_eval"]["external_enterprise_1seat_usd"] == 0.0
+
+    # Checking ONLY the Free account dynamically drops checked_aggregate to $0.00!
+    from foundry_guard.schemas import GitHubCopilotConfigUpdate
+
+    gov.update_config(
+        GitHubCopilotConfigUpdate(
+            selected_gh_accounts=["wanggaoxiong"],
+            gh_accounts_configured=True,
+        )
+    )
+    summary_free_only = gov.get_summary(workspace_mode="azure_live")
+    assert summary_free_only["checked_logins"] == ["wanggaoxiong"]
+    assert summary_free_only["base_seat_commitment_usd"] == 0.0
+    assert summary_free_only["checked_aggregate"]["quota"]["credits_used"] == 0
+
 
 
 

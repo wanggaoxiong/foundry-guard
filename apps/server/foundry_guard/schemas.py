@@ -172,9 +172,15 @@ class GatewayBootstrapRequest(BaseModel):
     wire_foundry_channels: bool = True
     upstream_mode: Literal["fg_bridge", "azure_direct"] = "fg_bridge"
     upstream_resource_name: str = ""
+    upstream_resource_names: list[str] = Field(default_factory=list)
     fg_bridge_url: str = "http://127.0.0.1:8787/v1"
     image_registry: str = Field(default="", pattern=r"^[A-Za-z0-9._:/-]*$")
     async_provision: bool = False
+
+
+class GatewayUpstreamResourcesUpdateRequest(BaseModel):
+    upstream_resource_names: list[str] = Field(default_factory=list)
+    upstream_mode: Literal["fg_bridge", "azure_direct"] | None = None
 
 
 class GatewayTestInferenceRequest(BaseModel):
@@ -339,6 +345,8 @@ class TelemetryBusinessEventRequest(BaseModel):
 class GitHubCopilotConfigUpdate(BaseModel):
     enabled: bool = False
     preferred_gh_user: str = ""
+    selected_gh_accounts: list[str] = Field(default_factory=list)
+    gh_accounts_configured: bool = False
     org_or_enterprise: str = ""
     scope_type: Literal["org", "enterprise"] = "org"
     auth_mode: Literal["gh_cli", "pat_token"] = "gh_cli"

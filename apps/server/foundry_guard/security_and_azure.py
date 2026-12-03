@@ -27,6 +27,7 @@ from .schemas import (
     GatewayBootstrapRequest,
     GatewayRotateKeysRequest,
     GatewayTestInferenceRequest,
+    GatewayUpstreamResourcesUpdateRequest,
     KeyHygieneApproveRequest,
     PrincipalCreateRequest,
     ResourceAuthMigrationRequest,
@@ -2813,6 +2814,25 @@ class AzureFoundryControlEngine:
             return f"{parsed.scheme or 'http'}://host.docker.internal:{p_num}{parsed.path or '/v1'}"
         return clean
 
+    @staticmethod
+    def parse_gateway_selected_resources(upstream_resources_json: str = "", upstream_resource_name: str = "") -> list[str]:
+        """Returns explicit selected resource names; empty list [] means Auto-Aggregate ALL checked-subscription Foundry resources."""
+        parsed: list[str] = []
+        if upstream_resources_json:
+            try:
+                raw_list = json.loads(upstream_resources_json)
+                if isinstance(raw_list, list):
+                    parsed = [str(x).strip() for x in raw_list if str(x).strip() and str(x).strip() != "*"]
+            except Exception:
+                parsed = []
+        if not parsed and upstream_resource_name.strip() and upstream_resource_name.strip() != "*":
+            parsed = [
+                part.strip()
+                for part in upstream_resource_name.split(",")
+                if part.strip() and part.strip() != "*"
+            ]
+        return list(dict.fromkeys(parsed))
+
     def preview_gateway_manifests(self, req: GatewayBootstrapRequest) -> dict[str, Any]:
         """Pure Read-Only WYSIWYG Previewer: generates real LiteLLM YAML, Docker Compose, and NewAPI channel payloads with ZERO DB writes."""
         port = req.port or (4000 if req.engine == "litellm" else 3000)
@@ -2820,18 +2840,35 @@ class AzureFoundryControlEngine:
         cb_clean = validate_safe_outbound_url(req.callback_base_url, "回调地址") if req.callback_base_url.strip() else ""
         cb_url = f"{cb_clean.rstrip('/')}/api/v1/telemetry/litellm-webhook" if cb_clean else ""
 
+        allowed_subs = self.db.get_effective_allowed_subscription_ids()
         with self.db.connect() as conn:
-            resources = {r["name"]: dict(r) for r in conn.execute("SELECT * FROM foundry_resources").fetchall()}
-            deployments = [dict(r) for r in conn.execute("SELECT * FROM foundry_deployments ORDER BY capacity_tpm_k DESC").fetchall()]
+            resources = {
+                r["name"]: dict(r)
+                for r in conn.execute("SELECT * FROM foundry_resources").fetchall()
+                if allowed_subs is None or r["subscription_id"] in allowed_subs
+            }
+            deployments = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM foundry_deployments ORDER BY capacity_tpm_k DESC").fetchall()
+                if r["resource_name"] in resources
+            ]
 
-        if req.upstream_resource_name and req.upstream_resource_name in resources:
-            scoped_deps = [d for d in deployments if d["resource_name"] == req.upstream_resource_name] or deployments
+        explicit_selected = self.parse_gateway_selected_resources(
+            json.dumps(req.upstream_resource_names),
+            req.upstream_resource_name,
+        )
+        if explicit_selected:
+            invalid_prev = [r for r in explicit_selected if r not in resources]
+            if invalid_prev:
+                raise ValueError(f"Unknown or unpermitted Foundry resource(s): {', '.join(invalid_prev)}")
+            scoped_deps = [d for d in deployments if d["resource_name"] in explicit_selected]
         else:
             scoped_deps = deployments
 
         model_names = list(dict.fromkeys(d["deployment_name"] for d in scoped_deps)) or ["gpt-5.4"]
+        active_res_names = list(dict.fromkeys(d["resource_name"] for d in scoped_deps if d.get("resource_name")))
         primary_res = (
-            resources.get(req.upstream_resource_name)
+            (resources.get(explicit_selected[0]) if explicit_selected else None)
             or (resources.get(scoped_deps[0]["resource_name"]) if scoped_deps else None)
             or {"name": "foundry-managed", "region": "eastus", "endpoint": "https://foundry-managed.cognitiveservices.azure.com", "disable_local_auth": 1}
         )
@@ -2841,38 +2878,53 @@ class AzureFoundryControlEngine:
         elif raw_bg and any(ch in raw_bg for ch in ("\r", "\n", '"', "'", " ")):
             raise ValueError("Invalid characters in fg_bridge_url")
         bridge_url = self._resolve_effective_bridge_url(req.target_type, raw_bg)
+        bridge_root = bridge_url.removesuffix("/v1")
+        multi_res = len(active_res_names) > 1
 
         litellm_models_yaml_lines = ["model_list:"]
-        for d_name in model_names:
-            dep_obj = next((x for x in scoped_deps if x["deployment_name"] == d_name), None)
-            r_obj = resources.get(dep_obj["resource_name"], primary_res) if dep_obj else primary_res
-            if req.upstream_mode == "fg_bridge":
-                litellm_models_yaml_lines.extend(
-                    [
-                        f"  - model_name: {d_name}",
-                        "    litellm_params:",
-                        f"      model: openai/{d_name}",
-                        f"      api_base: {bridge_url}",
-                        "      api_key: os.environ/FG_BRIDGE_VIRTUAL_KEY",
-                    ]
-                )
-            else:
-                ep = str(r_obj.get("endpoint") or "").rstrip("/")
-                auth_line = (
-                    "      azure_ad_token: os.environ/AZURE_AD_TOKEN"
-                    if int(r_obj.get("disable_local_auth") or 0)
-                    else "      api_key: os.environ/AZURE_API_KEY"
-                )
-                litellm_models_yaml_lines.extend(
-                    [
-                        f"  - model_name: {d_name}",
-                        "    litellm_params:",
-                        f"      model: azure/{d_name}",
-                        f"      api_base: {ep}",
-                        auth_line,
-                        '      api_version: "2025-04-01-preview"',
-                    ]
-                )
+        if scoped_deps:
+            for dep_obj in scoped_deps:
+                d_name = dep_obj["deployment_name"]
+                r_name = dep_obj["resource_name"]
+                r_obj = resources.get(r_name, primary_res)
+                if req.upstream_mode == "fg_bridge":
+                    pinned_u = f"{bridge_root}/res/{r_name}/v1" if (multi_res or explicit_selected) else bridge_url
+                    litellm_models_yaml_lines.extend(
+                        [
+                            f"  - model_name: {d_name}",
+                            "    litellm_params:",
+                            f"      model: openai/{d_name}",
+                            f"      api_base: {pinned_u}",
+                            "      api_key: os.environ/FG_BRIDGE_VIRTUAL_KEY",
+                        ]
+                    )
+                else:
+                    ep = str(r_obj.get("endpoint") or "").rstrip("/")
+                    auth_line = (
+                        "      azure_ad_token: os.environ/AZURE_AD_TOKEN"
+                        if int(r_obj.get("disable_local_auth") or 0)
+                        else "      api_key: os.environ/AZURE_API_KEY"
+                    )
+                    litellm_models_yaml_lines.extend(
+                        [
+                            f"  - model_name: {d_name}",
+                            "    litellm_params:",
+                            f"      model: azure/{d_name}",
+                            f"      api_base: {ep}",
+                            auth_line,
+                            '      api_version: "2025-04-01-preview"',
+                        ]
+                    )
+        else:
+            litellm_models_yaml_lines.extend(
+                [
+                    "  - model_name: gpt-5.4",
+                    "    litellm_params:",
+                    "      model: openai/gpt-5.4",
+                    f"      api_base: {bridge_url}",
+                    "      api_key: os.environ/FG_BRIDGE_VIRTUAL_KEY",
+                ]
+            )
 
         cb_block = '  success_callback: ["webhook"]\n  failure_callback: ["webhook"]\n' if cb_url else ""
         litellm_yaml = (
@@ -2882,34 +2934,45 @@ class AzureFoundryControlEngine:
             + "\ngeneral_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n  store_model_in_db: true\n"
         )
 
-        newapi_channel_payload = (
-            {
-                "mode": "single",
-                "channel": {
-                    "name": "foundry-guard-entra-bridge",
-                    "type": 1,
-                    "group": "default",
-                    "status": 1,
-                    "base_url": bridge_url.removesuffix("/v1"),
-                    "key": "fg-vk-bridge-•••••••• (签发时自动注入)",
-                    "models": ",".join(model_names),
-                },
-                "note": "Entra 免密长效桥接：由 Foundry Guard 后台每 36m 自动续期多账号 Azure STS Token，彻底消除 60m 断流",
-            }
-            if req.upstream_mode == "fg_bridge"
-            else {
-                "mode": "single",
-                "channel": {
-                    "name": f"azure-foundry-{primary_res['name']}",
-                    "type": 3,
-                    "group": "default",
-                    "status": 1,
-                    "base_url": str(primary_res.get("endpoint") or "").rstrip("/"),
-                    "key": "<AZURE_KEY_VAULT_SECRET>",
-                    "models": ",".join(model_names),
-                    "other": "2025-04-01-preview",
-                },
-            }
+        newapi_channels_preview = []
+        for r_nm in (active_res_names or [primary_res["name"]]):
+            r_models = list(dict.fromkeys(d["deployment_name"] for d in scoped_deps if d["resource_name"] == r_nm)) or model_names
+            r_meta = resources.get(r_nm, primary_res)
+            if req.upstream_mode == "fg_bridge":
+                newapi_channels_preview.append(
+                    {
+                        "mode": "single",
+                        "channel": {
+                            "name": f"foundry-guard-bridge-{r_nm}" if multi_res or explicit_selected else "foundry-guard-entra-bridge",
+                            "type": 1,
+                            "group": "default",
+                            "status": 1,
+                            "base_url": f"{bridge_root}/res/{r_nm}" if (multi_res or explicit_selected) else bridge_root,
+                            "key": "fg-vk-bridge-•••••••• (签发时自动注入)",
+                            "models": ",".join(r_models),
+                        },
+                    }
+                )
+            else:
+                newapi_channels_preview.append(
+                    {
+                        "mode": "single",
+                        "channel": {
+                            "name": f"azure-foundry-{r_nm}",
+                            "type": 3,
+                            "group": "default",
+                            "status": 1,
+                            "base_url": str(r_meta.get("endpoint") or "").rstrip("/"),
+                            "key": "<AZURE_KEY_VAULT_SECRET>",
+                            "models": ",".join(r_models),
+                            "other": "2025-04-01-preview",
+                        },
+                    }
+                )
+        newapi_channel_payload: dict[str, Any] = (
+            newapi_channels_preview[0]
+            if len(newapi_channels_preview) == 1
+            else {"multi_resource_channels": newapi_channels_preview}
         )
 
         svc_img = f"{prefix}ghcr.io/berriai/litellm:main-v1.63.11-stable" if req.engine == "litellm" else f"{prefix}calciumion/new-api:v0.11.4"
@@ -3044,7 +3107,8 @@ class AzureFoundryControlEngine:
         return val
 
     def sync_channels_to_gateway(self, node_id: str, bridge_vk_override: str = "") -> dict[str, Any]:
-        """Idempotently upserts discovered Foundry deployments into a live LiteLLM or NewAPI node (multi-account aware)."""
+        """Idempotently upserts discovered Foundry deployments into a live LiteLLM or NewAPI node (multi-account & multi-resource aware)."""
+        allowed_subs = self.db.get_effective_allowed_subscription_ids()
         with self.db.connect() as conn:
             node_row = conn.execute(
                 """
@@ -3058,20 +3122,34 @@ class AzureFoundryControlEngine:
             if not node_row:
                 raise KeyError(f"Gateway node {node_id} not found")
             node = dict(node_row)
-            resources = {r["name"]: dict(r) for r in conn.execute("SELECT * FROM foundry_resources").fetchall()}
-            deployments = [dict(r) for r in conn.execute("SELECT * FROM foundry_deployments").fetchall()]
+            resources = {
+                r["name"]: dict(r)
+                for r in conn.execute("SELECT * FROM foundry_resources").fetchall()
+                if allowed_subs is None or r["subscription_id"] in allowed_subs
+            }
+            deployments = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM foundry_deployments ORDER BY capacity_tpm_k DESC, deployment_name ASC").fetchall()
+                if r["resource_name"] in resources
+            ]
 
         admin_key = self.db.decrypt_secret(str(node.get("admin_key") or ""))
         endpoint = str(node["endpoint"]).rstrip("/")
         up_mode = str(node.get("upstream_mode") or "fg_bridge")
-        up_res_name = str(node.get("upstream_resource_name") or "")
-        scoped_deps = [d for d in deployments if not up_res_name or d["resource_name"] == up_res_name] or deployments
+        selected_res = self.parse_gateway_selected_resources(
+            str(node.get("upstream_resources_json") or ""),
+            str(node.get("upstream_resource_name") or ""),
+        )
+        scoped_deps = [d for d in deployments if d["resource_name"] in selected_res] if selected_res else deployments
         model_names = list(dict.fromkeys(d["deployment_name"] for d in scoped_deps)) or ["gpt-5.4"]
+        active_res_names = list(dict.fromkeys(d["resource_name"] for d in scoped_deps if d.get("resource_name")))
+        multi_res = len(active_res_names) > 1
 
         pushed = 0
+        pushed_routes = 0
         delivery_status = "skipped_no_admin_key"
         if admin_key:
-            allowed_res_scope = [up_res_name] if up_res_name else ["*"]
+            allowed_res_scope = selected_res if selected_res else ["*"]
             bridge_vk = bridge_vk_override or (
                 self.db.ensure_service_bridge_principal(
                     alias_tag=node_id[:18],
@@ -3081,31 +3159,53 @@ class AzureFoundryControlEngine:
                 if up_mode == "fg_bridge"
                 else ""
             )
+            if bridge_vk and node.get("target_type") == "local":
+                state_base_sync = (
+                    Path(self.db.db_path).resolve().parent
+                    if self.db.db_path != ":memory:"
+                    else (Path.cwd() / ".foundry-guard-data")
+                )
+                local_dir_sync = state_base_sync / f"gateway-{node['engine']}-{node['port']}"
+                if local_dir_sync.is_dir():
+                    self._upsert_env_kv(
+                        local_dir_sync / "gateway-credentials.env",
+                        {"FG_BRIDGE_VIRTUAL_KEY": bridge_vk, "AZURE_API_KEY": bridge_vk},
+                    )
             stored_bridge = str(node.get("fg_bridge_url") or "")
             bridge_base = self._resolve_effective_bridge_url(str(node.get("target_type") or "local"), stored_bridge)
+            bridge_root = bridge_base.removesuffix("/v1")
             auth_headers = {"Authorization": f"Bearer {admin_key}", "Content-Type": "application/json"}
 
             try:
                 with build_resilient_http_client() as http:
                     if node["engine"] == "litellm":
-                        # 1. Inspect existing LiteLLM DB models so 36m refreshes remove stale entries instead of duplicating!
-                        existing_ids_by_name: dict[str, list[str]] = {}
+                        # 1. Inspect existing LiteLLM DB models and clean all managed entries before re-registering current multi-resource pool
+                        all_existing_ids: list[str] = []
                         try:
                             info_r = http.get(f"{endpoint}/model/info", headers=auth_headers)
                             if info_r.status_code == 200:
                                 for m_item in info_r.json().get("data") or []:
-                                    m_nm = str(m_item.get("model_name") or "")
                                     m_id = str((m_item.get("model_info") or {}).get("id") or "")
-                                    if m_nm and m_id:
-                                        existing_ids_by_name.setdefault(m_nm, []).append(m_id)
+                                    if m_id:
+                                        all_existing_ids.append(m_id)
                         except Exception:
                             pass
 
-                        for d_name in model_names:
-                            dep_obj = next((x for x in scoped_deps if x["deployment_name"] == d_name), None)
-                            r_obj = resources.get(dep_obj["resource_name"]) if dep_obj else None
+                        for old_id in all_existing_ids:
+                            try:
+                                http.post(f"{endpoint}/model/delete", headers=auth_headers, json={"id": old_id})
+                            except Exception:
+                                pass
+
+                        registered_names: set[str] = set()
+                        target_entries = scoped_deps if scoped_deps else [{"deployment_name": "gpt-5.4", "resource_name": ""}]
+                        for dep_obj in target_entries:
+                            d_name = str(dep_obj["deployment_name"])
+                            r_name = str(dep_obj.get("resource_name") or "")
+                            r_obj = resources.get(r_name) if r_name else None
                             if up_mode == "fg_bridge":
-                                l_params: dict[str, Any] = {"model": f"openai/{d_name}", "api_base": bridge_base, "api_key": bridge_vk}
+                                pinned_api_base = f"{bridge_root}/res/{r_name}/v1" if (r_name and (multi_res or selected_res)) else bridge_base
+                                l_params: dict[str, Any] = {"model": f"openai/{d_name}", "api_base": pinned_api_base, "api_key": bridge_vk}
                             else:
                                 ep = str((r_obj or {}).get("endpoint") or "https://foundry.cognitiveservices.azure.com").rstrip("/")
                                 l_params = {
@@ -3121,50 +3221,76 @@ class AzureFoundryControlEngine:
                                     if rk:
                                         l_params["api_key"] = rk
 
-                            for old_id in existing_ids_by_name.get(d_name, []):
-                                try:
-                                    http.post(f"{endpoint}/model/delete", headers=auth_headers, json={"id": old_id})
-                                except Exception:
-                                    pass
-
                             resp = http.post(
                                 f"{endpoint}/model/new",
                                 headers=auth_headers,
                                 json={"model_name": d_name, "litellm_params": l_params},
                             )
                             if resp.status_code < 300:
-                                pushed += 1
-                        delivery_status = f"pushed_{pushed}_models"
+                                pushed_routes += 1
+                                registered_names.add(d_name)
+                        pushed = len(registered_names)
+                        delivery_status = f"pushed_{pushed}_models_{pushed_routes}_routes"
                     else:
                         newapi_headers = {**auth_headers, "New-Api-User": "1"}
-                        if up_mode == "fg_bridge":
-                            ch_name = f"foundry-guard-bridge-{up_res_name}" if up_res_name else "foundry-guard-entra-bridge"
-                            ch_body: dict[str, Any] = {
-                                "name": ch_name,
-                                "type": 1,
-                                "key": bridge_vk,
-                                "base_url": bridge_base.removesuffix("/v1"),
-                                "models": ",".join(model_names),
-                                "group": "default",
-                                "groups": ["default"],
-                                "status": 1,
-                                "weight": 10,
-                            }
+                        channel_specs: list[dict[str, Any]] = []
+                        if active_res_names:
+                            for r_nm in active_res_names:
+                                r_deps = [d for d in scoped_deps if d["resource_name"] == r_nm]
+                                r_models = list(dict.fromkeys(str(d["deployment_name"]) for d in r_deps))
+                                if not r_models:
+                                    continue
+                                r_tpm = sum(int(d.get("capacity_tpm_k") or 0) for d in r_deps)
+                                r_weight = max(10, min(100, r_tpm // 20)) if r_tpm > 0 else 10
+                                r_meta = resources.get(r_nm, {})
+                                if up_mode == "fg_bridge":
+                                    c_nm = f"fg-bridge-{r_nm}" if (multi_res or selected_res) else "foundry-guard-entra-bridge"
+                                    b_url = f"{bridge_root}/res/{r_nm}" if (multi_res or selected_res) else bridge_root
+                                    channel_specs.append(
+                                        {
+                                            "name": c_nm,
+                                            "type": 1,
+                                            "key": bridge_vk,
+                                            "base_url": b_url,
+                                            "models": ",".join(r_models),
+                                            "model_list": r_models,
+                                            "group": "default",
+                                            "groups": ["default"],
+                                            "status": 1,
+                                            "weight": r_weight,
+                                        }
+                                    )
+                                else:
+                                    channel_specs.append(
+                                        {
+                                            "name": f"foundry-{r_nm}",
+                                            "type": 3,
+                                            "key": self._fetch_resource_static_key(r_meta) if r_meta else "",
+                                            "base_url": str(r_meta.get("endpoint") or "").rstrip("/"),
+                                            "models": ",".join(r_models),
+                                            "model_list": r_models,
+                                            "other": "2025-04-01-preview",
+                                            "group": "default",
+                                            "groups": ["default"],
+                                            "status": 1,
+                                            "weight": r_weight,
+                                        }
+                                    )
                         else:
-                            first_res = resources.get(up_res_name) or (next(iter(resources.values())) if resources else {})
-                            ch_name = f"foundry-{first_res.get('name', 'azure')}"
-                            ch_body = {
-                                "name": ch_name,
-                                "type": 3,
-                                "key": self._fetch_resource_static_key(first_res) if first_res else "",
-                                "base_url": str(first_res.get("endpoint") or "").rstrip("/"),
-                                "models": ",".join(model_names),
-                                "other": "2025-04-01-preview",
-                                "group": "default",
-                                "groups": ["default"],
-                                "status": 1,
-                                "weight": 10,
-                            }
+                            channel_specs.append(
+                                {
+                                    "name": "foundry-guard-entra-bridge",
+                                    "type": 1,
+                                    "key": bridge_vk,
+                                    "base_url": bridge_root,
+                                    "models": ",".join(model_names),
+                                    "model_list": model_names,
+                                    "group": "default",
+                                    "groups": ["default"],
+                                    "status": 1,
+                                    "weight": 10,
+                                }
+                            )
 
                         def _newapi_resp_ok(r_obj: httpx.Response) -> tuple[bool, str]:
                             if r_obj.status_code >= 300:
@@ -3179,8 +3305,13 @@ class AzureFoundryControlEngine:
                                 return False, str(jb.get("message") or "api_rejected")[:72]
                             return True, "ok"
 
+                        def _is_fg_managed_channel_name(nm: str) -> bool:
+                            return nm == "foundry-guard-entra-bridge" or nm.startswith(("fg-bridge-", "foundry-guard-bridge-", "foundry-"))
+
                         def _attempt_newapi_http_upsert() -> tuple[bool, str]:
-                            existing_ch_id: int | None = None
+                            existing_by_name: dict[str, int] = {}
+                            stale_ids: list[int] = []
+                            desired_names = {str(cs["name"]) for cs in channel_specs}
                             try:
                                 list_r = http.get(f"{endpoint}/api/channel/?p=0&page_size=100", headers=newapi_headers)
                                 ok_l, _ = _newapi_resp_ok(list_r)
@@ -3192,32 +3323,46 @@ class AzureFoundryControlEngine:
                                         else (ch_data if isinstance(ch_data, list) else [])
                                     )
                                     for ci in ch_items:
-                                        if isinstance(ci, dict) and ci.get("name") == ch_name and ci.get("id") is not None:
-                                            existing_ch_id = int(ci["id"])
-                                            break
+                                        if not isinstance(ci, dict) or ci.get("id") is None:
+                                            continue
+                                        c_nm = str(ci.get("name") or "")
+                                        c_id = int(ci["id"])
+                                        if c_nm in desired_names:
+                                            existing_by_name[c_nm] = c_id
+                                        elif _is_fg_managed_channel_name(c_nm):
+                                            stale_ids.append(c_id)
                             except Exception:
-                                existing_ch_id = None
+                                pass
 
-                            if existing_ch_id is not None:
-                                resp_w = http.put(f"{endpoint}/api/channel/", headers=newapi_headers, json={"id": existing_ch_id, **ch_body})
-                                ok_w, err_w = _newapi_resp_ok(resp_w)
-                            else:
-                                # NewAPI v0.10+/v0.11+ AddChannel requires {"mode": "single", "channel": {...}}!
-                                resp_w = http.post(
-                                    f"{endpoint}/api/channel/",
-                                    headers=newapi_headers,
-                                    json={"mode": "single", "channel": ch_body},
-                                )
-                                ok_w, err_w = _newapi_resp_ok(resp_w)
+                            for sid in stale_ids:
+                                try:
+                                    http.delete(f"{endpoint}/api/channel/{sid}", headers=newapi_headers)
+                                except Exception:
+                                    pass
+
+                            for spec in channel_specs:
+                                ch_body = {k: v for k, v in spec.items() if k != "model_list"}
+                                existing_ch_id = existing_by_name.get(str(spec["name"]))
+                                if existing_ch_id is not None:
+                                    resp_w = http.put(f"{endpoint}/api/channel/", headers=newapi_headers, json={"id": existing_ch_id, **ch_body})
+                                    ok_w, err_w = _newapi_resp_ok(resp_w)
+                                else:
+                                    # NewAPI v0.10+/v0.11+ AddChannel requires {"mode": "single", "channel": {...}}!
+                                    resp_w = http.post(
+                                        f"{endpoint}/api/channel/",
+                                        headers=newapi_headers,
+                                        json={"mode": "single", "channel": ch_body},
+                                    )
+                                    ok_w, err_w = _newapi_resp_ok(resp_w)
+                                    if not ok_w:
+                                        # Fallback for older One-API forks expecting flat channel object
+                                        resp_legacy = http.post(f"{endpoint}/api/channel/", headers=newapi_headers, json=ch_body)
+                                        ok_leg, _ = _newapi_resp_ok(resp_legacy)
+                                        if ok_leg:
+                                            ok_w, err_w = True, "ok"
+
                                 if not ok_w:
-                                    # Fallback for older One-API forks expecting flat channel object
-                                    resp_legacy = http.post(f"{endpoint}/api/channel/", headers=newapi_headers, json=ch_body)
-                                    ok_leg, _ = _newapi_resp_ok(resp_legacy)
-                                    if ok_leg:
-                                        ok_w, err_w = True, "ok"
-
-                            if not ok_w:
-                                return False, err_w
+                                    return False, err_w
 
                             # Rebuild abilities index & bump in-memory channel cache topic
                             try:
@@ -3225,7 +3370,7 @@ class AzureFoundryControlEngine:
                             except Exception:
                                 pass
 
-                            # Read-After-Write Verification when listing endpoint is readable
+                            # Read-After-Write Verification across all target channels
                             try:
                                 ver_r = http.get(f"{endpoint}/api/channel/?p=0&page_size=100", headers=newapi_headers)
                                 ok_v, _ = _newapi_resp_ok(ver_r)
@@ -3233,18 +3378,20 @@ class AzureFoundryControlEngine:
                                     vd = ver_r.json().get("data")
                                     v_items = vd.get("items", []) if isinstance(vd, dict) else (vd if isinstance(vd, list) else [])
                                     if v_items:
-                                        matched = next(
-                                            (x for x in v_items if isinstance(x, dict) and x.get("name") == ch_name),
-                                            None,
-                                        )
-                                        if matched is None:
-                                            return False, "read_after_write_missing_channel"
-                                        m_set = {m.strip() for m in str(matched.get("models") or "").split(",") if m.strip()}
-                                        if model_names and model_names[0] not in m_set:
-                                            return False, "read_after_write_missing_models"
+                                        for spec in channel_specs:
+                                            matched = next(
+                                                (x for x in v_items if isinstance(x, dict) and x.get("name") == spec["name"]),
+                                                None,
+                                            )
+                                            if matched is None:
+                                                return False, "read_after_write_missing_channel"
+                                            m_set = {m.strip() for m in str(matched.get("models") or "").split(",") if m.strip()}
+                                            sp_models = spec.get("model_list") or []
+                                            if sp_models and sp_models[0] not in m_set:
+                                                return False, "read_after_write_missing_models"
                             except Exception:
                                 pass
-                            return True, f"channel_upserted_{len(model_names)}_models"
+                            return True, f"channel_upserted_{len(channel_specs)}_res_{len(model_names)}_models"
 
                         ok_http, note_http = _attempt_newapi_http_upsert()
                         if not ok_http and node.get("target_type") == "local" and self.mode != "twin":
@@ -3289,45 +3436,67 @@ class AzureFoundryControlEngine:
 
                                 # Direct Postgres channels + abilities(group='default') fallback if /api/channel/ requires browser session cookie!
                                 if not ok_http:
-                                    safe_ch_name = re.sub(r"[^a-zA-Z0-9_.\-]", "", ch_name) or "foundry-guard-entra-bridge"
-                                    safe_key = re.sub(r"[^a-zA-Z0-9_.\-]", "", str(ch_body.get("key") or ""))
-                                    safe_burl = re.sub(r"[^a-zA-Z0-9_.:/\-]", "", str(ch_body.get("base_url") or ""))
-                                    clean_models = [re.sub(r"[^a-zA-Z0-9_.\-]", "", m) for m in model_names if re.sub(r"[^a-zA-Z0-9_.\-]", "", m)]
-                                    safe_models_csv = ",".join(clean_models)
-                                    ch_type_int = int(ch_body.get("type") or 1)
-                                    safe_other = re.sub(r"[^a-zA-Z0-9_.\-]", "", str(ch_body.get("other") or ""))
-                                    pg_ch_sql = (
-                                        f"DELETE FROM abilities WHERE channel_id IN (SELECT id FROM channels WHERE name = '{safe_ch_name}'); "
-                                        f"DELETE FROM channels WHERE name = '{safe_ch_name}'; "
-                                        f"INSERT INTO channels (type, key, status, name, weight, created_time, test_time, response_time, base_url, other, balance, balance_updated_time, models, \"group\", used_quota, priority) "
-                                        f"VALUES ({ch_type_int}, '{safe_key}', 1, '{safe_ch_name}', 10, EXTRACT(EPOCH FROM NOW())::bigint, 0, 0, '{safe_burl}', '{safe_other}', 0, 0, '{safe_models_csv}', 'default', 0, 0) RETURNING id;"
+                                    prune_sql = (
+                                        "DELETE FROM abilities WHERE channel_id IN ("
+                                        "SELECT id FROM channels WHERE name = 'foundry-guard-entra-bridge' "
+                                        "OR name LIKE 'fg-bridge-%' OR name LIKE 'foundry-guard-bridge-%' OR name LIKE 'foundry-%'); "
+                                        "DELETE FROM channels WHERE name = 'foundry-guard-entra-bridge' "
+                                        "OR name LIKE 'fg-bridge-%' OR name LIKE 'foundry-guard-bridge-%' OR name LIKE 'foundry-%';"
                                     )
-                                    ch_proc = subprocess.run(
-                                        [*dk_prefix, "compose", "exec", "-T", "postgres", "psql", "-U", "newapi", "-d", "newapi", "-t", "-A", "-c", pg_ch_sql],
+                                    subprocess.run(
+                                        [*dk_prefix, "compose", "exec", "-T", "postgres", "psql", "-U", "newapi", "-d", "newapi", "-c", prune_sql],
                                         cwd=str(local_dir),
                                         capture_output=True,
-                                        text=True,
                                         timeout=8,
                                         check=False,
                                     )
-                                    new_cid_str = next(
-                                        (ln.strip() for ln in (ch_proc.stdout or "").splitlines() if ln.strip().isdigit()),
-                                        "",
-                                    )
-                                    if ch_proc.returncode == 0 and new_cid_str and clean_models:
-                                        cid_int = int(new_cid_str)
-                                        ab_vals = ", ".join(f"('default', '{m}', {cid_int}, true, 0, 10)" for m in clean_models)
-                                        ab_sql = (
-                                            f"INSERT INTO abilities (\"group\", model, channel_id, enabled, priority, weight) "
-                                            f"VALUES {ab_vals} ON CONFLICT (\"group\", model, channel_id) DO UPDATE SET enabled = true, weight = 10;"
+                                    inserted_channels = 0
+                                    for spec in channel_specs:
+                                        safe_ch_name = re.sub(r"[^a-zA-Z0-9_.\-]", "", str(spec["name"])) or "foundry-guard-entra-bridge"
+                                        safe_key = re.sub(r"[^a-zA-Z0-9_.\-]", "", str(spec.get("key") or ""))
+                                        safe_burl = re.sub(r"[^a-zA-Z0-9_.:/\-]", "", str(spec.get("base_url") or ""))
+                                        clean_models = [
+                                            re.sub(r"[^a-zA-Z0-9_.\-]", "", m)
+                                            for m in (spec.get("model_list") or [])
+                                            if re.sub(r"[^a-zA-Z0-9_.\-]", "", m)
+                                        ]
+                                        safe_models_csv = ",".join(clean_models)
+                                        ch_type_int = int(spec.get("type") or 1)
+                                        ch_w = int(spec.get("weight") or 10)
+                                        safe_other = re.sub(r"[^a-zA-Z0-9_.\-]", "", str(spec.get("other") or ""))
+                                        pg_ch_sql = (
+                                            f"INSERT INTO channels (type, key, status, name, weight, created_time, test_time, response_time, base_url, other, balance, balance_updated_time, models, \"group\", used_quota, priority) "
+                                            f"VALUES ({ch_type_int}, '{safe_key}', 1, '{safe_ch_name}', {ch_w}, EXTRACT(EPOCH FROM NOW())::bigint, 0, 0, '{safe_burl}', '{safe_other}', 0, 0, '{safe_models_csv}', 'default', 0, 0) RETURNING id;"
                                         )
-                                        ab_proc = subprocess.run(
-                                            [*dk_prefix, "compose", "exec", "-T", "postgres", "psql", "-U", "newapi", "-d", "newapi", "-c", ab_sql],
+                                        ch_proc = subprocess.run(
+                                            [*dk_prefix, "compose", "exec", "-T", "postgres", "psql", "-U", "newapi", "-d", "newapi", "-t", "-A", "-c", pg_ch_sql],
                                             cwd=str(local_dir),
                                             capture_output=True,
+                                            text=True,
                                             timeout=8,
                                             check=False,
                                         )
+                                        new_cid_str = next(
+                                            (ln.strip() for ln in (ch_proc.stdout or "").splitlines() if ln.strip().isdigit()),
+                                            "",
+                                        )
+                                        if ch_proc.returncode == 0 and new_cid_str and clean_models:
+                                            cid_int = int(new_cid_str)
+                                            ab_vals = ", ".join(f"('default', '{m}', {cid_int}, true, 0, {ch_w})" for m in clean_models)
+                                            ab_sql = (
+                                                f"INSERT INTO abilities (\"group\", model, channel_id, enabled, priority, weight) "
+                                                f"VALUES {ab_vals} ON CONFLICT (\"group\", model, channel_id) DO UPDATE SET enabled = true, weight = {ch_w};"
+                                            )
+                                            ab_proc = subprocess.run(
+                                                [*dk_prefix, "compose", "exec", "-T", "postgres", "psql", "-U", "newapi", "-d", "newapi", "-c", ab_sql],
+                                                cwd=str(local_dir),
+                                                capture_output=True,
+                                                timeout=8,
+                                                check=False,
+                                            )
+                                            if ab_proc.returncode == 0:
+                                                inserted_channels += 1
+                                    if inserted_channels > 0:
                                         subprocess.run(
                                             [*dk_prefix, "compose", "exec", "-T", "redis", "redis-cli", "FLUSHDB"],
                                             cwd=str(local_dir),
@@ -3349,12 +3518,12 @@ class AzureFoundryControlEngine:
                                             except Exception:
                                                 pass
                                             time.sleep(1.0)
-                                        if ab_proc.returncode == 0:
-                                            ok_http = True
-                                            note_http = f"pg_abilities_upserted_{len(clean_models)}_models"
+                                        ok_http = True
+                                        note_http = f"pg_abilities_upserted_{inserted_channels}_res_{len(model_names)}_models"
 
                         if ok_http:
                             pushed = len(model_names)
+                            pushed_routes = len(channel_specs)
                             delivery_status = note_http
                         else:
                             delivery_status = f"failed:{note_http}"
@@ -3567,7 +3736,11 @@ class AzureFoundryControlEngine:
         self.db.log_business_event("gateway_node_deleted", entity_id=node_id, detail=teardown_detail)
         return {"deleted": node_id, "teardown_mode": eff_mode, "teardown_detail": teardown_detail}
 
-    def resolve_gateway_bound_models(self, upstream_resource_name: str = "") -> list[dict[str, Any]]:
+    def resolve_gateway_bound_models(
+        self,
+        upstream_resource_name: str = "",
+        upstream_resources_json: str = "",
+    ) -> list[dict[str, Any]]:
         allowed_subs = self.db.get_effective_allowed_subscription_ids()
         with self.db.connect() as conn:
             res_map = {
@@ -3581,33 +3754,120 @@ class AzureFoundryControlEngine:
                 if r["resource_name"] in res_map
             ]
 
-        scoped = [d for d in all_deps if not upstream_resource_name or d["resource_name"] == upstream_resource_name] or all_deps
-        seen: set[str] = set()
-        out: list[dict[str, Any]] = []
+        selected_res = self.parse_gateway_selected_resources(upstream_resources_json, upstream_resource_name)
+        scoped = [d for d in all_deps if d["resource_name"] in selected_res] if selected_res else all_deps
+        by_dn: dict[str, dict[str, Any]] = {}
         for d in scoped:
             dn = str(d["deployment_name"])
-            if dn in seen:
-                continue
-            seen.add(dn)
-            mn_low = f"{dn} {d['model_name']}".lower()
-            is_chat = not any(k in mn_low for k in ("embed", "image", "dall-e", "whisper", "tts", "realtime", "audio", "sora"))
-            out.append(
-                {
+            r_nm = str(d["resource_name"])
+            tpm = int(d.get("capacity_tpm_k") or 0)
+            if dn not in by_dn:
+                mn_low = f"{dn} {d['model_name']}".lower()
+                is_chat = not any(k in mn_low for k in ("embed", "image", "dall-e", "whisper", "tts", "realtime", "audio", "sora"))
+                by_dn[dn] = {
                     "deployment_name": dn,
                     "model_name": str(d["model_name"]),
-                    "resource_name": str(d["resource_name"]),
+                    "resource_name": r_nm,
+                    "resources_serving": [r_nm],
                     "region": str(d["region"]),
-                    "capacity_tpm_k": int(d.get("capacity_tpm_k") or 0),
+                    "capacity_tpm_k": tpm,
                     "is_chat": is_chat,
                 }
+            else:
+                if r_nm not in by_dn[dn]["resources_serving"]:
+                    by_dn[dn]["resources_serving"].append(r_nm)
+                by_dn[dn]["capacity_tpm_k"] = int(by_dn[dn]["capacity_tpm_k"]) + tpm
+        return list(by_dn.values())
+
+    def update_gateway_upstream_resources(
+        self,
+        node_id: str,
+        req: GatewayUpstreamResourcesUpdateRequest,
+    ) -> dict[str, Any]:
+        """Hot-switches a LiteLLM or NewAPI gateway between Auto-Aggregate (all resources) and 1..N specific Foundry resources."""
+        allowed_subs = self.db.get_effective_allowed_subscription_ids()
+        with self.db.connect() as conn:
+            node_row = conn.execute("SELECT * FROM gateway_nodes WHERE id = ?", (node_id,)).fetchone()
+            if not node_row:
+                raise KeyError(f"Gateway node {node_id} not found")
+            node = dict(node_row)
+            valid_resources = {
+                str(r["name"]): dict(r)
+                for r in conn.execute("SELECT * FROM foundry_resources").fetchall()
+                if allowed_subs is None or r["subscription_id"] in allowed_subs
+            }
+
+        raw_requested = [str(r).strip() for r in req.upstream_resource_names if str(r).strip() and str(r).strip() != "*"]
+        invalid_res = [r for r in raw_requested if r not in valid_resources]
+        if invalid_res:
+            raise ValueError(f"Unknown or unpermitted Foundry resource(s): {', '.join(invalid_res)}")
+        cleaned = list(dict.fromkeys(raw_requested))
+        up_mode = req.upstream_mode if req.upstream_mode in ("fg_bridge", "azure_direct") else str(node.get("upstream_mode") or "fg_bridge")
+        up_json = json.dumps(cleaned)
+        up_legacy_name = ",".join(cleaned) if cleaned else ""
+        target_res_objs = [valid_resources[r] for r in cleaned] if cleaned else list(valid_resources.values())
+        regions = list(dict.fromkeys(str(r.get("region") or "") for r in target_res_objs if r.get("region")))
+        up_region = regions[0] if len(regions) == 1 else ("multi-region" if len(regions) > 1 else str(node.get("upstream_region") or "eastus2"))
+        bound = self.resolve_gateway_bound_models(up_legacy_name, up_json)
+
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                UPDATE gateway_nodes
+                SET upstream_resource_name = ?,
+                    upstream_resources_json = ?,
+                    upstream_region = ?,
+                    upstream_mode = ?,
+                    synced_models_count = ?,
+                    last_checked_at = ?
+                WHERE id = ?
+                """,
+                (up_legacy_name, up_json, up_region, up_mode, len(bound), utc_now_iso(), node_id),
             )
-        return out
+
+        # Keep local LiteLLM YAML file aligned on disk so future container restarts retain the switched resource pool
+        if node.get("engine") == "litellm" and node.get("target_type") == "local":
+            state_base = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
+            local_dir = state_base / f"gateway-litellm-{node['port']}"
+            cfg_yaml = local_dir / "litellm_config.yaml"
+            if local_dir.is_dir():
+                try:
+                    prev_req = GatewayBootstrapRequest(
+                        engine="litellm",
+                        target_type="local",
+                        port=int(node["port"]),
+                        upstream_mode=up_mode,
+                        upstream_resource_name=cleaned[0] if len(cleaned) == 1 else "",
+                        upstream_resource_names=cleaned,
+                        fg_bridge_url=str(node.get("fg_bridge_url") or ""),
+                    )
+                    cfg_yaml.write_text(self.preview_gateway_manifests(prev_req)["litellm_config_yaml"], encoding="utf-8")
+                except Exception:
+                    pass
+
+        sync_res = self.sync_channels_to_gateway(node_id)
+        self.db.log_business_event(
+            "gateway_upstream_switched",
+            entity_id=node_id,
+            detail=f"resources={cleaned or ['AUTO_ALL']},models={len(bound)},delivery={sync_res.get('delivery_status')}",
+        )
+        return {
+            "node_id": node_id,
+            "upstream_resources": cleaned,
+            "is_auto_all_resources": len(cleaned) == 0,
+            "upstream_mode": up_mode,
+            "upstream_region": up_region,
+            "bound_models_count": len(bound),
+            "bound_models": bound,
+            "sync_result": sync_res,
+        }
 
     def get_gateway_credentials(self, node_id: str, reveal_raw: bool = False) -> dict[str, Any]:
         with self.db.connect() as conn:
             row = conn.execute(
                 """
-                SELECT g.id, g.name, g.engine, g.target_type, g.port, g.endpoint, g.upstream_resource_name, g.upstream_mode,
+                SELECT g.id, g.name, g.engine, g.target_type, g.port, g.endpoint,
+                       g.upstream_resource_name, g.upstream_resources_json, g.upstream_mode,
                        COALESCE(c.admin_key, '') AS admin_key,
                        COALESCE(c.client_key_enc, '') AS client_key_enc,
                        COALESCE(c.client_key_masked, '') AS client_key_masked,
@@ -3753,7 +4013,10 @@ class AzureFoundryControlEngine:
         inference_key = client_key or admin_key
         inference_key_masked = _mask_secret(inference_key) if inference_key else ""
         admin_key_masked = _mask_secret(admin_key) if admin_key else ""
-        bound = self.resolve_gateway_bound_models(str(node.get("upstream_resource_name") or ""))
+        bound = self.resolve_gateway_bound_models(
+            str(node.get("upstream_resource_name") or ""),
+            str(node.get("upstream_resources_json") or ""),
+        )
         rec_model = next((m["deployment_name"] for m in bound if m["is_chat"]), bound[0]["deployment_name"] if bound else "gpt-5.4")
 
         def _fmt_curl(token_val: str) -> str:
@@ -3962,8 +4225,11 @@ class AzureFoundryControlEngine:
         # 2. Rotate Upstream FG Bridge Key (`fg-vk-bridge-*`) + re-push channels (pass bridge_vk_override to preserve grace slot!)
         bridge_masked = ""
         if req.rotate_bridge_key and str(node.get("upstream_mode") or "fg_bridge") == "fg_bridge":
-            up_res = str(node.get("upstream_resource_name") or "")
-            allowed_scope = [up_res] if up_res else ["*"]
+            selected_up_res = self.parse_gateway_selected_resources(
+                str(node.get("upstream_resources_json") or ""),
+                str(node.get("upstream_resource_name") or ""),
+            )
+            allowed_scope = selected_up_res if selected_up_res else ["*"]
             new_bridge_vk = self.db.ensure_service_bridge_principal(
                 alias_tag=node_id[:18],
                 allowed_resources=allowed_scope,
@@ -4485,9 +4751,19 @@ class AzureFoundryControlEngine:
         state_base = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
         local_install_dir = state_base / f"gateway-{req.engine}-{port}"
 
+        allowed_subs = self.db.get_effective_allowed_subscription_ids()
         with self.db.connect() as conn:
-            resources = [dict(r) for r in conn.execute("SELECT * FROM foundry_resources ORDER BY created_at ASC").fetchall()]
-            deployments = [dict(r) for r in conn.execute("SELECT * FROM foundry_deployments ORDER BY capacity_tpm_k DESC").fetchall()]
+            resources = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM foundry_resources ORDER BY created_at ASC").fetchall()
+                if allowed_subs is None or r["subscription_id"] in allowed_subs
+            ]
+            res_by_name = {str(r["name"]): r for r in resources}
+            deployments = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM foundry_deployments ORDER BY capacity_tpm_k DESC").fetchall()
+                if r["resource_name"] in res_by_name
+            ]
             cred_row = conn.execute(
                 "SELECT admin_key FROM gateway_node_credentials WHERE node_id = ?",
                 (node_id,),
@@ -4503,13 +4779,18 @@ class AzureFoundryControlEngine:
                         existing_disk_key = line.split("=", 1)[1].strip()
                         break
 
-        chosen_res = next(
-            (r for r in resources if req.upstream_resource_name and r["name"] == req.upstream_resource_name),
-            resources[0] if resources else None,
-        )
-        resolved_up_res = chosen_res["name"] if chosen_res else ""
-        resolved_up_reg = chosen_res["region"] if chosen_res else "eastus2"
-        scoped_deps = [d for d in deployments if not req.upstream_resource_name or d["resource_name"] == req.upstream_resource_name] or deployments
+        raw_requested_boot = self.parse_gateway_selected_resources(json.dumps(req.upstream_resource_names), req.upstream_resource_name)
+        invalid_boot = [r for r in raw_requested_boot if r not in res_by_name]
+        if invalid_boot:
+            raise ValueError(f"Unknown or unpermitted Foundry resource(s): {', '.join(invalid_boot)}")
+        explicit_selected = raw_requested_boot
+        chosen_res = res_by_name.get(explicit_selected[0]) if explicit_selected else (resources[0] if resources else None)
+        resolved_up_res_json = json.dumps(explicit_selected)
+        resolved_up_res = ",".join(explicit_selected) if explicit_selected else ""
+        target_res_objs = [res_by_name[r] for r in explicit_selected] if explicit_selected else resources
+        distinct_regs = list(dict.fromkeys(str(r.get("region") or "") for r in target_res_objs if r.get("region")))
+        resolved_up_reg = distinct_regs[0] if len(distinct_regs) == 1 else ("multi-region" if len(distinct_regs) > 1 else "eastus2")
+        scoped_deps = [d for d in deployments if d["resource_name"] in explicit_selected] if explicit_selected else deployments
         primary_model = scoped_deps[0]["deployment_name"] if scoped_deps else "gpt-5.4"
 
         # Stable Idempotent Key Lifecycle: explicit input > running local disk env > encrypted DB vault > generate once
@@ -4559,7 +4840,7 @@ class AzureFoundryControlEngine:
                 "message": f"Registered external {req.engine} gateway ({endpoint_clean}) for automatic log polling.",
             }
         else:
-            allowed_scope = [req.upstream_resource_name] if req.upstream_resource_name else ["*"]
+            allowed_scope = explicit_selected if explicit_selected else ["*"]
             bridge_vk = (
                 self.db.ensure_service_bridge_principal(
                     alias_tag=node_id[:18],
@@ -4652,7 +4933,7 @@ class AzureFoundryControlEngine:
             # Non-blocking Async Provision Mode: returns HTTP 200 in <100ms so public HTTP / NAT never drops with `Failed to fetch`!
             if req.async_provision and not req.dry_run:
                 enc_admin_key = self.db.encrypt_secret(effective_admin_key) if effective_admin_key else ""
-                bound_cnt = len(self.resolve_gateway_bound_models(req.upstream_resource_name))
+                bound_cnt = len(self.resolve_gateway_bound_models(resolved_up_res, resolved_up_res_json))
                 default_ep = f"http://{host_label.split('@')[-1] if req.target_type == 'ssh' else '127.0.0.1'}:{port}"
                 with self.db.connect() as conn:
                     conn.execute(
@@ -4660,15 +4941,16 @@ class AzureFoundryControlEngine:
                         INSERT INTO gateway_nodes (
                             id, name, engine, target_type, host, os_family, port, endpoint,
                             action, skipped_install, responses_api_ready, detected_version,
-                            synced_models_count, last_checked_at, upstream_mode, upstream_resource_name, upstream_region,
+                            synced_models_count, last_checked_at, upstream_mode, upstream_resource_name, upstream_resources_json, upstream_region,
                             fg_bridge_url, bind_host
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(id) DO UPDATE SET
                             endpoint = excluded.endpoint,
                             action = 'provisioning_async',
                             last_checked_at = excluded.last_checked_at,
                             upstream_mode = excluded.upstream_mode,
                             upstream_resource_name = excluded.upstream_resource_name,
+                            upstream_resources_json = excluded.upstream_resources_json,
                             upstream_region = excluded.upstream_region,
                             fg_bridge_url = excluded.fg_bridge_url,
                             bind_host = excluded.bind_host,
@@ -4691,6 +4973,7 @@ class AzureFoundryControlEngine:
                             now_iso,
                             req.upstream_mode,
                             resolved_up_res,
+                            resolved_up_res_json,
                             resolved_up_reg,
                             eff_bridge_url,
                             req.bind_host,
@@ -4809,15 +5092,15 @@ class AzureFoundryControlEngine:
         enc_admin_key = self.db.encrypt_secret(effective_admin_key) if effective_admin_key else ""
 
         with self.db.connect() as conn:
-            dep_count = len(scoped_deps)
+            dep_count = len(self.resolve_gateway_bound_models(resolved_up_res, resolved_up_res_json))
             conn.execute(
                 """
                 INSERT INTO gateway_nodes (
                     id, name, engine, target_type, host, os_family, port, endpoint,
                     action, skipped_install, responses_api_ready, detected_version,
-                    synced_models_count, last_checked_at, upstream_mode, upstream_resource_name, upstream_region,
+                    synced_models_count, last_checked_at, upstream_mode, upstream_resource_name, upstream_resources_json, upstream_region,
                     fg_bridge_url, bind_host
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     endpoint = excluded.endpoint,
                     action = excluded.action,
@@ -4827,6 +5110,7 @@ class AzureFoundryControlEngine:
                     last_checked_at = excluded.last_checked_at,
                     upstream_mode = excluded.upstream_mode,
                     upstream_resource_name = excluded.upstream_resource_name,
+                    upstream_resources_json = excluded.upstream_resources_json,
                     upstream_region = excluded.upstream_region,
                     fg_bridge_url = excluded.fg_bridge_url,
                     bind_host = excluded.bind_host,
@@ -4849,6 +5133,7 @@ class AzureFoundryControlEngine:
                     now_iso,
                     req.upstream_mode,
                     resolved_up_res,
+                    resolved_up_res_json,
                     resolved_up_reg,
                     eff_bridge_url,
                     req.bind_host,

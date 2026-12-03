@@ -195,6 +195,7 @@ export const LiveTopologyDiagram: React.FC<{
   const targets = (visiblePool.length > 0 ? visiblePool : topo.foundry_targets).slice(0, 4);
 
   // Pure Azure Foundry 4-Path SVG Coordinate System (980 x 292 — extra top breathing room & active model pills!)
+  const bridgedDownstreamCalls = litellmCalls + newapiCalls;
   const pathNodes = [
     {
       id: "direct" as PathFilter,
@@ -213,8 +214,11 @@ export const LiveTopologyDiagram: React.FC<{
       y: 96,
       cy: 120,
       color: "#0071E3",
-      title: "路径 2 · :8787 受控网关",
-      tag: "5W1H · 最小权限 · 长程精算",
+      title: "路径 2 · :8787 终端直连",
+      tag:
+        builtinCalls === 0 && bridgedDownstreamCalls > 0
+          ? `直连 0 笔 · 正为下方网关免密桥接 ${bridgedDownstreamCalls} 笔`
+          : "5W1H · 最小权限 · 长程精算",
       calls: builtinCalls,
       cost: builtinCost,
       active: builtinCalls > 0,
@@ -226,7 +230,7 @@ export const LiveTopologyDiagram: React.FC<{
       cy: 182,
       color: "#F59E0B",
       title: "路径 3 · LiteLLM 代理网关",
-      tag: pLitellm?.role_tag || "后端 API 代理 · Webhook/Pull",
+      tag: "经 :8787 免密桥接 · 后端统一路由",
       calls: litellmCalls,
       cost: litellmCost,
       active: litellmCalls > 0,
@@ -238,7 +242,7 @@ export const LiveTopologyDiagram: React.FC<{
       cy: 244,
       color: "#8B5CF6",
       title: "路径 4 · NewAPI 渠道网关",
-      tag: pNewapi?.role_tag || "多渠道门户分发 · 游标同步",
+      tag: "经 :8787 免密桥接 · 多渠道门户分发",
       calls: newapiCalls,
       cost: newapiCost,
       active: newapiCalls > 0,

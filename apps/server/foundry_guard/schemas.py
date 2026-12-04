@@ -505,6 +505,28 @@ class GatewayDomainConfigRequest(BaseModel):
     cloudflare_tunnel_enabled: bool = False
 
 
+class DeviceCommandCreateRequest(BaseModel):
+    action: Literal["rollback_original", "rollback_baseline", "rollback_snapshot", "activate_fg", "sync_models"] = "rollback_original"
+    target_snapshot_id: str = Field(default="", max_length=120)
+
+
+class DeviceHeartbeatRequest(BaseModel):
+    device_fp: str = Field(min_length=4, max_length=120)
+    hostname: str = Field(default="workstation", max_length=120)
+    os_family: str = Field(default="macos", max_length=32)
+    active_codex_mode: Literal["original_direct", "foundry_guard", "unconfigured", "unknown"] = "unknown"
+    active_codex_provider: str = Field(default="", max_length=120)
+    snapshots: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class DeviceCommandAckRequest(BaseModel):
+    ok: bool = True
+    result_message: str = Field(default="", max_length=300)
+    active_codex_mode: Literal["original_direct", "foundry_guard", "unconfigured", "unknown"] = "unknown"
+    active_codex_provider: str = Field(default="", max_length=120)
+    snapshots: list[dict[str, Any]] = Field(default_factory=list)
+
+
 
 
 

@@ -52,6 +52,34 @@ interface PolicyTemplateItem {
   description: string;
 }
 
+interface BoundDeviceRecord {
+  device_id: string;
+  hostname: string;
+  os_family: string;
+  config_revision: number;
+  needs_sync?: boolean;
+  last_seen_at: string;
+  active_codex_mode?: "direct" | "foundry_guard" | "unknown" | string;
+  active_codex_provider?: string;
+  snapshots?: Array<{
+    snapshot_id: string;
+    label: string;
+    mode: string;
+    is_baseline?: boolean;
+  }>;
+  agent_heartbeat_at?: string;
+  latest_command?: {
+    id: string;
+    action: string;
+    target_snapshot: string;
+    requested_by: string;
+    status: "pending" | "completed" | "failed" | string;
+    result_message: string;
+    created_at: string;
+    completed_at: string;
+  } | null;
+}
+
 interface JmlRosterRow {
   principal_id: string;
   email: string;
@@ -76,13 +104,7 @@ interface JmlRosterRow {
   month_spend_usd: number;
   policy_revision: number;
   max_devices: number;
-  devices: Array<{
-    device_id: string;
-    hostname: string;
-    os_family: string;
-    config_revision: number;
-    last_seen_at: string;
-  }>;
+  devices: BoundDeviceRecord[];
   active_link: {
     id: string;
     token_masked: string;
@@ -151,14 +173,7 @@ interface MeDashboardData {
     allowed_models: string[];
     allowed_chat_models?: string[];
   };
-  devices?: Array<{
-    device_id: string;
-    hostname: string;
-    os_family: string;
-    config_revision: number;
-    needs_sync: boolean;
-    last_seen_at: string;
-  }>;
+  devices?: BoundDeviceRecord[];
   latest_client_posture?: {
     os_family?: string;
     posture_score?: number;
@@ -317,6 +332,7 @@ export const EmployeeSelfServicePortal: React.FC<{
   const [notice, setNotice] = useState<string | null>(null);
   const [pendingSyncCopy, setPendingSyncCopy] = useState<{ label: string; text: string } | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [selectedSnapshots, setSelectedSnapshots] = useState<Record<string, string>>({});
 
   useEffect(() => {
     if (embeddedPreviewToken) setMeToken(embeddedPreviewToken);
@@ -395,6 +411,50 @@ export const EmployeeSelfServicePortal: React.FC<{
       void loadMeDashboard(meToken);
     }
   }, [isAdminReadOnlyPreview, loadMeDashboard, meToken]);
+
+  const hasPendingDeviceCommand = Boolean(
+    (meData?.devices || []).some((d) => d.latest_command?.status === "pending")
+  );
+
+  useEffect(() => {
+    if (!hasPendingDeviceCommand) return;
+    const timer = window.setInterval(() => {
+      if (isAdminReadOnlyPreview && adminPreviewPrincipalId) {
+        void loadAdminPreview(adminPreviewPrincipalId);
+      } else if (meToken) {
+        void loadMeDashboard(meToken);
+      }
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [adminPreviewPrincipalId, hasPendingDeviceCommand, isAdminReadOnlyPreview, loadAdminPreview, loadMeDashboard, meToken]);
+
+  const dispatchRemoteDeviceCommand = async (
+    deviceId: string,
+    action: "rollback_original" | "activate_fg" | "sync_models",
+    targetSnapshotId = ""
+  ) => {
+    if (isAdminReadOnlyPreview) {
+      await apiFetch(`/api/v1/jml/devices/${encodeURIComponent(deviceId)}/commands`, {
+        method: "POST",
+        body: JSON.stringify({ action, target_snapshot_id: targetSnapshotId }),
+      });
+      if (adminPreviewPrincipalId) await loadAdminPreview(adminPreviewPrincipalId);
+    } else {
+      await meFetch(`/api/v1/me/devices/${encodeURIComponent(deviceId)}/commands`, meToken, {
+        method: "POST",
+        body: JSON.stringify({ action, target_snapshot_id: targetSnapshotId }),
+      });
+      await loadMeDashboard(meToken);
+    }
+    const labelMap: Record<string, string> = {
+      rollback_original: targetSnapshotId ? `回滚至快照 ${targetSnapshotId}` : "回滚至首次装机前原直连配置",
+      activate_fg: "切换 Codex 默认通道至 Foundry Guard",
+      sync_models: "无损同步最新受管模型目录",
+    };
+    setNotice(
+      `✓ 已向终端下发「${labelMap[action] || action}」指令，本机守护进程将在数秒内执行并回传 SHA-256 核验回执（不影响左侧历史会话）`
+    );
+  };
 
   const boundDevicesCount = (meData?.devices || []).length;
   useEffect(() => {
@@ -989,6 +1049,142 @@ export const EmployeeSelfServicePortal: React.FC<{
                   >
                     收起
                   </button>
+                </div>
+              </div>
+            )}
+
+            {(meData.devices || []).length > 0 && (
+              <div className="apple-card p-4 space-y-2.5 text-[12px]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-semibold text-[#1D1D1F] flex items-center gap-1.5">
+                    <Terminal className="h-3.5 w-3.5 text-[#0071E3]" />
+                    本机 Codex 通道切换与管理端一键无损回滚（100% 保留左侧聊天记录与原 Azure Token 脚本）
+                  </div>
+                  <span className="text-[11px] text-[#86868B]">切换或回滚后重启 Codex App 并在新聊天生效</span>
+                </div>
+
+                <div className="divide-y divide-black/[0.05]">
+                  {(meData.devices || []).map((dev) => {
+                    const snapChoice = selectedSnapshots[dev.device_id] || "baseline";
+                    const snaps = dev.snapshots || [];
+                    const isDirectMode =
+                      dev.active_codex_mode === "original_direct" || dev.active_codex_mode === "direct";
+                    const modePill =
+                      dev.active_codex_mode === "foundry_guard"
+                        ? { cls: "bg-[#0071E3]/12 text-[#0071E3]", txt: "⚡ 当前默认：Foundry Guard 受管网关" }
+                        : isDirectMode
+                          ? {
+                              cls: "bg-emerald-500/12 text-emerald-800",
+                              txt: `🛡 当前默认：本机原直连 (${dev.active_codex_provider || "azure"})`,
+                            }
+                          : { cls: "bg-[#F5F5F7] text-[#515154]", txt: "待守护进程心跳上报" };
+                    const cmd = dev.latest_command;
+
+                    return (
+                      <div key={dev.device_id} className="py-2.5 first:pt-1 last:pb-0 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold font-mono-tabular text-[#1D1D1F]">
+                              {dev.hostname || dev.device_id}
+                            </span>
+                            <span className="text-[11px] text-[#86868B]">({dev.os_family || "macos"})</span>
+                            <span className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold ${modePill.cls}`}>
+                              {modePill.txt}
+                            </span>
+                            {dev.agent_heartbeat_at && (
+                              <span className="text-[10.5px] text-[#86868B] font-mono-tabular">
+                                心跳 {dev.agent_heartbeat_at.slice(11, 19)} UTC
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <select
+                              aria-label="选择回滚目标版本"
+                              value={snapChoice}
+                              onChange={(e) =>
+                                setSelectedSnapshots((prev) => ({ ...prev, [dev.device_id]: e.target.value }))
+                              }
+                              className="max-w-full min-w-0 rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 py-1 text-[16px] sm:text-[11px] font-mono-tabular text-[#1D1D1F]"
+                            >
+                              <option value="baseline">原直连基线 (首次装机前)</option>
+                              {snaps
+                                .filter((s) => !s.is_baseline)
+                                .map((s) => (
+                                  <option key={s.snapshot_id} value={s.snapshot_id}>
+                                    快照 {s.snapshot_id.slice(0, 15)} ({s.mode === "foundry_guard" ? "受管" : "直连"})
+                                  </option>
+                                ))}
+                            </select>
+
+                            <ActionButton
+                              size="sm"
+                              variant="secondary"
+                              icon={<RotateCw className="h-3 w-3" />}
+                              disabled={isDirectMode && snapChoice === "baseline"}
+                              label="一键回滚原配置"
+                              busyLabel="下发中..."
+                              doneLabel="已下发回滚"
+                              onClick={() =>
+                                dispatchRemoteDeviceCommand(
+                                  dev.device_id,
+                                  "rollback_original",
+                                  snapChoice === "baseline" ? "" : snapChoice
+                                )
+                              }
+                            />
+
+                            {dev.active_codex_mode !== "foundry_guard" && (
+                              <ActionButton
+                                size="sm"
+                                variant="blue"
+                                icon={<Zap className="h-3 w-3" />}
+                                label="切至受管网关"
+                                busyLabel="下发中..."
+                                doneLabel="已下发切换"
+                                onClick={() => dispatchRemoteDeviceCommand(dev.device_id, "activate_fg")}
+                              />
+                            )}
+                          </div>
+                        </div>
+
+                        {cmd && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#F5F5F7] px-3 py-1.5 text-[11px]">
+                            <span
+                              className={
+                                cmd.status === "completed"
+                                  ? "text-emerald-800 font-medium"
+                                  : cmd.status === "failed"
+                                    ? "text-red-700 font-medium"
+                                    : "text-amber-800 font-medium"
+                              }
+                            >
+                              {cmd.status === "pending"
+                                ? `⏳ 远程指令 [${cmd.action}] 待本机 fg-ctl 守护进程领用执行...`
+                                : cmd.status === "completed"
+                                  ? `✓ 已核验回执 (${cmd.completed_at.slice(11, 19)} UTC)：${cmd.result_message || cmd.action}`
+                                  : `⚠ 执行异常：${cmd.result_message || cmd.action}`}
+                            </span>
+                            {cmd.status === "pending" && !dev.agent_heartbeat_at && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void copyBlindly(
+                                    '"$HOME/.local/bin/fg-ctl" agent-start && "$HOME/.local/bin/fg-ctl" agent-once',
+                                    "✓ 已复制本机守护进程启动与立即领用命令",
+                                    "启动守护进程"
+                                  )
+                                }
+                                className="text-[#0071E3] font-medium hover:underline"
+                              >
+                                未开启守护进程？复制一行立即执行
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -2297,7 +2493,7 @@ export const EcosystemHarnessesHubView: React.FC = () => {
               </div>
             </div>
 
-            <div className={`overflow-x-auto ${openMenuPid ? "sm:pb-60" : ""}`}>
+            <div className={`overflow-x-auto ${openMenuPid ? "sm:pb-80" : ""}`}>
               <table className="w-full min-w-[780px] text-left text-[12px]">
                 <thead>
                   <tr className="border-b border-black/[0.06] bg-[#F5F5F7]/75 text-[11px] text-[#86868B] whitespace-nowrap">
@@ -2351,6 +2547,12 @@ export const EcosystemHarnessesHubView: React.FC = () => {
                             </span>
                             <div className="mt-1 text-[11px] text-[#86868B] font-mono-tabular">
                               终端 {r.devices.length}/{r.max_devices} 台 · 策略 v{r.policy_revision}
+                              {r.devices[0]?.active_codex_mode === "foundry_guard"
+                                ? " · 受管默认"
+                                : r.devices[0]?.active_codex_mode === "original_direct" ||
+                                    r.devices[0]?.active_codex_mode === "direct"
+                                  ? " · 原直连保留"
+                                  : ""}
                             </div>
                           </td>
 
@@ -2446,7 +2648,7 @@ export const EcosystemHarnessesHubView: React.FC = () => {
                                   {openMenuPid === r.principal_id && (
                                     <>
                                       <div className="fixed inset-0 z-30" onClick={() => setOpenMenuPid(null)} />
-                                      <div className="absolute right-0 top-9 z-40 w-52 max-sm:fixed max-sm:left-4 max-sm:right-4 max-sm:bottom-6 max-sm:top-auto max-sm:w-auto rounded-2xl border border-black/10 bg-white p-1.5 text-left text-[12px] shadow-xl space-y-0.5">
+                                      <div className="absolute right-0 top-9 z-40 w-52 max-sm:fixed max-sm:left-4 max-sm:right-4 max-sm:bottom-6 max-sm:top-auto max-sm:w-auto max-sm:max-h-[75vh] max-sm:overflow-y-auto rounded-2xl border border-black/10 bg-white p-1.5 text-left text-[12px] shadow-xl space-y-0.5">
                                         {r.jml_stage !== "active" && (
                                           <button
                                             type="button"
@@ -2535,6 +2737,30 @@ export const EcosystemHarnessesHubView: React.FC = () => {
                                       >
                                         平滑轮换密钥 (24h 双槽)
                                       </button>
+
+                                      {r.devices.length > 0 && (
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            setOpenMenuPid(null);
+                                            await Promise.all(
+                                              r.devices.map((d) =>
+                                                apiFetch(`/api/v1/jml/devices/${encodeURIComponent(d.device_id)}/commands`, {
+                                                  method: "POST",
+                                                  body: JSON.stringify({ action: "rollback_original" }),
+                                                })
+                                              )
+                                            );
+                                            setBannerMsg(
+                                              `✓ 已向 ${r.display_name} 的 ${r.devices.length} 台终端下发「一键回滚首次装机前原直连配置」指令（可在 巡检 /me 查看 SHA-256 核验回执）`
+                                            );
+                                            await loadAll();
+                                          }}
+                                          className="w-full rounded-xl px-3 py-1.5 text-left text-[#0071E3] font-medium hover:bg-[#F5F5F7]"
+                                        >
+                                          ↩ 远程一键回滚终端原配置
+                                        </button>
+                                      )}
 
                                       {r.jml_stage === "active" && (
                                         <button

@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -704,8 +705,25 @@ class Database:
                     harnesses_installed_json TEXT NOT NULL DEFAULT '[]',
                     config_revision INTEGER NOT NULL DEFAULT 1,
                     posture_json TEXT NOT NULL DEFAULT '{}',
+                    active_codex_mode TEXT NOT NULL DEFAULT 'unknown',
+                    active_codex_provider TEXT NOT NULL DEFAULT '',
+                    snapshots_json TEXT NOT NULL DEFAULT '[]',
+                    agent_heartbeat_at TEXT NOT NULL DEFAULT '',
                     last_seen_at TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'active'
+                );
+
+                CREATE TABLE IF NOT EXISTS device_commands (
+                    id TEXT PRIMARY KEY,
+                    principal_id TEXT NOT NULL,
+                    device_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    target_snapshot_id TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    requested_by TEXT NOT NULL DEFAULT 'admin',
+                    result_message TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    completed_at TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS team_quotas (
@@ -809,6 +827,16 @@ class Database:
             ]:
                 if col_name not in orc_cols:
                     conn.execute(f"ALTER TABLE onboarding_redeem_codes ADD COLUMN {col_name} {col_def}")
+
+            pd_cols = {r["name"] for r in conn.execute("PRAGMA table_info(principal_devices)").fetchall()}
+            for col_name, col_def in [
+                ("active_codex_mode", "TEXT NOT NULL DEFAULT 'unknown'"),
+                ("active_codex_provider", "TEXT NOT NULL DEFAULT ''"),
+                ("snapshots_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("agent_heartbeat_at", "TEXT NOT NULL DEFAULT ''"),
+            ]:
+                if col_name not in pd_cols:
+                    conn.execute(f"ALTER TABLE principal_devices ADD COLUMN {col_name} {col_def}")
 
             gnc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(gateway_node_credentials)").fetchall()}
             for col_name, col_def in [

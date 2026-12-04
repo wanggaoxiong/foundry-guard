@@ -36,11 +36,13 @@ export const PulseView: React.FC<{
   pulse: PulseSummary;
   pathFilter: PathFilter;
   windowHours: TimeWindowHours;
+  stepMinutes?: number | null;
   scopeKey?: string;
   gatewaysCount?: number;
   isRevalidating?: boolean;
   onChangePathFilter: (pf: PathFilter) => void;
   onChangeWindowHours: (wh: TimeWindowHours) => void;
+  onChangeStepMinutes?: (sm: number | null) => void;
   onRefreshPulse: () => Promise<void>;
   onForceCloudSync: () => Promise<void>;
   onNavigateTab: (tab: TabId) => void;
@@ -48,10 +50,12 @@ export const PulseView: React.FC<{
   pulse,
   pathFilter,
   windowHours,
+  stepMinutes = null,
   scopeKey = "all",
   isRevalidating = false,
   onChangePathFilter,
   onChangeWindowHours,
+  onChangeStepMinutes,
   onRefreshPulse,
   onForceCloudSync,
   onNavigateTab,
@@ -253,7 +257,7 @@ export const PulseView: React.FC<{
 
         {domain === "cloud" ? (
           <div className="flex flex-wrap items-center gap-2">
-            {/* Global Time Window Switcher */}
+            {/* Global Time Window Switcher (1h..1y) */}
             <div className="inline-flex items-center rounded-xl bg-[#F5F5F7] p-0.5 text-[11px]">
               <Clock className="h-3 w-3 text-[#86868B] ml-2 mr-1" />
               {(
@@ -262,6 +266,8 @@ export const PulseView: React.FC<{
                   [6, "6h"],
                   [24, "24h"],
                   [168, "7d"],
+                  [720, "30d"],
+                  [8760, "1y"],
                 ] as const
               ).map(([wh, lbl]) => (
                 <button
@@ -515,6 +521,8 @@ export const PulseView: React.FC<{
                   window24h={w}
                   pathFilter={pathFilter}
                   useLocalTz={useLocalTz}
+                  selectedStepMinutes={stepMinutes}
+                  onSelectStepMinutes={onChangeStepMinutes}
                 />
               )}
 

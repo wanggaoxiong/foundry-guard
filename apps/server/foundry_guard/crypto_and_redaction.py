@@ -54,7 +54,7 @@ def validate_safe_outbound_url(raw_url: str, label: str = "URL") -> str:
 
 _REDACT_PATTERNS = [
     (re.compile(r"(Bearer\s+)[A-Za-z0-9\-_\.~+/]+=*", re.IGNORECASE), r"\1[REDACTED_TOKEN]"),
-    (re.compile(r"(fg-vk-[A-Za-z0-9\-]{4})[A-Za-z0-9\-]{8,}"), r"\1••••[REDACTED]"),
+    (re.compile(r"(fg-vk-[A-Za-z0-9._\-]{4})[A-Za-z0-9._\-]{8,}"), r"\1••••[REDACTED]"),
     (re.compile(r"(sk-[A-Za-z0-9\-]{4})[A-Za-z0-9\-]{10,}"), r"\1••••[REDACTED]"),
     (
         re.compile(

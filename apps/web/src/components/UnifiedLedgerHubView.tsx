@@ -598,9 +598,11 @@ export const UnifiedLedgerHubView: React.FC<{
           <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[11px] font-mono-tabular">
             {(
               [
+                [1, "1h"],
                 [24, "24h"],
                 [168, "7d"],
                 [720, "30d"],
+                [8760, "1y"],
               ] as const
             ).map(([wh, lbl]) => (
               <button
@@ -782,7 +784,13 @@ export const UnifiedLedgerHubView: React.FC<{
                   <th className="px-3 py-2.5 text-right">调用数</th>
                   <th className="px-3 py-2.5 text-right">Input ($/M)</th>
                   <th className="px-3 py-2.5 text-right">Cache Read (命中率)</th>
-                  <th className="px-3 py-2.5 text-right">Cache Write</th>
+                  <th className="px-3 py-2.5 text-right">
+                    Cache Write
+                    <HelpTip
+                      term="为什么 GPT 系列 Cache Write 为 0？"
+                      what="完全正常：OpenAI / Azure GPT 采用免费自动前缀缓存（无建库费，命中后直接省钱记入 Cache Read）；仅 Anthropic Claude 会产生显式 1.25x 缓存写入费 (CW)。"
+                    />
+                  </th>
                   <th className="px-3 py-2.5 text-right">Output ($/M)</th>
                   <th className="px-4 py-2.5 text-right">实付总额 / 缓存省</th>
                 </tr>

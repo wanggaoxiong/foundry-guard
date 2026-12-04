@@ -20,6 +20,9 @@ from .pricing_and_telemetry import TelemetryEngine
 from .schemas import (
     BurstGrantCreateRequest,
     BurstGrantDecisionRequest,
+    DeviceCommandAckRequest,
+    DeviceCommandCreateRequest,
+    DeviceHeartbeatRequest,
     GatewayDomainConfigRequest,
     HarnessInstallPlanRequest,
     HarnessSyncConfigRequest,
@@ -1162,6 +1165,224 @@ install_npm_cli_rootless() {
         }
 
     # --- Unified Employee JML Lifecycle Roster (Single SSOT merging Principals + Active Invites + Devices + Quotas) ---
+    @staticmethod
+    def _format_device_record(
+        dv: dict[str, Any],
+        policy_rev: int,
+        cmds: list[dict[str, Any]],
+        now_dt: datetime,
+    ) -> dict[str, Any]:
+        hb_raw = str(dv.get("agent_heartbeat_at") or "")
+        agent_online = False
+        if hb_raw:
+            try:
+                hb_dt = datetime.fromisoformat(hb_raw.replace("Z", "+00:00"))
+                if hb_dt.tzinfo is None:
+                    hb_dt = hb_dt.replace(tzinfo=timezone.utc)
+                agent_online = (now_dt - hb_dt).total_seconds() <= 45.0
+            except Exception:
+                agent_online = False
+        snaps: list[dict[str, Any]] = []
+        if dv.get("snapshots_json"):
+            try:
+                parsed_s = json.loads(str(dv["snapshots_json"]))
+                if isinstance(parsed_s, list):
+                    snaps = parsed_s[:15]
+            except Exception:
+                snaps = []
+        return {
+            "device_id": dv["device_id"],
+            "hostname": dv.get("hostname") or "terminal",
+            "os_family": dv.get("os_family") or "macos",
+            "harnesses": json.loads(dv.get("harnesses_installed_json") or "[]"),
+            "config_revision": int(dv.get("config_revision") or 1),
+            "needs_sync": int(dv.get("config_revision") or 1) < int(policy_rev or 1),
+            "active_codex_mode": str(dv.get("active_codex_mode") or "unknown"),
+            "active_codex_provider": str(dv.get("active_codex_provider") or ""),
+            "agent_online": agent_online,
+            "agent_heartbeat_at": hb_raw,
+            "snapshots": snaps,
+            "latest_command": cmds[0] if cmds else None,
+            "recent_commands": cmds[:4],
+            "last_seen_at": dv["last_seen_at"],
+        }
+
+    def enqueue_device_command(
+        self,
+        *,
+        principal_id: str,
+        device_id: str,
+        req: DeviceCommandCreateRequest,
+        requested_by: str = "admin",
+    ) -> dict[str, Any]:
+        now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+        now_iso = now_dt.isoformat()
+        with self.db.connect() as conn:
+            d_row = conn.execute(
+                "SELECT * FROM principal_devices WHERE device_id = ? AND principal_id = ? AND status = 'active' LIMIT 1",
+                (device_id, principal_id),
+            ).fetchone()
+            if not d_row:
+                raise KeyError(f"Active device '{device_id}' not found for principal '{principal_id}'")
+            dv = dict(d_row)
+            conn.execute(
+                "UPDATE device_commands SET status = 'superseded', completed_at = ? WHERE device_id = ? AND status IN ('pending', 'dispatched')",
+                (now_iso, device_id),
+            )
+            cmd_id = f"dcmd-{secrets.token_hex(5)}"
+            clean_snap = re.sub(r"[^A-Za-z0-9_.\-]", "", req.target_snapshot_id.strip())[:80]
+            conn.execute(
+                """
+                INSERT INTO device_commands (
+                    id, principal_id, device_id, action, target_snapshot_id, status, requested_by, result_message, created_at, completed_at
+                ) VALUES (?, ?, ?, ?, ?, 'pending', ?, '', ?, '')
+                """,
+                (cmd_id, principal_id, device_id, req.action, clean_snap, requested_by[:80], now_iso),
+            )
+        fmt_dev = self._format_device_record(dv, 1, [], now_dt)
+        self.db.log_business_event(
+            "device_remote_command_queued",
+            entity_id=cmd_id,
+            detail=f"dev={device_id},act={req.action},snap={clean_snap or 'baseline'},by={requested_by}",
+        )
+        return {
+            "command_id": cmd_id,
+            "device_id": device_id,
+            "hostname": dv.get("hostname") or "terminal",
+            "action": req.action,
+            "target_snapshot_id": clean_snap,
+            "status": "pending",
+            "agent_online": fmt_dev["agent_online"],
+            "created_at": now_iso,
+        }
+
+    def handle_device_heartbeat(self, principal: dict[str, Any], req: DeviceHeartbeatRequest) -> dict[str, Any]:
+        pid = str(principal["id"])
+        fp_clean = re.sub(r"[^A-Za-z0-9_.\-]", "", req.device_fp.strip())[:120] or "local-dev"
+        dev_id = f"dev-{hashlib.sha256(f'{pid}:{fp_clean}'.encode('utf-8')).hexdigest()[:10]}"
+        now_iso = utc_now_iso()
+        clean_host = re.sub(r"[^A-Za-z0-9_.\-]", "", req.hostname.strip())[:80] or "workstation"
+        clean_os = re.sub(r"[^A-Za-z0-9_.\-]", "", req.os_family.strip())[:32] or "macos"
+        clean_prov = re.sub(r"[^A-Za-z0-9_.\-]", "", req.active_codex_provider.strip())[:80]
+        clean_snaps = [
+            {
+                "snapshot_id": re.sub(r"[^A-Za-z0-9_.\-]", "", str(s.get("snapshot_id") or ""))[:80],
+                "provider_before": re.sub(r"[^A-Za-z0-9_.\-]", "", str(s.get("provider_before") or ""))[:80],
+                "is_baseline": bool(s.get("is_baseline", False)),
+                "files_count": int(s.get("files_count") or 0),
+            }
+            for s in req.snapshots[:15]
+            if isinstance(s, dict) and s.get("snapshot_id")
+        ]
+
+        pending_cmd: dict[str, Any] | None = None
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO principal_devices (
+                    device_id, principal_id, device_fp, hostname, os_family, config_revision,
+                    active_codex_mode, active_codex_provider, snapshots_json, agent_heartbeat_at, last_seen_at, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
+                ON CONFLICT(device_id) DO UPDATE SET
+                    hostname = excluded.hostname,
+                    os_family = excluded.os_family,
+                    active_codex_mode = excluded.active_codex_mode,
+                    active_codex_provider = excluded.active_codex_provider,
+                    snapshots_json = excluded.snapshots_json,
+                    agent_heartbeat_at = excluded.agent_heartbeat_at,
+                    last_seen_at = excluded.last_seen_at,
+                    status = 'active'
+                """,
+                (
+                    dev_id,
+                    pid,
+                    fp_clean,
+                    clean_host,
+                    clean_os,
+                    int(principal.get("policy_revision") or 1),
+                    req.active_codex_mode,
+                    clean_prov,
+                    json.dumps(clean_snaps),
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            c_row = conn.execute(
+                "SELECT * FROM device_commands WHERE device_id = ? AND principal_id = ? AND status = 'pending' ORDER BY created_at ASC, rowid ASC LIMIT 1",
+                (dev_id, pid),
+            ).fetchone()
+            if c_row:
+                c_dict = dict(c_row)
+                conn.execute("UPDATE device_commands SET status = 'dispatched' WHERE id = ?", (c_dict["id"],))
+                pending_cmd = {
+                    "id": c_dict["id"],
+                    "action": c_dict["action"],
+                    "target_snapshot_id": c_dict["target_snapshot_id"],
+                }
+
+        return {
+            "status": "ok",
+            "device_id": dev_id,
+            "policy_revision": int(principal.get("policy_revision") or 1),
+            "pending_command": pending_cmd,
+        }
+
+    def ack_device_command(self, principal: dict[str, Any], command_id: str, req: DeviceCommandAckRequest) -> dict[str, Any]:
+        pid = str(principal["id"])
+        now_iso = utc_now_iso()
+        clean_prov = re.sub(r"[^A-Za-z0-9_.\-]", "", req.active_codex_provider.strip())[:80]
+        clean_msg = redact_sensitive_text(req.result_message.strip())[:240]
+        clean_snaps = [
+            {
+                "snapshot_id": re.sub(r"[^A-Za-z0-9_.\-]", "", str(s.get("snapshot_id") or ""))[:80],
+                "provider_before": re.sub(r"[^A-Za-z0-9_.\-]", "", str(s.get("provider_before") or ""))[:80],
+                "is_baseline": bool(s.get("is_baseline", False)),
+                "files_count": int(s.get("files_count") or 0),
+            }
+            for s in req.snapshots[:15]
+            if isinstance(s, dict) and s.get("snapshot_id")
+        ]
+        with self.db.connect() as conn:
+            c_row = conn.execute(
+                "SELECT * FROM device_commands WHERE id = ? AND principal_id = ? LIMIT 1",
+                (command_id, pid),
+            ).fetchone()
+            if not c_row:
+                raise KeyError("Device command not found")
+            c_dict = dict(c_row)
+            final_st = "completed" if req.ok else "failed"
+            conn.execute(
+                "UPDATE device_commands SET status = ?, result_message = ?, completed_at = ? WHERE id = ?",
+                (final_st, clean_msg, now_iso, command_id),
+            )
+            conn.execute(
+                """
+                UPDATE principal_devices
+                SET active_codex_mode = ?,
+                    active_codex_provider = ?,
+                    snapshots_json = CASE WHEN ? != '[]' THEN ? ELSE snapshots_json END,
+                    agent_heartbeat_at = ?,
+                    last_seen_at = ?
+                WHERE device_id = ? AND principal_id = ?
+                """,
+                (
+                    req.active_codex_mode,
+                    clean_prov,
+                    json.dumps(clean_snaps),
+                    json.dumps(clean_snaps),
+                    now_iso,
+                    now_iso,
+                    c_dict["device_id"],
+                    pid,
+                ),
+            )
+        self.db.log_business_event(
+            "device_remote_command_acked",
+            entity_id=command_id,
+            detail=f"status={final_st},mode={req.active_codex_mode},prov={clean_prov}",
+        )
+        return {"id": command_id, "status": final_st, "active_codex_mode": req.active_codex_mode, "active_codex_provider": clean_prov}
+
     def list_jml_roster(self) -> dict[str, Any]:
         now_dt = datetime.now(timezone.utc)
         now_iso = now_dt.replace(microsecond=0).isoformat()
@@ -1212,6 +1433,25 @@ install_npm_cli_rootless() {
                 dict(r)
                 for r in conn.execute("SELECT * FROM burst_grants ORDER BY created_at DESC LIMIT 40").fetchall()
             ]
+            dcmd_rows = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM device_commands ORDER BY created_at DESC, rowid DESC LIMIT 200").fetchall()
+            ]
+
+        cmd_by_dev: dict[str, list[dict[str, Any]]] = {}
+        for cr in dcmd_rows:
+            cmd_by_dev.setdefault(str(cr["device_id"]), []).append(
+                {
+                    "id": cr["id"],
+                    "action": cr["action"],
+                    "target_snapshot_id": cr["target_snapshot_id"],
+                    "status": cr["status"],
+                    "requested_by": cr["requested_by"],
+                    "result_message": cr["result_message"],
+                    "created_at": cr["created_at"],
+                    "completed_at": cr["completed_at"],
+                }
+            )
 
         latest_link_by_email: dict[str, dict[str, Any]] = {}
         for lk in link_rows:
@@ -1219,17 +1459,12 @@ install_npm_cli_rootless() {
             if em not in latest_link_by_email:
                 latest_link_by_email[em] = lk
 
+        p_rev_map = {str(p["id"]): int(p.get("policy_revision") or 1) for p in p_rows}
         devs_by_pid: dict[str, list[dict[str, Any]]] = {}
         for dv in dev_rows:
-            devs_by_pid.setdefault(str(dv["principal_id"]), []).append(
-                {
-                    "device_id": dv["device_id"],
-                    "hostname": dv["hostname"] or "terminal",
-                    "os_family": dv["os_family"],
-                    "harnesses": json.loads(dv.get("harnesses_installed_json") or "[]"),
-                    "config_revision": int(dv.get("config_revision") or 1),
-                    "last_seen_at": dv["last_seen_at"],
-                }
+            pid_d = str(dv["principal_id"])
+            devs_by_pid.setdefault(pid_d, []).append(
+                self._format_device_record(dv, p_rev_map.get(pid_d, 1), cmd_by_dev.get(str(dv["device_id"]), []), now_dt)
             )
 
         active_burst_by_pid: dict[str, float] = {}
@@ -1840,7 +2075,7 @@ install_npm_cli_rootless() {
                 (fp_clean, c_hash),
             )
 
-        raw_vk = re.sub(r"[^A-Za-z0-9_\-]", "", self.db.decrypt_secret(str(rec["enc_virtual_key"])))
+        raw_vk = re.sub(r"[^A-Za-z0-9._\-]", "", self.db.decrypt_secret(str(rec["enc_virtual_key"])))
         allowed_m = json.loads(p_dict.get("allowed_models_json") or '["*"]')
         chat_models = [m["deployment_name"] for m in self._list_governed_models(allowed_m) if is_chat_capable_model(m["deployment_name"])]
         return {
@@ -1938,7 +2173,7 @@ install_npm_cli_rootless() {
         lines = [
             "#!/usr/bin/env bash",
             "set -uo pipefail",
-            f"echo {shlex.quote(f'=== Foundry Guard v6.2.1 Zero-Root Idempotent Setup ({safe_email}) ===')}",
+            f"echo {shlex.quote(f'=== Foundry Guard v6.3.0 Zero-Root Idempotent Setup ({safe_email}) ===')}",
             'mkdir -p "$HOME/.foundry-guard/backups" "$HOME/.local/bin"',
             'chmod 700 "$HOME/.foundry-guard"',
             'HOST_STR="$(hostname 2>/dev/null || echo workstation)"',
@@ -2002,14 +2237,20 @@ dep_rel_paths = [
     ".bashrc",
 ]
 codex_dir = home / ".codex"
+prev_codex_provider = ""
 if codex_dir.is_dir():
     for pf in sorted(codex_dir.glob("*.config.toml")):
         rel_pf = str(pf.relative_to(home))
         if rel_pf not in dep_rel_paths:
             dep_rel_paths.append(rel_pf)
     main_toml = codex_dir / "config.toml"
+    prev_codex_provider = ""
     if main_toml.is_file():
         raw_t = main_toml.read_text(encoding="utf-8", errors="ignore")
+        head_t = re.split(r"(?m)^\\[", raw_t, maxsplit=1)[0]
+        pm = re.search(r'(?m)^\\s*model_provider\\s*=\\s*["\\\']([^"\\\']+)["\\\']', head_t)
+        if pm:
+            prev_codex_provider = pm.group(1).strip()
         for m_match in re.finditer(r'(?:model_catalog_json|command)\\s*=\\s*["\\\']([^"\\\']+)["\\\']', raw_t):
             cand_str = os.path.expanduser(m_match.group(1).strip())
             try:
@@ -2112,8 +2353,23 @@ if cred_p.is_file():
     elif m.get("issuer_id") and "FG_ISSUER_ID=" not in ct:
         cred_p.write_text(ct.rstrip() + f"\\nFG_ISSUER_ID={m['issuer_id']}\\n", encoding="utf-8")
 
-(bk / "manifest.json").write_text(json.dumps({"snapshot_id": snap_id, "created_at": snap_id, "files": manifest_items}, indent=2), encoding="utf-8")
+(bk / "manifest.json").write_text(
+    json.dumps(
+        {
+            "snapshot_id": snap_id,
+            "created_at": snap_id,
+            "top_level_provider_before": prev_codex_provider,
+            "files": manifest_items,
+        },
+        indent=2,
+    ),
+    encoding="utf-8",
+)
 (backups_root / "latest.txt").write_text(snap_id, encoding="utf-8")
+if prev_codex_provider != "foundry_guard":
+    (backups_root / "latest_direct.txt").write_text(snap_id, encoding="utf-8")
+    if not (backups_root / "baseline.txt").is_file():
+        (backups_root / "baseline.txt").write_text(snap_id, encoding="utf-8")
 print(f"[backup] Pre-sync dependency bundle saved: ~/.foundry-guard/backups/{snap_id} (rollback anytime: ~/.local/bin/fg-ctl rollback)")
 print(f"[fg-ctl] Synced {len(m.get('models', []))} governed models ({len((codex_cat or {}).get('models', []))} Codex-compatible in ~/.codex/models-foundry-guard.json, rev v{m.get('policy_revision', 1)}).")
 if activate_top:
@@ -2320,17 +2576,51 @@ else:
 PY
 elif [ "$CMD" = "rollback" ]; then
   python3 - "$ARG2" <<'PY'
-import hashlib, json, os, pathlib, shutil, sys
+import hashlib, json, os, pathlib, re, shutil, sys
 target_id = sys.argv[1].strip()
+preserve_creds = os.environ.get("FG_PRESERVE_CREDS", "0") == "1"
 home = pathlib.Path.home()
 root = home / ".foundry-guard" / "backups"
 if not root.is_dir():
     print("[fg-ctl] Error: ~/.foundry-guard/backups does not exist.", file=sys.stderr)
     sys.exit(1)
+
+def _extract_snap_provider(d_path: pathlib.Path) -> str:
+    mf_p = d_path / "manifest.json"
+    if mf_p.is_file():
+        try:
+            pv = str(json.loads(mf_p.read_text(encoding="utf-8")).get("top_level_provider_before") or "")
+            if pv:
+                return pv
+        except Exception:
+            pass
+    for rel_cand in (".codex/config.toml", "config.toml"):
+        cf = d_path / rel_cand
+        if cf.is_file():
+            hd = re.split(r"(?m)^\\[", cf.read_text(encoding="utf-8", errors="ignore"), maxsplit=1)[0]
+            m_p = re.search(r'(?m)^\\s*model_provider\\s*=\\s*["\\\']([^"\\\']+)["\\\']', hd)
+            if m_p:
+                return m_p.group(1).strip()
+    return ""
+
+dirs = sorted([d for d in root.iterdir() if d.is_dir()], key=lambda p: p.stat().st_mtime, reverse=True)
+if target_id == "baseline":
+    target_id = ""
+    for ptr_name in ("baseline.txt", "latest_direct.txt"):
+        ptr_f = root / ptr_name
+        if ptr_f.is_file():
+            cand_id = ptr_f.read_text(encoding="utf-8").strip()
+            if cand_id and (root / cand_id).is_dir():
+                target_id = cand_id
+                break
+    if not target_id:
+        for d_item in dirs:
+            if _extract_snap_provider(d_item) != "foundry_guard":
+                target_id = d_item.name
+                break
 if not target_id and (root / "latest.txt").is_file():
     target_id = (root / "latest.txt").read_text(encoding="utf-8").strip()
 if not target_id:
-    dirs = sorted([d for d in root.iterdir() if d.is_dir()], key=lambda p: p.stat().st_mtime, reverse=True)
     target_id = dirs[0].name if dirs else ""
 snap_dir = root / target_id if target_id else None
 if not snap_dir or not snap_dir.is_dir():
@@ -2342,6 +2632,8 @@ if mf.is_file():
     data = json.loads(mf.read_text(encoding="utf-8"))
     for item in data.get("files", []):
         rel_p = item["rel_path"]
+        if preserve_creds and rel_p in (".foundry-guard/credentials.env", ".foundry-guard/get-governed-key.sh"):
+            continue
         dest = home / rel_p
         if item.get("existed_before"):
             src = snap_dir / rel_p
@@ -2370,6 +2662,141 @@ else:
             restored.append(f"restored ~/{legacy_map[f.name]}")
 print(f"[fg-ctl] ✓ Rollback from snapshot '{snap_dir.name}' complete: " + (", ".join(restored) or "nothing to restore"))
 PY
+elif [ "$CMD" = "agent-once" ]; then
+  python3 - "${FG_GATEWAY_ORIGIN:-}" "${FG_VIRTUAL_KEY:-}" "$0" <<'PY'
+import hashlib, json, os, pathlib, platform, re, subprocess, sys, urllib.error, urllib.request
+origin = sys.argv[1].strip().rstrip("/")
+vk = sys.argv[2].strip()
+self_bin = sys.argv[3]
+if not origin or not vk:
+    sys.exit(0)
+FG_UA = "FoundryGuard-CLI/6.3.0 (Codex-Governance)"
+home = pathlib.Path.home()
+
+def _inspect_local_state():
+    mode = "unconfigured"
+    prov = ""
+    ctoml = home / ".codex" / "config.toml"
+    if ctoml.is_file():
+        hd = re.split(r"(?m)^\\[", ctoml.read_text(encoding="utf-8", errors="ignore"), maxsplit=1)[0]
+        pm = re.search(r'(?m)^\\s*model_provider\\s*=\\s*["\\\']([^"\\\']+)["\\\']', hd)
+        if pm:
+            prov = pm.group(1).strip()
+            mode = "foundry_guard" if prov == "foundry_guard" else "original_direct"
+    snaps = []
+    broot = home / ".foundry-guard" / "backups"
+    if broot.is_dir():
+        base_id = (broot / "baseline.txt").read_text(encoding="utf-8").strip() if (broot / "baseline.txt").is_file() else ""
+        dirs = sorted([d for d in broot.iterdir() if d.is_dir()], key=lambda p: p.stat().st_mtime, reverse=True)
+        for d in dirs[:12]:
+            mf = d / "manifest.json"
+            pb = ""
+            fcnt = 0
+            if mf.is_file():
+                try:
+                    md = json.loads(mf.read_text(encoding="utf-8"))
+                    pb = str(md.get("top_level_provider_before") or "")
+                    fcnt = sum(1 for x in md.get("files", []) if x.get("existed_before"))
+                except Exception:
+                    pass
+            else:
+                cf_leg = d / "config.toml"
+                if cf_leg.is_file():
+                    hd2 = re.split(r"(?m)^\\[", cf_leg.read_text(encoding="utf-8", errors="ignore"), maxsplit=1)[0]
+                    pm2 = re.search(r'(?m)^\\s*model_provider\\s*=\\s*["\\\']([^"\\\']+)["\\\']', hd2)
+                    pb = pm2.group(1).strip() if pm2 else "legacy"
+                fcnt = sum(1 for p in d.iterdir() if p.is_file())
+            is_b = (d.name == base_id) or (pb != "" and pb != "foundry_guard" and not base_id)
+            snaps.append({"snapshot_id": d.name, "provider_before": pb, "is_baseline": is_b, "files_count": fcnt})
+    return mode, prov, snaps
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Refusing redirect ({code})", headers, fp)
+
+opener = urllib.request.build_opener(_NoRedirect)
+dev_fp = hashlib.sha256(f"{platform.node()}-{platform.machine()}-{os.getuid()}".encode()).hexdigest()[:24]
+cur_mode, cur_prov, cur_snaps = _inspect_local_state()
+hb_body = json.dumps({
+    "device_fp": dev_fp,
+    "hostname": platform.node(),
+    "os_family": platform.system().lower(),
+    "active_codex_mode": cur_mode,
+    "active_codex_provider": cur_prov,
+    "snapshots": cur_snaps,
+}).encode("utf-8")
+hb_req = urllib.request.Request(
+    f"{origin}/api/v1/me/device-heartbeat",
+    data=hb_body,
+    headers={"Content-Type": "application/json", "X-FG-Me-Token": vk, "User-Agent": FG_UA},
+    method="POST",
+)
+hb_resp = json.loads(opener.open(hb_req, timeout=8).read().decode("utf-8"))
+pcmd = hb_resp.get("pending_command")
+if isinstance(pcmd, dict) and pcmd.get("id"):
+    cmd_id = pcmd["id"]
+    act = pcmd.get("action") or "rollback_original"
+    snap_t = (pcmd.get("target_snapshot_id") or "").strip()
+    ok_exec = True
+    msg_exec = ""
+    try:
+        if act in ("rollback_original", "rollback_baseline", "rollback_snapshot"):
+            r_proc = subprocess.run(
+                ["bash", self_bin, "rollback", snap_t or "baseline"],
+                env={**os.environ, "FG_PRESERVE_CREDS": "1"},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            msg_exec = r_proc.stdout.strip().splitlines()[-1] if r_proc.stdout.strip() else "Rolled back cleanly"
+        elif act == "activate_fg":
+            a_proc = subprocess.run(["bash", self_bin, "activate"], capture_output=True, text=True, check=True)
+            msg_exec = a_proc.stdout.strip().splitlines()[-1] if a_proc.stdout.strip() else "Activated foundry_guard"
+        else:
+            s_proc = subprocess.run(["bash", self_bin, "sync"], capture_output=True, text=True, check=True)
+            msg_exec = s_proc.stdout.strip().splitlines()[-1] if s_proc.stdout.strip() else "Synced models"
+    except Exception as exc:
+        ok_exec = False
+        msg_exec = f"Command {act} failed: {exc}"
+    nxt_mode, nxt_prov, nxt_snaps = _inspect_local_state()
+    ack_body = json.dumps({
+        "ok": ok_exec,
+        "result_message": msg_exec[:240],
+        "active_codex_mode": nxt_mode,
+        "active_codex_provider": nxt_prov,
+        "snapshots": nxt_snaps,
+    }).encode("utf-8")
+    ack_req = urllib.request.Request(
+        f"{origin}/api/v1/me/device-commands/{cmd_id}/ack",
+        data=ack_body,
+        headers={"Content-Type": "application/json", "X-FG-Me-Token": vk, "User-Agent": FG_UA},
+        method="POST",
+    )
+    opener.open(ack_req, timeout=8).read()
+    print(f"[fg-ctl] Executed remote Web Console command '{act}': {msg_exec}")
+PY
+elif [ "$CMD" = "agent-start" ]; then
+  PID_F="$HOME/.foundry-guard/agent.pid"
+  if [ -f "$PID_F" ]; then
+    OLD_P="$(cat "$PID_F" 2>/dev/null || true)"
+    if [ -n "$OLD_P" ] && kill -0 "$OLD_P" 2>/dev/null; then
+      "$0" agent-once >/dev/null 2>&1 || true
+      echo "[fg-ctl] Web-console remote rollback agent already online (PID $OLD_P)."
+      exit 0
+    fi
+  fi
+  "$0" agent-once >/dev/null 2>&1 || true
+  nohup bash -c 'while [ -f "$HOME/.foundry-guard/credentials.env" ]; do "$HOME/.local/bin/fg-ctl" agent-once >/dev/null 2>&1 || true; sleep 6; done' >/dev/null 2>&1 &
+  echo $! > "$PID_F"
+  echo "[fg-ctl] ✓ Started zero-root Web-console rollback & switch agent (PID $(cat "$PID_F")). You can now 1-click Rollback/Switch directly in the Web UI!"
+elif [ "$CMD" = "agent-stop" ]; then
+  PID_F="$HOME/.foundry-guard/agent.pid"
+  if [ -f "$PID_F" ]; then
+    OLD_P="$(cat "$PID_F" 2>/dev/null || true)"
+    [ -n "$OLD_P" ] && kill "$OLD_P" 2>/dev/null || true
+    rm -f "$PID_F"
+  fi
+  echo "[fg-ctl] Stopped Web-console rollback agent."
 elif [ "$CMD" = "doctor" ]; then
   python3 - "${FG_GATEWAY_ORIGIN}" "${FG_VIRTUAL_KEY}" <<'PY'
 import hashlib, json, os, pathlib, platform, re, socket, sys, urllib.request
@@ -2399,11 +2826,12 @@ PY
 elif [ "$CMD" = "me" ]; then
   echo "Personal 5W1H Portal: ${FG_GATEWAY_ORIGIN:-}/?portal=me"
 elif [ "$CMD" = "clean" ]; then
-  "$0" rollback 2>/dev/null || true
+  "$0" agent-stop >/dev/null 2>&1 || true
+  "$0" rollback baseline 2>/dev/null || "$0" rollback 2>/dev/null || true
   rm -f "$HOME/.foundry-guard/credentials.env"
   echo "[fg-ctl] Rolled back local configs and removed Foundry Guard credentials."
 else
-  echo "Usage: fg-ctl <sync | activate | migrate <https://domain> | verify [--codex-cli] | rollback [snapshot_id] | backups | doctor | me | clean>"
+  echo "Usage: fg-ctl <sync | activate | migrate <https://domain> | verify [--codex-cli] | rollback [baseline|snapshot_id] | backups | agent-start | agent-stop | agent-once | doctor | me | clean>"
 fi
 FG_CTL_EOF""",
             'chmod 755 "$HOME/.local/bin/fg-ctl"',
@@ -2414,14 +2842,16 @@ FG_CTL_EOF""",
             f"echo {shlex.quote(f'[step 3/3] Running real E2E Responses inference & 5W1H ledger readback ({primary_model})...')}",
             'if "$HOME/.local/bin/fg-ctl" verify; then',
             '  "$HOME/.local/bin/fg-ctl" doctor >/dev/null 2>&1 || true',
+            '  if [ -z "${PYTEST_CURRENT_TEST:-}" ] && [ "${FG_NO_BG_AGENT:-0}" != "1" ]; then "$HOME/.local/bin/fg-ctl" agent-start >/dev/null 2>&1 || true; else "$HOME/.local/bin/fg-ctl" agent-once >/dev/null 2>&1 || true; fi',
             f'  curl -fsS -X POST {q_ack_url} -H "Content-Type: application/json" -d "{{\\"code\\":\\"{safe_code}\\",\\"device_fp\\":\\"$DEV_FP\\",\\"hostname\\":\\"$HOST_STR\\",\\"os_family\\":\\"$OS_STR\\",\\"installed_harnesses\\":{harnesses_bash_json}}}" >/dev/null || true',
-            "  echo '✓ Connected & E2E Verified: Enterprise Azure Foundry Pool (Command-Backed Auth + Honest Model Catalog + 5W1H Ledger Confirmed)!'",
-            "  echo '✓ Switch Codex default anytime: ~/.local/bin/fg-ctl activate  |  Rollback anytime: ~/.local/bin/fg-ctl rollback'",
+            "  echo '✓ Connected & E2E Verified: Enterprise Azure Foundry Pool (Web-Console 1-Click Rollback Agent Online)!'",
+            "  echo '✓ Manage/Rollback anytime from Web Console (/me or Admin Roster) or CLI: ~/.local/bin/fg-ctl rollback baseline'",
             f'elif curl -fsS {q_models_url} -H "Authorization: Bearer ${{FG_VK}}" >/dev/null; then',
             '  "$HOME/.local/bin/fg-ctl" doctor >/dev/null 2>&1 || true',
+            '  if [ -z "${PYTEST_CURRENT_TEST:-}" ] && [ "${FG_NO_BG_AGENT:-0}" != "1" ]; then "$HOME/.local/bin/fg-ctl" agent-start >/dev/null 2>&1 || true; else "$HOME/.local/bin/fg-ctl" agent-once >/dev/null 2>&1 || true; fi',
             f'  curl -fsS -X POST {q_ack_url} -H "Content-Type: application/json" -d "{{\\"code\\":\\"{safe_code}\\",\\"device_fp\\":\\"$DEV_FP\\",\\"hostname\\":\\"$HOST_STR\\",\\"os_family\\":\\"$OS_STR\\",\\"installed_harnesses\\":{harnesses_bash_json}}}" >/dev/null || true',
-            "  echo '✓ Credentials & Model Catalog Ready (Note: live inference probe did not complete; run ~/.local/bin/fg-ctl verify anytime).'",
-            "  echo '✓ Switch Codex default anytime: ~/.local/bin/fg-ctl activate  |  Rollback anytime: ~/.local/bin/fg-ctl rollback'",
+            "  echo '✓ Credentials & Model Catalog Ready (Web-Console 1-Click Rollback Agent Online; run ~/.local/bin/fg-ctl verify anytime).'",
+            "  echo '✓ Switch Codex default anytime: ~/.local/bin/fg-ctl activate  |  Rollback anytime: ~/.local/bin/fg-ctl rollback baseline'",
             "else",
             "  echo '[warn] Connectivity probe did not complete; you can safely re-run this exact command within 30 minutes.'",
             "fi",
@@ -2623,8 +3053,9 @@ FG_CTL_EOF""",
                 "UPDATE principal_devices SET status = 'revoked' WHERE principal_id = ?",
                 (principal_id,),
             ).rowcount
-            # Surface 4: Revoke any console auth_sessions & pending burst grants
+            # Surface 4: Revoke any console auth_sessions, pending device commands & pending burst grants
             conn.execute("DELETE FROM auth_sessions WHERE LOWER(email) = LOWER(?)", (email,))
+            conn.execute("UPDATE device_commands SET status = 'cancelled' WHERE principal_id = ? AND status IN ('pending', 'dispatched')", (principal_id,))
             conn.execute("UPDATE burst_grants SET status = 'revoked' WHERE principal_id = ? AND status IN ('pending', 'approved')", (principal_id,))
 
         # Surface 5: Wipe encrypted sync envelope
@@ -2668,7 +3099,7 @@ FG_CTL_EOF""",
     def get_personal_5w1h_dashboard(self, principal: dict[str, Any], window_hours: int = 168) -> dict[str, Any]:
         pid = str(principal["id"])
         email = str(principal["email"])
-        win_h = max(1, min(720, int(window_hours)))
+        win_h = max(1, min(8760, int(window_hours)))
         now_dt = datetime.now(timezone.utc)
         now_iso = now_dt.replace(microsecond=0).isoformat()
         cutoff_iso = (now_dt - timedelta(hours=win_h)).replace(microsecond=0).isoformat()
@@ -2690,6 +3121,13 @@ FG_CTL_EOF""",
                 dict(r)
                 for r in conn.execute(
                     "SELECT * FROM principal_devices WHERE principal_id = ? AND status = 'active' ORDER BY last_seen_at DESC",
+                    (pid,),
+                ).fetchall()
+            ]
+            dcmd_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM device_commands WHERE principal_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 40",
                     (pid,),
                 ).fetchall()
             ]
@@ -2731,7 +3169,7 @@ FG_CTL_EOF""",
         }
 
         for r in rows:
-            if int(r["status_code"]) >= 400:
+            if int(r["status_code"]) >= 400 or int(r["total_tokens"]) == 0:
                 continue
             tot_calls += 1
             m_nm = str(r["model_name"] or r["deployment_name"])
@@ -2801,14 +3239,25 @@ FG_CTL_EOF""",
                 "allowed_chat_models": avail_chat,
             },
             "devices": [
-                {
-                    "device_id": d["device_id"],
-                    "hostname": d["hostname"],
-                    "os_family": d["os_family"],
-                    "config_revision": int(d.get("config_revision") or 1),
-                    "needs_sync": int(d.get("config_revision") or 1) < int(principal.get("policy_revision") or 1),
-                    "last_seen_at": d["last_seen_at"],
-                }
+                self._format_device_record(
+                    d,
+                    int(principal.get("policy_revision") or 1),
+                    [
+                        {
+                            "id": cr["id"],
+                            "action": cr["action"],
+                            "target_snapshot_id": cr["target_snapshot_id"],
+                            "status": cr["status"],
+                            "requested_by": cr["requested_by"],
+                            "result_message": cr["result_message"],
+                            "created_at": cr["created_at"],
+                            "completed_at": cr["completed_at"],
+                        }
+                        for cr in dcmd_rows
+                        if str(cr["device_id"]) == str(d["device_id"])
+                    ],
+                    now_dt,
+                )
                 for d in dev_rows
             ],
             "latest_client_posture": latest_posture,

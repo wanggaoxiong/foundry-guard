@@ -4420,6 +4420,287 @@ def test_v620_codex_command_auth_honest_catalog_cloudflare_domain_migrate_and_4g
         assert int(leftover_p) == 0 and int(leftover_l) == 0
 
 
+def test_v630_empty_probe_isolation_multi_granularity_and_web_remote_rollback(
+    client: TestClient, tmp_path: Path
+) -> None:
+    """v6.3.0 E2E Regression Suite:
+    1) Zero-token probe / control-plane isolation (prevents LiteLLM 600+ 0-token spikes from polluting `calls` & charts while keeping 4xx/5xx blocks).
+    2) Multi-granularity time-series (`1m, 5m, 15m, 30m, 1h, 6h, 1d, 1w, 1mo` across `1h..1y`) + safe 180-bucket clamping.
+    3) Web-Console 1-Click Remote Codex Switch (`activate_fg`) & Baseline Rollback (`rollback_baseline`) with SHA-256 verification and 100% preservation of left-sidebar `thread_history_1.sqlite` & `credentials.env`.
+    """
+    import hashlib
+    import os
+    import subprocess
+    import threading
+    from datetime import datetime, timezone
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from urllib.parse import urlsplit
+
+    bundle = client.app.state.demo_bundle
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    # --- Part 1: Zero-Token Probe Isolation ---
+    base_pulse = client.get("/api/v1/pulse?path_filter=litellm&window_hours=24").json()
+    base_ll_calls = base_pulse["three_path_sources"]["litellm_gateway"]["calls"]
+
+    # Ingest 1 real billed LiteLLM call + 5 zero-token control-plane/probe entries
+    ingest_res = bundle.collector.ingest_litellm_webhook(
+        [
+            {
+                "request_id": "v630-real-ll-1",
+                "model": "gpt-5.4",
+                "prompt_tokens": 1000,
+                "completion_tokens": 200,
+                "status": "success",
+            },
+            {
+                "request_id": "v630-probe-hc-1",
+                "model": "gpt-5.4",
+                "call_type": "health_check",
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+            },
+            {
+                "request_id": "v630-probe-zero-2",
+                "model": "gpt-5.4",
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "status_code": 200,
+            },
+        ]
+    )
+    assert ingest_res["ingested_count"] == 1
+    assert ingest_res["skipped_duplicates"] == 2
+
+    # Also seed 3 historical zero-token status=200 rows + 1 blocked status=403 zero-token row via telemetry.record_invocation
+    for idx in range(3):
+        bundle.telemetry.record_invocation(
+            principal_email="system-probe@litellm",
+            team="LiteLLM",
+            client_ip="127.0.0.1",
+            geo_location=None,
+            user_agent="litellm-proxy",
+            auth_mode="key_vault",
+            region="eastus2",
+            resource_name="foundry-prod-eastus2",
+            deployment_name="gpt-5.4",
+            model_name="gpt-5.4",
+            wire_api="responses",
+            status_code=200,
+            ttft_ms=8,
+            latency_ms=12,
+            usage={"prompt_tokens": 0, "completion_tokens": 0},
+            prompt_preview=f"[Historical 0-tok probe {idx}]",
+        )
+    bundle.telemetry.record_invocation(
+        principal_email="intruder@contoso.com",
+        team="LiteLLM",
+        client_ip="10.9.9.9",
+        geo_location=None,
+        user_agent="litellm-proxy",
+        auth_mode="key_vault",
+        region="eastus2",
+        resource_name="foundry-prod-eastus2",
+        deployment_name="gpt-5.4",
+        model_name="gpt-5.4",
+        wire_api="responses",
+        status_code=403,
+        ttft_ms=4,
+        latency_ms=6,
+        usage={"prompt_tokens": 0, "completion_tokens": 0},
+        prompt_preview="[Blocked 403]",
+    )
+
+    after_pulse = client.get("/api/v1/pulse?path_filter=litellm&window_hours=24").json()
+    # Only the 1 real billed call + the 1 genuine 403 block are counted in requests; all 3 historical 200 0-tok probes are isolated!
+    assert after_pulse["three_path_sources"]["litellm_gateway"]["calls"] == base_ll_calls + 2
+    assert after_pulse["three_path_sources"]["litellm_gateway"]["empty_probes"] >= 3
+    assert after_pulse["window_24h"]["empty_probes_excluded"] >= 3
+    assert after_pulse["window_24h"]["blocked_or_error_count"] >= 1
+    assert sum(b["litellm_calls"] for b in after_pulse["timeseries_24h"]) == after_pulse["window_24h"]["total_requests"]
+
+    ana_24 = client.get("/api/v1/ledger/analytics?window_hours=24").json()
+    assert ana_24["totals"]["empty_probes_excluded"] >= 3
+    assert all(not (st["total_tokens"] == 0 and st["status_code"] < 400) for st in ana_24["unified_stream"])
+
+    # --- Part 2: Multi-Granularity Time-Series (`1m..1mo` & `1h..1y`) ---
+    p_1m = client.get("/api/v1/pulse?window_hours=1&step_minutes=1").json()
+    assert p_1m["timeseries_meta"]["step_minutes"] == 1
+    assert len(p_1m["timeseries_24h"]) == 60
+    assert 1 in p_1m["timeseries_meta"]["available_steps"] and 5 in p_1m["timeseries_meta"]["available_steps"]
+
+    p_5m = client.get("/api/v1/pulse?window_hours=1&step_minutes=5").json()
+    assert p_5m["timeseries_meta"]["step_minutes"] == 5
+    assert len(p_5m["timeseries_24h"]) == 12
+
+    p_15m = client.get("/api/v1/pulse?window_hours=24&step_minutes=15").json()
+    assert p_15m["timeseries_meta"]["step_minutes"] == 15
+    assert len(p_15m["timeseries_24h"]) == 96
+
+    p_30m = client.get("/api/v1/pulse?window_hours=24&step_minutes=30").json()
+    assert p_30m["timeseries_meta"]["step_minutes"] == 30
+    assert len(p_30m["timeseries_24h"]) == 48
+
+    p_1d = client.get("/api/v1/pulse?window_hours=720&step_minutes=1440").json()
+    assert p_1d["timeseries_meta"]["step_minutes"] == 1440
+    assert len(p_1d["timeseries_24h"]) == 30
+
+    p_1w = client.get("/api/v1/pulse?window_hours=8760&step_minutes=10080").json()
+    assert p_1w["timeseries_meta"]["step_minutes"] == 10080
+    assert 50 <= len(p_1w["timeseries_24h"]) <= 54
+
+    p_1mo = client.get("/api/v1/pulse?window_hours=8760&step_minutes=43200").json()
+    assert p_1mo["timeseries_meta"]["step_minutes"] == 43200
+    assert 12 <= len(p_1mo["timeseries_24h"]) <= 13
+
+    # Safety clamp: requesting `step_minutes=1` over `1y` (`8760h`) must auto-clamp to `<= 180` buckets!
+    p_clamp = client.get("/api/v1/pulse?window_hours=8760&step_minutes=1").json()
+    assert p_clamp["timeseries_meta"]["step_minutes"] >= 10080
+    assert len(p_clamp["timeseries_24h"]) <= 180
+
+    # --- Part 3: Web-Console 1-Click Remote Codex Switch & Baseline Rollback ---
+    import socket
+    import time as _time
+    import uvicorn
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_sock:
+        s_sock.bind(("127.0.0.1", 0))
+        live_port = s_sock.getsockname()[1]
+
+    uv_srv = uvicorn.Server(uvicorn.Config(client.app, host="127.0.0.1", port=live_port, log_level="error"))
+    th = threading.Thread(target=uv_srv.run, daemon=True)
+    th.start()
+    base_url = f"http://127.0.0.1:{live_port}"
+
+    try:
+        for _ in range(40):
+            if uv_srv.started:
+                break
+            _time.sleep(0.05)
+
+        home_dir = tmp_path / "mac_user_v630"
+        codex_dir = home_dir / ".codex"
+        bin_dir = home_dir / ".local" / "bin"
+        codex_dir.mkdir(parents=True)
+        bin_dir.mkdir(parents=True)
+
+        orig_config = (
+            'model = "gpt-6-astra"\n'
+            'model_provider = "azure-gaoxi-6-astra-sts"\n'
+            'model_catalog_json = "/Users/eric/.codex/models-azure.json"\n\n'
+            "[model_providers.azure-gaoxi-6-astra-sts]\n"
+            'name = "Azure Direct STS"\n'
+            'base_url = "https://aoai.openai.azure.com/openai/v1"\n'
+        )
+        (codex_dir / "config.toml").write_text(orig_config, encoding="utf-8")
+        orig_cfg_sha = hashlib.sha256(orig_config.encode("utf-8")).hexdigest()
+
+        (codex_dir / "models-azure.json").write_text('{"models":[{"slug":"gpt-6-astra"}]}', encoding="utf-8")
+        tok_sh = bin_dir / "codex-azure-token"
+        tok_sh.write_text("#!/usr/bin/env bash\necho fake-sts\n", encoding="utf-8")
+        tok_sh.chmod(0o755)
+        fake_codex = bin_dir / "codex"
+        fake_codex.write_text("#!/usr/bin/env bash\necho 'codex 0.172.0'\n", encoding="utf-8")
+        fake_codex.chmod(0o755)
+
+        # Left-sidebar session SQLite file MUST NEVER be touched during sync, activate, or rollback!
+        sidebar_db = codex_dir / "thread_history_1.sqlite"
+        sidebar_bytes = b"SQLite format 3\x00keep-all-left-sidebar-sessions-100pct-intact!"
+        sidebar_db.write_bytes(sidebar_bytes)
+
+        inv = client.post(
+            "/api/v1/onboarding/links",
+            json={
+                "email": "remote.rollback@contoso.com",
+                "display_name": "Remote Rollback User",
+                "team": "Core AI",
+                "policy_template_id": "tpl-senior",
+                "allowed_models": ["*"],
+                "recommended_harnesses": ["codex"],
+            },
+        ).json()
+        red = client.post(
+            "/api/v1/onboarding/redeem",
+            json={
+                "token": inv["token_once"],
+                "consent_confirmed": True,
+                "selected_harnesses": ["codex"],
+                "public_base_url": base_url,
+            },
+        ).json()
+        me_sess = red["me_session_token_once"]
+        boot_code = red["bootstrap_command_macos_linux"].split("code=", 1)[1].split("'", 1)[0].split('"', 1)[0].split(" ", 1)[0]
+        import httpx
+
+        boot_script = httpx.get(f"{base_url}/api/v1/onboarding/bootstrap.sh?code={boot_code}").text
+
+        env = {
+            **os.environ,
+            "HOME": str(home_dir),
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "FG_NO_BG_AGENT": "1",
+        }
+        run_boot = subprocess.run(["bash", "-c", boot_script], env=env, capture_output=True, text=True, check=True)
+        assert "Preserved existing top-level Codex default" in run_boot.stdout
+        assert (home_dir / ".foundry-guard" / "backups" / "baseline.txt").exists()
+        assert sidebar_db.read_bytes() == sidebar_bytes
+
+        fg_ctl = str(bin_dir / "fg-ctl")
+        # 1st heartbeat reports `direct` mode + snapshots to Web UI
+        subprocess.run([fg_ctl, "agent-once"], env=env, check=True)
+        me_dash1 = client.get("/api/v1/me/dashboard", headers={"X-FG-Me-Token": me_sess}).json()
+        dev1 = me_dash1["devices"][0]
+        device_id = dev1["device_id"]
+        assert dev1["active_codex_mode"] == "original_direct"
+        assert dev1["active_codex_provider"] == "azure-gaoxi-6-astra-sts"
+        assert any(s.get("is_baseline") for s in dev1["snapshots"])
+
+        # User clicks `切换默认至受管网关` (`activate_fg`) in `/me` Portal
+        enq_act = client.post(
+            f"/api/v1/me/devices/{device_id}/commands",
+            headers={"X-FG-Me-Token": me_sess},
+            json={"action": "activate_fg"},
+        )
+        assert enq_act.status_code == 200
+        assert enq_act.json()["status"] == "pending"
+
+        # Agent executes pending `activate_fg` command and reports receipt
+        subprocess.run([fg_ctl, "agent-once"], env=env, check=True)
+        switched_cfg = (codex_dir / "config.toml").read_text(encoding="utf-8")
+        assert 'model_provider = "foundry_guard"' in switched_cfg
+        assert sidebar_db.read_bytes() == sidebar_bytes
+        me_dash2 = client.get("/api/v1/me/dashboard", headers={"X-FG-Me-Token": me_sess}).json()
+        dev2 = me_dash2["devices"][0]
+        assert dev2["active_codex_mode"] == "foundry_guard"
+        assert dev2["latest_command"]["status"] == "completed"
+
+        # Admin clicks `↩ 管理端一键回滚原配置` (`rollback_baseline`) in JML Console!
+        enq_rb = client.post(
+            f"/api/v1/jml/devices/{device_id}/commands",
+            json={"action": "rollback_original"},
+        )
+        assert enq_rb.status_code == 200
+        assert enq_rb.json()["status"] == "pending"
+
+        # Agent executes `rollback_baseline` with `FG_PRESERVE_CREDS=1`, restores exact original SHA-256 config, and acks receipt!
+        subprocess.run([fg_ctl, "agent-once"], env=env, check=True)
+        restored_cfg = (codex_dir / "config.toml").read_text(encoding="utf-8")
+        assert hashlib.sha256(restored_cfg.encode("utf-8")).hexdigest() == orig_cfg_sha
+        assert (home_dir / ".foundry-guard" / "credentials.env").exists()
+        assert sidebar_db.read_bytes() == sidebar_bytes
+
+        me_dash3 = client.get("/api/v1/me/dashboard", headers={"X-FG-Me-Token": me_sess}).json()
+        dev3 = me_dash3["devices"][0]
+        assert dev3["active_codex_mode"] == "original_direct"
+        assert dev3["active_codex_provider"] == "azure-gaoxi-6-astra-sts"
+        assert dev3["latest_command"]["status"] == "completed"
+        assert "restored" in dev3["latest_command"]["result_message"].lower()
+    finally:
+        uv_srv.should_exit = True
+        th.join(timeout=3)
+
+
+
 
 
 

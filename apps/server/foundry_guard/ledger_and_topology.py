@@ -84,7 +84,7 @@ class UnifiedLedgerAndTopologyEngine:
         stream_limit: int = 200,
         workspace_mode: str = "azure_live",
     ) -> dict[str, Any]:
-        win_h = max(1, min(720, int(window_hours)))
+        win_h = max(1, min(8760, int(window_hours)))
         now_dt = datetime.now(timezone.utc).replace(microsecond=0)
         cutoff_iso = (now_dt - timedelta(hours=win_h)).isoformat()
         utc_today = now_dt.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
@@ -195,7 +195,11 @@ class UnifiedLedgerAndTopologyEngine:
         deduped_pre = deduplicate_bridge_ledger_rows(pre_ledger)
 
         filtered_ledger: list[dict[str, Any]] = []
+        empty_probes_excluded = 0
         for r in deduped_pre:
+            if int(r["status_code"]) < 400 and int(r["total_tokens"]) == 0:
+                empty_probes_excluded += 1
+                continue
             sku = dep_sku_map.get((r["resource_name"], r["deployment_name"]), "GlobalStandard")
             if int(r["status_code"]) < 400:
                 c_calc = self.telemetry.calculate_cost(
@@ -271,6 +275,9 @@ class UnifiedLedgerAndTopologyEngine:
             if reqs <= 0 and p_tok <= 0 and out_tok <= 0:
                 continue
             u_in = max(0, p_tok - cr_tok)
+            if u_in + cr_tok + out_tok <= 0:
+                empty_probes_excluded += max(1, reqs)
+                continue
             sku = dep_sku_map.get((d["resource_name"], d["deployment_name"]), "GlobalStandard")
             eff_r = max(1, reqs)
             d_tier, d_max_p = direct_tier_map.get(d["bucket_id"], ("default", 0))
@@ -756,6 +763,7 @@ class UnifiedLedgerAndTopologyEngine:
             "simulated_rows_detected": simulated_count,
             "totals": {
                 "calls": sum(r["calls"] for r in unified_stream),
+                "empty_probes_excluded": empty_probes_excluded,
                 "uncached_input_tokens": sum(r["uncached_input_tokens"] for r in unified_stream),
                 "cache_read_tokens": sum(r["cache_read_tokens"] for r in unified_stream),
                 "cache_write_tokens": sum(r["cache_write_tokens"] for r in unified_stream),
@@ -798,7 +806,7 @@ class UnifiedLedgerAndTopologyEngine:
             subscription_id=subscription_id,
         )
         gh = self.gh_copilot.get_summary(workspace_mode=workspace_mode)
-        win_h = max(1, min(720, int(window_hours)))
+        win_h = max(1, min(8760, int(window_hours)))
         cutoff_iso = (datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=win_h)).isoformat()
 
         res_stats: dict[str, dict[str, Any]] = {}
@@ -828,7 +836,7 @@ class UnifiedLedgerAndTopologyEngine:
                     "SELECT principal_email, timestamp, resource_name, deployment_name, model_name, client_tool, uncached_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, total_tokens, cost_usd, status_code, prompt_preview FROM request_ledger WHERE timestamp >= ?",
                     (cutoff_iso,),
                 ).fetchall()
-                if int(r["status_code"]) < 400
+                if int(r["status_code"]) < 400 and int(r["total_tokens"]) > 0
             ]
             deduped_topo_ledger = deduplicate_bridge_ledger_rows(raw_topo_ledger)
 
@@ -901,6 +909,8 @@ class UnifiedLedgerAndTopologyEngine:
                 eff_net = max(1, reqs_raw)
                 u_in = max(0, p_raw - cr_raw)
                 net_tot_tok = u_in + cr_raw + out_raw
+                if net_tot_tok <= 0:
+                    continue
                 d_tier, d_max_p = topo_tier_map.get(dr["bucket_id"], ("default", 0))
                 c_direct = self.telemetry.calculate_cost(
                     dr["model_name"],

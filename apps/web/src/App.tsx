@@ -107,6 +107,7 @@ export const App: React.FC = () => {
 
   const [pathFilter, setPathFilter] = useState<PathFilter>("all");
   const [windowHours, setWindowHours] = useState<TimeWindowHours>(24);
+  const [stepMinutes, setStepMinutes] = useState<number | null>(null);
   const [scopeKey, setScopeKey] = useState<string>("all");
   const [fontScale, setFontScale] = useState<"std" | "lg" | "xl">("std");
   const [devViewport, setDevViewport] = useState<"desktop" | "ipad" | "mobile">("desktop");
@@ -202,7 +203,7 @@ export const App: React.FC = () => {
     [scopeKey]
   );
 
-  const pulseKey = `${scopeKey}:${windowHours}:${pathFilter}`;
+  const pulseKey = `${scopeKey}:${windowHours}:${pathFilter}:${stepMinutes ?? "auto"}`;
   const activePulseKeyRef = useRef(pulseKey);
   activePulseKeyRef.current = pulseKey;
   const syncPollTimerRef = useRef<number | null>(null);
@@ -216,6 +217,12 @@ export const App: React.FC = () => {
     };
   }, [pulseKey]);
 
+  const buildPulseParams = useCallback((): Record<string, string> => {
+    const p: Record<string, string> = { path_filter: pathFilter, window_hours: String(windowHours) };
+    if (stepMinutes !== null) p.step_minutes = String(stepMinutes);
+    return p;
+  }, [pathFilter, stepMinutes, windowHours]);
+
   const fetchPulseScoped = useCallback(
     async (bypassCache = false, retryLeft = 3) => {
       const reqKey = pulseKey;
@@ -227,7 +234,7 @@ export const App: React.FC = () => {
       }
       try {
         const fresh = await apiFetch<PulseSummary>(
-          `/api/v1/pulse${buildScopeQuery({ path_filter: pathFilter, window_hours: String(windowHours) })}`
+          `/api/v1/pulse${buildScopeQuery(buildPulseParams())}`
         );
         if (activePulseKeyRef.current !== reqKey) return;
         pulseCacheRef.current.set(reqKey, fresh);
@@ -252,7 +259,7 @@ export const App: React.FC = () => {
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [buildScopeQuery, pathFilter, pulseKey, windowHours]
+    [buildPulseParams, buildScopeQuery, pathFilter, pulseKey, stepMinutes, windowHours]
   );
 
   const refreshPulseOnly = useCallback(async () => {
@@ -267,9 +274,7 @@ export const App: React.FC = () => {
         pulseCacheRef.current.clear();
         const [inv, p] = await Promise.all([
           apiFetch<typeof inventory>(`/api/v1/foundry/inventory${buildScopeQuery(force ? { refresh: "true" } : {})}`),
-          apiFetch<PulseSummary>(
-            `/api/v1/pulse${buildScopeQuery({ path_filter: pathFilter, window_hours: String(windowHours) })}`
-          ),
+          apiFetch<PulseSummary>(`/api/v1/pulse${buildScopeQuery(buildPulseParams())}`),
         ]);
         setInventory(inv);
         pulseCacheRef.current.set(pulseKey, p);
@@ -278,7 +283,7 @@ export const App: React.FC = () => {
         if (force) setBgActivity(null);
       }
     },
-    [buildScopeQuery, pathFilter, pulseKey, windowHours]
+    [buildPulseParams, buildScopeQuery, pulseKey]
   );
 
   const refreshPrincipalsOnly = useCallback(async () => {
@@ -292,30 +297,26 @@ export const App: React.FC = () => {
       apiFetch<typeof ledger>("/api/v1/ledger?limit=90"),
       apiFetch<{ items: Principal[] }>("/api/v1/principals"),
       apiFetch<typeof alertsData>("/api/v1/alerts"),
-      apiFetch<PulseSummary>(
-        `/api/v1/pulse${buildScopeQuery({ path_filter: pathFilter, window_hours: String(windowHours) })}`
-      ),
+      apiFetch<PulseSummary>(`/api/v1/pulse${buildScopeQuery(buildPulseParams())}`),
     ]);
     setLedger(lg);
     setPrincipals(pr.items);
     setAlertsData(al);
     pulseCacheRef.current.set(pulseKey, p);
     setPulse(p);
-  }, [buildScopeQuery, pathFilter, pulseKey, windowHours]);
+  }, [buildPulseParams, buildScopeQuery, pulseKey]);
 
   const refreshGatewaysOnly = useCallback(async () => {
     pulseCacheRef.current.clear();
     const [gw, p] = await Promise.all([
       apiFetch<{ items: never[]; archived_items?: never[] }>("/api/v1/gateways"),
-      apiFetch<PulseSummary>(
-        `/api/v1/pulse${buildScopeQuery({ path_filter: pathFilter, window_hours: String(windowHours) })}`
-      ),
+      apiFetch<PulseSummary>(`/api/v1/pulse${buildScopeQuery(buildPulseParams())}`),
     ]);
     setGateways(gw.items);
     setArchivedGateways(gw.archived_items || []);
     pulseCacheRef.current.set(pulseKey, p);
     setPulse(p);
-  }, [buildScopeQuery, pathFilter, pulseKey, windowHours]);
+  }, [buildPulseParams, buildScopeQuery, pulseKey]);
 
   const refreshCodexAndAlertsOnly = useCallback(async () => {
     const [cf, al] = await Promise.all([
@@ -339,9 +340,7 @@ export const App: React.FC = () => {
       setAuthLocked(false);
       pulseCacheRef.current.clear();
       const [p, inv, pr, lg, gw, cf, al] = await Promise.all([
-        apiFetch<PulseSummary>(
-          `/api/v1/pulse${buildScopeQuery({ path_filter: pathFilter, window_hours: String(windowHours) })}`
-        ),
+        apiFetch<PulseSummary>(`/api/v1/pulse${buildScopeQuery(buildPulseParams())}`),
         apiFetch<typeof inventory>(`/api/v1/foundry/inventory${buildScopeQuery()}`),
         apiFetch<{ items: Principal[] }>("/api/v1/principals"),
         apiFetch<typeof ledger>("/api/v1/ledger?limit=90"),
@@ -349,7 +348,7 @@ export const App: React.FC = () => {
         apiFetch<Record<string, unknown>>("/api/v1/codex/fleet"),
         apiFetch<typeof alertsData>("/api/v1/alerts"),
       ]);
-      pulseCacheRef.current.set(`${scopeKey}:${windowHours}:${pathFilter}`, p);
+      pulseCacheRef.current.set(`${scopeKey}:${windowHours}:${pathFilter}:${stepMinutes ?? "auto"}`, p);
       setPulse(p);
       setInventory(inv);
       setPrincipals(pr.items);
@@ -389,7 +388,7 @@ export const App: React.FC = () => {
     void refreshAll();
   }, [isStandaloneMePortal, refreshAll]);
 
-  // 0ms SWR effect ONLY for pathFilter & windowHours!
+  // 0ms SWR effect ONLY for pathFilter, windowHours & stepMinutes!
   const didInitRef = useRef(false);
   useEffect(() => {
     if (!didInitRef.current) {
@@ -399,7 +398,7 @@ export const App: React.FC = () => {
     if (!authLocked) {
       void fetchPulseScoped(false);
     }
-  }, [authLocked, fetchPulseScoped, pathFilter, windowHours]);
+  }, [authLocked, fetchPulseScoped, pathFilter, stepMinutes, windowHours]);
 
   const submitConsoleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -465,7 +464,7 @@ export const App: React.FC = () => {
             </div>
             <div>
               <div className="text-[14px] font-semibold tracking-tight text-[#1D1D1F]">Foundry Guard</div>
-              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance · v6.2.1</div>
+              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance · v6.3.0</div>
             </div>
           </div>
 
@@ -721,11 +720,16 @@ export const App: React.FC = () => {
                   pulse={pulse}
                   pathFilter={pathFilter}
                   windowHours={windowHours}
+                  stepMinutes={stepMinutes}
                   scopeKey={scopeKey}
                   gatewaysCount={gateways.length}
                   isRevalidating={pulseRevalidating}
                   onChangePathFilter={setPathFilter}
-                  onChangeWindowHours={setWindowHours}
+                  onChangeWindowHours={(wh) => {
+                    setStepMinutes(null);
+                    setWindowHours(wh);
+                  }}
+                  onChangeStepMinutes={setStepMinutes}
                   onRefreshPulse={refreshPulseOnly}
                   onForceCloudSync={() => refreshInventoryOnly(true)}
                   onNavigateTab={handleNavigateTab}

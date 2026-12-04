@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { formatBucketClock, formatStepPillLabel } from "./components/AnalyticsCharts";
 import { formatNumber, formatUsd } from "./lib/api";
 
 const RAW_TSX_MODULES = import.meta.glob("./**/*.tsx", {
@@ -150,5 +151,28 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
     expect(jmlSource).toContain("/offboard");
     expect(jmlSource).not.toContain("{oneTimeBackupKey}");
     expect(jmlSource).not.toContain("{body.me_session_token_once}");
+    expect(jmlSource).toContain("rollback_original");
+    expect(jmlSource).toContain("/api/v1/jml/devices/");
+    expect(jmlSource).toContain("/api/v1/me/devices/");
+    expect(jmlSource).toContain("一键回滚原配置");
+
+    expect(chartsSource).toContain("empty_probes_excluded");
+    expect(chartsSource).toContain("为什么 GPT 系列 Cache Write (CW) 为 0？");
+    expect(chartsSource).toContain("available_steps");
+    expect(pulseSource).toContain("[8760, \"1y\"]");
+  });
+
+  it("formats multi-granularity step pills and bucket clocks from 1m through 1y (1mo)", () => {
+    expect(formatStepPillLabel(1)).toBe("1m");
+    expect(formatStepPillLabel(5)).toBe("5m");
+    expect(formatStepPillLabel(15)).toBe("15m");
+    expect(formatStepPillLabel(30)).toBe("30m");
+    expect(formatStepPillLabel(60)).toBe("1h");
+    expect(formatStepPillLabel(1440)).toBe("1d");
+    expect(formatStepPillLabel(10080)).toBe("1w");
+    expect(formatStepPillLabel(43200)).toBe("1mo");
+    expect(formatBucketClock("2026-11-23T08:15:00Z", "", false, false, 5)).toBe("08:15");
+    expect(formatBucketClock("2026-11-23T00:00:00Z", "", false, true, 1440)).toBe("11-23");
+    expect(formatBucketClock("2026-11-01T00:00:00Z", "", false, true, 43200)).toBe("2026-11");
   });
 });

@@ -664,8 +664,9 @@ class TelemetryEngine:
         account_id: str | None = None,
         subscription_id: str | None = None,
         window_hours: int = 24,
+        step_minutes: int | None = None,
     ) -> dict[str, Any]:
-        win_h = max(1, min(720, int(window_hours)))
+        win_h = max(1, min(8760, int(window_hours)))
         now_utc = datetime.now(timezone.utc).replace(microsecond=0)
         cutoff_iso = (now_utc - timedelta(hours=win_h)).isoformat()
         allowed_subs = self.db.get_effective_allowed_subscription_ids()
@@ -749,7 +750,21 @@ class TelemetryEngine:
         deduped_normalized = deduplicate_bridge_ledger_rows(raw_normalized)
 
         ledger_rows: list[dict[str, Any]] = []
+        probe_by_path: dict[str, int] = {"direct": 0, "builtin": 0, "litellm": 0, "newapi": 0}
+        probe_by_model: dict[str, int] = {}
+
         for r in deduped_normalized:
+            if int(r["status_code"]) < 400 and int(r["total_tokens"]) == 0:
+                p_kind = (
+                    "litellm"
+                    if r["client_tool"] == "litellm-proxy"
+                    else ("newapi" if r["client_tool"] == "newapi-gateway" else "builtin")
+                )
+                probe_by_path[p_kind] += 1
+                m_nm = str(r["model_name"])
+                probe_by_model[m_nm] = probe_by_model.get(m_nm, 0) + 1
+                continue
+
             resolved_sku = dep_sku_map.get((r["resource_name"], r["deployment_name"]), "GlobalStandard")
             if int(r["status_code"]) < 400:
                 c_live = self.calculate_cost(
@@ -820,6 +835,11 @@ class TelemetryEngine:
             if reqs <= 0 and p_tok <= 0 and out_tok <= 0:
                 continue
             uncached_in = max(0, p_tok - cr_tok)
+            if uncached_in + cr_tok + out_tok <= 0:
+                probe_by_path["direct"] += max(1, reqs)
+                m_nm_d = str(d["model_name"])
+                probe_by_model[m_nm_d] = probe_by_model.get(m_nm_d, 0) + max(1, reqs)
+                continue
             d_sku = dep_sku_map.get((d["resource_name"], d["deployment_name"]), "GlobalStandard")
             eff_reqs = max(1, reqs)
             d_tier, d_max_prompt = direct_tier_map.get(d["bucket_id"], ("default", 0))
@@ -900,34 +920,43 @@ class TelemetryEngine:
         )
         all_paths_calls = len(builtin_rows) + len(external_rows) + sum(nd["requests_count"] for nd in net_direct_rows)
 
+        all_empty_probes = sum(probe_by_path.values())
+        ext_empty_probes = probe_by_path["litellm"] + probe_by_path["newapi"]
+
         three_path_sources = {
             "all_combined": {
                 "calls": all_paths_calls,
+                "empty_probes": all_empty_probes,
                 "tokens": all_paths_tokens,
                 "cost_usd": all_paths_cost,
             },
             "builtin_gateway": {
                 "calls": len(builtin_rows),
+                "empty_probes": probe_by_path["builtin"],
                 "tokens": sum(int(r["total_tokens"]) for r in builtin_rows),
                 "cost_usd": round(sum(float(r["cost_usd"]) for r in builtin_rows), 4),
             },
             "litellm_gateway": {
                 "calls": len(litellm_rows),
+                "empty_probes": probe_by_path["litellm"],
                 "tokens": sum(int(r["total_tokens"]) for r in litellm_rows),
                 "cost_usd": round(sum(float(r["cost_usd"]) for r in litellm_rows), 4),
             },
             "newapi_gateway": {
                 "calls": len(newapi_rows),
+                "empty_probes": probe_by_path["newapi"],
                 "tokens": sum(int(r["total_tokens"]) for r in newapi_rows),
                 "cost_usd": round(sum(float(r["cost_usd"]) for r in newapi_rows), 4),
             },
             "external_gateways": {
                 "calls": len(external_rows),
+                "empty_probes": ext_empty_probes,
                 "tokens": sum(int(r["total_tokens"]) for r in external_rows),
                 "cost_usd": round(sum(float(r["cost_usd"]) for r in external_rows), 4),
             },
             "azure_monitor_direct": {
                 "calls": sum(nd["requests_count"] for nd in net_direct_rows),
+                "empty_probes": probe_by_path["direct"],
                 "prompt_tokens": sum(nd["uncached_input_tokens"] + nd["cache_read_tokens"] for nd in net_direct_rows),
                 "cache_read_tokens": sum(nd["cache_read_tokens"] for nd in net_direct_rows),
                 "output_tokens": sum(nd["output_tokens"] for nd in net_direct_rows),
@@ -958,6 +987,12 @@ class TelemetryEngine:
         ]
 
         tot_reqs = len(active_ledger) + sum(d["requests_count"] for d in active_direct)
+        active_empty_probes = (
+            (probe_by_path["builtin"] if inc_builtin else 0)
+            + (probe_by_path["litellm"] if inc_litellm else 0)
+            + (probe_by_path["newapi"] if inc_newapi else 0)
+            + (probe_by_path["direct"] if inc_direct else 0)
+        )
         u_in = sum(int(r["uncached_input_tokens"]) for r in active_ledger) + sum(d["uncached_input_tokens"] for d in active_direct)
         c_read = sum(int(r["cache_read_tokens"]) for r in active_ledger) + sum(d["cache_read_tokens"] for d in active_direct)
         c_write = sum(int(r["cache_write_tokens"]) for r in active_ledger)
@@ -1157,7 +1192,7 @@ class TelemetryEngine:
                     "long_context_calls": v["long_context_calls"],
                     "avg_prompt_per_call": avg_p,
                     "pricing_tier_badge": tier_badge,
-                    "zero_token_calls": v["zero_token_calls"],
+                    "zero_token_calls": v["zero_token_calls"] + probe_by_model.get(v["model_name"], 0),
                     "uncached_input_tokens": v["uncached_input_tokens"],
                     "cache_read_tokens": v["cache_read_tokens"],
                     "cache_write_tokens": v["cache_write_tokens"],
@@ -1205,15 +1240,38 @@ class TelemetryEngine:
             reverse=True,
         )
 
-        # Adaptive Time-Series Buckets (1h -> 4x15m, 6h -> 24x15m, 24h -> 24x1h, 7d -> 28x6h)
-        if win_h <= 1:
-            step_mins, bucket_cnt = 15, 4
-        elif win_h <= 6:
-            step_mins, bucket_cnt = 15, 24
-        elif win_h <= 24:
-            step_mins, bucket_cnt = 60, 24
+        # Adaptive + User-Selectable Time-Series Buckets (1m, 5m, 15m, 30m, 1h, 6h, 1d, 1w, 1mo across 1h..1y)
+        candidate_steps = [1, 5, 15, 30, 60, 360, 1440, 10080, 43200]
+        win_mins = win_h * 60
+        available_steps = [s for s in candidate_steps if 2 <= ((win_mins + s - 1) // s) <= 180]
+        if not available_steps:
+            available_steps = [60]
+
+        if step_minutes is not None and int(step_minutes) > 0:
+            req_step = int(step_minutes)
+            # Clamp to safe bucket count (2..180) so SVG DOM never explodes on large windows
+            if ((win_mins + req_step - 1) // req_step) > 180:
+                step_mins = available_steps[0]
+            elif ((win_mins + req_step - 1) // req_step) < 2:
+                step_mins = available_steps[-1]
+            else:
+                step_mins = req_step
+            bucket_cnt = max(2, min(180, (win_mins + step_mins - 1) // step_mins))
         else:
-            step_mins, bucket_cnt = 360, max(12, min(40, (win_h * 60) // 360))
+            if win_h <= 1:
+                step_mins, bucket_cnt = 15, 4
+            elif win_h <= 6:
+                step_mins, bucket_cnt = 15, 24
+            elif win_h <= 24:
+                step_mins, bucket_cnt = 60, 24
+            elif win_h <= 168:
+                step_mins, bucket_cnt = 360, max(12, min(40, win_mins // 360))
+            elif win_h <= 720:
+                step_mins, bucket_cnt = 1440, max(7, win_mins // 1440)
+            elif win_h <= 2160:
+                step_mins, bucket_cnt = 1440, max(14, min(120, win_mins // 1440))
+            else:
+                step_mins, bucket_cnt = 43200, max(6, min(24, round(win_mins / 43200)))
 
         epoch_sec = int(now_utc.timestamp())
         step_sec = step_mins * 60
@@ -1224,12 +1282,23 @@ class TelemetryEngine:
         for idx in range(bucket_cnt):
             b_sec = start_bucket_sec + idx * step_sec
             dt_b = datetime.fromtimestamp(b_sec, tz=timezone.utc)
-            lbl_utc = dt_b.strftime("%m-%d %H:%M") if win_h > 24 else dt_b.strftime("%H:%M")
+            if step_mins >= 43200:
+                lbl_utc = dt_b.strftime("%Y-%m")
+            elif step_mins >= 1440:
+                lbl_utc = dt_b.strftime("%m-%d")
+            elif win_h > 24:
+                lbl_utc = dt_b.strftime("%m-%d %H:%M")
+            else:
+                lbl_utc = dt_b.strftime("%H:%M")
             ts_buckets.append(
                 {
                     "_start_sec": b_sec,
                     "bucket_iso": dt_b.isoformat(),
-                    "hour_key": dt_b.strftime("%Y-%m-%dT%H:%M") if step_mins < 60 else dt_b.strftime("%Y-%m-%dT%H"),
+                    "hour_key": (
+                        dt_b.strftime("%Y-%m-%dT%H:%M")
+                        if step_mins < 60
+                        else (dt_b.strftime("%Y-%m-%d") if step_mins >= 1440 else dt_b.strftime("%Y-%m-%dT%H"))
+                    ),
                     "label": lbl_utc,
                     "direct_calls": 0,
                     "builtin_calls": 0,
@@ -1346,6 +1415,8 @@ class TelemetryEngine:
         timeseries_meta = {
             "window_hours": win_h,
             "step_minutes": step_mins,
+            "available_steps": available_steps,
+            "direct_min_step_minutes": 15,
             "bucket_count": bucket_cnt,
             "peak_tokens": peak_tok_b["total_tokens"] if peak_tok_b else 0,
             "peak_tokens_iso": peak_tok_b["bucket_iso"] if peak_tok_b and peak_tok_b["total_tokens"] > 0 else None,
@@ -1429,6 +1500,7 @@ class TelemetryEngine:
             "security_findings": findings,
             "window_24h": {
                 "total_requests": tot_reqs,
+                "empty_probes_excluded": active_empty_probes,
                 "uncached_input_tokens": u_in,
                 "cache_read_tokens": c_read,
                 "cache_write_tokens": c_write,

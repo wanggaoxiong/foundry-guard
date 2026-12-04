@@ -52,6 +52,9 @@ from .schemas import (
     CostSimulationRequest,
     DeploymentCreateRequest,
     DeploymentScaleRequest,
+    DeviceCommandAckRequest,
+    DeviceCommandCreateRequest,
+    DeviceHeartbeatRequest,
     GatewayBootstrapRequest,
     GatewayDomainConfigRequest,
     GatewayRotateKeysRequest,
@@ -508,7 +511,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.get("/api/v1/topology/live")
     def get_live_architecture_topology(
-        window_hours: int = Query(default=24, ge=1, le=720),
+        window_hours: int = Query(default=24, ge=1, le=8760),
         account_id: str | None = None,
         subscription_id: str | None = None,
     ) -> dict[str, Any]:
@@ -603,13 +606,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.get("/api/v1/pulse")
     def get_pulse(
         path_filter: str = Query(default="all", pattern="^(all|direct|builtin|litellm|newapi|external)$"),
-        window_hours: int = Query(default=24, ge=1, le=720),
+        window_hours: int = Query(default=24, ge=1, le=8760),
+        step_minutes: int | None = Query(default=None, ge=1, le=43200),
         account_id: str | None = None,
         subscription_id: str | None = None,
     ) -> dict[str, Any]:
         b = ctx()
         inv = None
-        target_lb = max(24, min(168, window_hours))
+        target_lb = max(24, min(2160, window_hours))
         if active_mode["mode"] == "azure_live" and not is_twin:
             inv = b.azure_ctl.sync_azure_inventory(
                 force_refresh=False,
@@ -633,15 +637,16 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 account_id=account_id,
                 subscription_id=subscription_id,
                 window_hours=window_hours,
+                step_minutes=step_minutes,
             ),
         }
 
     @app.post("/api/v1/telemetry/sync-cloud-monitor")
-    def trigger_cloud_monitor_sync(window_hours: int = Query(default=24, ge=1, le=720)) -> dict[str, Any]:
+    def trigger_cloud_monitor_sync(window_hours: int = Query(default=24, ge=1, le=8760)) -> dict[str, Any]:
         b = ctx()
         if active_mode["mode"] == "azure_live" and not is_twin:
             b.azure_ctl.sync_azure_inventory(force_refresh=False)
-        res = b.collector.sync_azure_monitor_metrics(force=True, lookback_hours=max(24, min(168, window_hours)))
+        res = b.collector.sync_azure_monitor_metrics(force=True, lookback_hours=max(24, min(2160, window_hours)))
         return {
             **res,
             "three_path_sources": b.telemetry.get_pulse_summary(window_hours=window_hours)["three_path_sources"],
@@ -883,7 +888,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.get("/api/v1/ledger/analytics")
     def get_ledger_five_dim_analytics(
-        window_hours: int = Query(default=168, ge=1, le=720),
+        window_hours: int = Query(default=168, ge=1, le=8760),
         include_simulated: bool = True,
         region: str = "",
         model_name: str = "",
@@ -2126,6 +2131,26 @@ def create_app(db_path: str | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.post("/api/v1/jml/devices/{device_id}/commands")
+    def admin_enqueue_device_command_api(device_id: str, req: DeviceCommandCreateRequest) -> dict[str, Any]:
+        b = ctx()
+        with b.db.connect() as conn:
+            d_row = conn.execute(
+                "SELECT principal_id FROM principal_devices WHERE device_id = ? AND status = 'active' LIMIT 1",
+                (device_id,),
+            ).fetchone()
+        if not d_row:
+            raise HTTPException(status_code=404, detail=f"Active device '{device_id}' not found")
+        try:
+            return b.ecosystem.enqueue_device_command(
+                principal_id=str(d_row["principal_id"]),
+                device_id=device_id,
+                req=req,
+                requested_by="admin_console",
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.get("/api/v1/admin/me-preview/{principal_id}")
     def admin_preview_employee_me_dashboard_api(principal_id: str, response: Response, window_hours: int = 168) -> dict[str, Any]:
         """Zero-Key Admin Read-Only Preview: lets IT Admin inspect any employee's `/me` 5W1H view without knowing their plaintext `fg-vk-*`!"""
@@ -2271,6 +2296,45 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def upload_employee_client_posture_api(request: Request, req: MeClientPostureUploadRequest) -> dict[str, Any]:
         p = _require_employee_principal(request)
         return ctx().ecosystem.upload_client_posture(p, req)
+
+    @app.post("/api/v1/me/device-heartbeat")
+    def employee_device_heartbeat_api(request: Request, req: DeviceHeartbeatRequest, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        p = _require_employee_principal(request)
+        return ctx().ecosystem.handle_device_heartbeat(p, req)
+
+    @app.post("/api/v1/me/devices/{device_id}/commands")
+    def employee_enqueue_device_command_api(
+        device_id: str,
+        request: Request,
+        req: DeviceCommandCreateRequest,
+        response: Response,
+    ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        p = _require_employee_principal(request)
+        try:
+            return ctx().ecosystem.enqueue_device_command(
+                principal_id=str(p["id"]),
+                device_id=device_id,
+                req=req,
+                requested_by=str(p["email"]),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/v1/me/device-commands/{command_id}/ack")
+    def employee_ack_device_command_api(
+        command_id: str,
+        request: Request,
+        req: DeviceCommandAckRequest,
+        response: Response,
+    ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        p = _require_employee_principal(request)
+        try:
+            return ctx().ecosystem.ack_device_command(p, command_id, req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/v1/me/burst-grants")
     def create_employee_burst_grant_api(request: Request, req: BurstGrantCreateRequest) -> dict[str, Any]:

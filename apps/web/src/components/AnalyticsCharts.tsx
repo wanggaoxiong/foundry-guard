@@ -25,21 +25,43 @@ const PATH_LABEL_MAP: Record<PathFilter, string> = {
   external: "远端代理合流 (LiteLLM/NewAPI)",
 };
 
-export function formatBucketClock(bucketIso?: string | null, fallbackLabel?: string, useLocalTz = true, showDate = false): string {
+export function formatStepPillLabel(stepMins: number): string {
+  if (stepMins < 60) return `${stepMins}m`;
+  if (stepMins === 60) return "1h";
+  if (stepMins < 1440) return `${Math.round(stepMins / 60)}h`;
+  if (stepMins === 1440) return "1d";
+  if (stepMins === 10080) return "1w";
+  if (stepMins >= 43200) return "1mo";
+  return `${Math.round(stepMins / 1440)}d`;
+}
+
+export function formatBucketClock(
+  bucketIso?: string | null,
+  fallbackLabel?: string,
+  useLocalTz = true,
+  showDate = false,
+  stepMinutes = 60
+): string {
   if (!bucketIso) return fallbackLabel || "--:--";
   const dt = new Date(bucketIso);
   if (Number.isNaN(dt.getTime())) return fallbackLabel || "--:--";
   if (!useLocalTz) {
+    const yy = dt.getUTCFullYear();
     const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
     const dd = String(dt.getUTCDate()).padStart(2, "0");
     const hh = String(dt.getUTCHours()).padStart(2, "0");
     const mi = String(dt.getUTCMinutes()).padStart(2, "0");
+    if (stepMinutes >= 43200) return `${yy}-${mm}`;
+    if (stepMinutes >= 1440) return `${mm}-${dd}`;
     return showDate ? `${mm}-${dd} ${hh}:${mi}` : `${hh}:${mi}`;
   }
+  const yy = dt.getFullYear();
   const mm = String(dt.getMonth() + 1).padStart(2, "0");
   const dd = String(dt.getDate()).padStart(2, "0");
   const hh = String(dt.getHours()).padStart(2, "0");
   const mi = String(dt.getMinutes()).padStart(2, "0");
+  if (stepMinutes >= 43200) return `${yy}-${mm}`;
+  if (stepMinutes >= 1440) return `${mm}-${dd}`;
   return showDate ? `${mm}-${dd} ${hh}:${mi}` : `${hh}:${mi}`;
 }
 
@@ -52,7 +74,9 @@ export const TrendTimeSeriesCard: React.FC<{
   window24h: PulseSummary["window_24h"];
   pathFilter: PathFilter;
   useLocalTz: boolean;
-}> = ({ buckets, meta, window24h: w, pathFilter, useLocalTz }) => {
+  selectedStepMinutes?: number | null;
+  onSelectStepMinutes?: (sm: number | null) => void;
+}> = ({ buckets, meta, window24h: w, pathFilter, useLocalTz, selectedStepMinutes = null, onSelectStepMinutes }) => {
   const [chartType, setChartType] = useState<"area" | "bar">("area");
   const [metric, setMetric] = useState<"cost" | "tokens" | "calls">("tokens");
   const [seriesMode, setSeriesMode] = useState<"four_d" | "paths">("four_d");
@@ -224,12 +248,9 @@ export const TrendTimeSeriesCard: React.FC<{
   }, [buckets.length, metric, w]);
 
   const peakBucket = peakIdx >= 0 ? buckets[peakIdx] : null;
-  const stepUnitLabel =
-    (meta?.step_minutes || 60) < 60
-      ? `每 ${meta?.step_minutes}m`
-      : (meta?.step_minutes || 60) === 60
-      ? "每小时"
-      : `每 ${(meta?.step_minutes || 360) / 60}h`;
+  const effStepMins = meta?.step_minutes || 60;
+  const stepUnitLabel = `每 ${formatStepPillLabel(effStepMins)}`;
+  const availSteps = meta?.available_steps && meta.available_steps.length > 0 ? meta.available_steps : [effStepMins];
 
   const W = 760;
   const H = 216;
@@ -273,9 +294,41 @@ export const TrendTimeSeriesCard: React.FC<{
               />
             </h3>
           </div>
-          <p className="text-[12px] text-[#86868B] mt-0.5">
-            当前粒度：{stepUnitLabel}聚合 · 坐标时区：{useLocalTz ? "本地时间" : "UTC 标准时间"}
-          </p>
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-[11.5px] text-[#86868B]">
+            <span>
+              当前粒度：{stepUnitLabel}聚合 · 时区：{useLocalTz ? "本地时间" : "UTC"}
+            </span>
+            {onSelectStepMinutes && availSteps.length > 1 && (
+              <div className="inline-flex flex-wrap items-center gap-0.5 rounded-lg bg-[#F5F5F7] p-0.5 font-mono-tabular text-[10.5px]">
+                <button
+                  type="button"
+                  onClick={() => onSelectStepMinutes(null)}
+                  className={`rounded-md px-2 py-0.5 transition ${
+                    selectedStepMinutes === null ? "bg-white text-[#1D1D1F] font-semibold shadow-2xs" : "text-[#515154] hover:text-[#1D1D1F]"
+                  }`}
+                >
+                  自动
+                </button>
+                {availSteps.map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => onSelectStepMinutes(st)}
+                    className={`rounded-md px-2 py-0.5 transition ${
+                      selectedStepMinutes === st ? "bg-white text-[#1D1D1F] font-semibold shadow-2xs" : "text-[#515154] hover:text-[#1D1D1F]"
+                    }`}
+                  >
+                    {formatStepPillLabel(st)}
+                  </button>
+                ))}
+              </div>
+            )}
+            {effStepMins < 15 && (pathFilter === "all" || pathFilter === "direct") && (
+              <span className="text-[10.5px] text-[#86868B]">
+                (注：云端直连按 Azure 15m 桶对齐，受控网关精确到分钟)
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -371,9 +424,12 @@ export const TrendTimeSeriesCard: React.FC<{
 
         <div className="rounded-xl bg-white px-3.5 py-2.5 border border-black/[0.04]">
           <div className="text-[11px] text-[#86868B]">区间合计 ({metric === "cost" ? "金额" : metric === "calls" ? "请求" : "四维吞吐"})</div>
-          <div className="mt-0.5 flex items-baseline gap-2 font-mono-tabular">
+          <div className="mt-0.5 flex flex-wrap items-baseline gap-x-2 gap-y-0.5 font-mono-tabular">
             <span className="text-[18px] font-semibold text-[#1D1D1F]">{periodSum}</span>
-            <span className="text-[11px] text-[#86868B]">{w.total_requests} reqs</span>
+            <span className="text-[11px] text-[#86868B] whitespace-nowrap">{w.total_requests} 有效请求</span>
+            {(w.empty_probes_excluded || 0) > 0 && (
+              <span className="text-[10px] text-[#86868B] whitespace-nowrap">· 已剥离 {w.empty_probes_excluded} 空探针</span>
+            )}
           </div>
           <div className="mt-0.5 font-mono-tabular text-[9.5px] text-[#86868B] truncate">
             In {formatNumber(w.uncached_input_tokens)} · CR {formatNumber(w.cache_read_tokens)} · CW {formatNumber(w.cache_write_tokens)} · Out {formatNumber(w.output_tokens)}
@@ -389,7 +445,7 @@ export const TrendTimeSeriesCard: React.FC<{
           </div>
           <div className="mt-0.5 font-mono-tabular text-[10px] text-[#86868B] truncate">
             {peakBucket && rawPeak > 0
-              ? `@ ${formatBucketClock(peakBucket.bucket_iso, peakBucket.label, useLocalTz, showDateInTick)} · 均 ${avgPerSlot}`
+              ? `@ ${formatBucketClock(peakBucket.bucket_iso, peakBucket.label, useLocalTz, showDateInTick, effStepMins)} · 均 ${avgPerSlot}`
               : `均 ${avgPerSlot}`}
           </div>
         </div>
@@ -442,7 +498,7 @@ export const TrendTimeSeriesCard: React.FC<{
 
         {hovered ? (
           <div className="rounded-full bg-[#1D1D1F] px-3 py-1 text-white">
-            {formatBucketClock(hovered.bucket_iso, hovered.label, useLocalTz, true)} · 合计{" "}
+            {formatBucketClock(hovered.bucket_iso, hovered.label, useLocalTz, true, effStepMins)} · 合计{" "}
             {formatMetricFull(getVisibleTotal(hovered))} (
             {activeSeries.map((s) => `${s.shortLabel} ${formatMetricCompact(s.getVal(hovered))}`).join(" / ")})
           </div>
@@ -584,7 +640,7 @@ export const TrendTimeSeriesCard: React.FC<{
                 )}
                 {showTick && (
                   <text x={x} y={H - 7} textAnchor="middle" className="fill-[#86868B] text-[10px] font-mono-tabular">
-                    {formatBucketClock(b.bucket_iso, b.label, useLocalTz, showDateInTick)}
+                    {formatBucketClock(b.bucket_iso, b.label, useLocalTz, showDateInTick, effStepMins)}
                   </text>
                 )}
                 <rect
@@ -759,7 +815,13 @@ export const Model4DBreakdownCard: React.FC<{
                 <th className="px-3 py-2.5 font-medium text-right">调用次数</th>
                 <th className="px-3 py-2.5 font-medium text-right">Input (未命中)</th>
                 <th className="px-3 py-2.5 font-medium text-right">Cache Read</th>
-                <th className="px-3 py-2.5 font-medium text-right">Cache Write</th>
+                <th className="px-3 py-2.5 font-medium text-right">
+                  Cache Write
+                  <HelpTip
+                    term="为什么 GPT 系列 Cache Write (CW) 为 0？"
+                    what="完全正常：OpenAI / Azure GPT 全系采用免费自动前缀缓存（无建库费，官方 API 不收也不返回 CW，命中后直接省钱记入 Cache Read）；仅 Anthropic Claude 模型会产生显式 1.25x 缓存写入费 (CW)。"
+                  />
+                </th>
                 <th className="px-3 py-2.5 font-medium text-right">Output 输出</th>
                 <th className="px-4 py-2.5 font-medium text-right">实付总额 · 单价依据</th>
               </tr>
@@ -836,8 +898,8 @@ export const Model4DBreakdownCard: React.FC<{
                       <td className="px-3 py-3 text-right font-mono-tabular">
                         <div className="font-semibold text-[#1D1D1F]">{m.calls}</div>
                         {(m.zero_token_calls || 0) > 0 && (
-                          <div className="text-[10px] text-[#86868B]" title="包含未产生计费 Token 的预检、连接探测或空请求">
-                            {m.total_tokens === 0 ? "0-tok 预检/探针" : `含 ${m.zero_token_calls} 空探针`}
+                          <div className="text-[10px] text-[#86868B]" title="已从主调用数与趋势图中剥离 0-token 控制面同步/连接预检，不污染真实推理次数">
+                            {m.total_tokens === 0 ? "0-tok 预检/探针" : `已剥离 ${m.zero_token_calls} 空探针`}
                           </div>
                         )}
                       </td>

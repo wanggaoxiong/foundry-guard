@@ -398,9 +398,32 @@ class OmniTelemetryCollector:
                     "completion_tokens": int(item.get("completion_tokens") or 0),
                 }
 
+            status_code = 200 if str(item.get("status", "success")).lower() != "failure" else 500
+            call_type = str(item.get("call_type") or "").lower()
+            tot_est_tok = (
+                int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+                + int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+                + int(item.get("total_tokens") or 0)
+            )
+            is_mgmt_or_empty_probe = (
+                call_type in ("health_check", "key_generate", "model_new", "model_delete", "model_info", "pass_through_endpoint")
+                or (status_code < 400 and tot_est_tok == 0)
+            )
+            if is_mgmt_or_empty_probe:
+                with self.db.connect() as conn:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO ingested_external_logs (
+                            external_uid, node_id, ledger_id, ingested_at
+                        ) VALUES (?, ?, ?, ?)
+                        """,
+                        (ext_uid, node_id, "skipped_zero_token_probe", utc_now_iso()),
+                    )
+                skipped_dup += 1
+                continue
+
             latency_ms = int(float(item.get("response_time") or 0.85) * (1000 if float(item.get("response_time") or 0.85) < 60 else 1))
             ttft_ms = max(40, int(latency_ms * 0.28))
-            status_code = 200 if str(item.get("status", "success")).lower() != "failure" else 500
             raw_ts = item.get("startTime") or item.get("created_at")
             override_ts = str(raw_ts)[:19] + "+00:00" if isinstance(raw_ts, str) and len(raw_ts) >= 19 else None
 

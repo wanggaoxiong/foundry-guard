@@ -1,7 +1,7 @@
 export type SecurityMode = "entra_rbac" | "key_vault" | "auto_rotation";
 export type WorkspaceMode = "azure_live" | "demo_sandbox";
 export type PathFilter = "all" | "direct" | "builtin" | "litellm" | "newapi" | "external";
-export type TimeWindowHours = 1 | 6 | 24 | 168;
+export type TimeWindowHours = 1 | 6 | 24 | 168 | 720 | 8760;
 export type TabId =
   | "pulse"
   | "studio"
@@ -53,13 +53,14 @@ export interface Watermark {
 }
 
 export interface ThreePathSources {
-  all_combined?: { calls: number; tokens: number; cost_usd: number };
-  builtin_gateway: { calls: number; tokens: number; cost_usd: number };
-  litellm_gateway?: { calls: number; tokens: number; cost_usd: number };
-  newapi_gateway?: { calls: number; tokens: number; cost_usd: number };
-  external_gateways: { calls: number; tokens: number; cost_usd: number };
+  all_combined?: { calls: number; empty_probes?: number; tokens: number; cost_usd: number };
+  builtin_gateway: { calls: number; empty_probes?: number; tokens: number; cost_usd: number };
+  litellm_gateway?: { calls: number; empty_probes?: number; tokens: number; cost_usd: number };
+  newapi_gateway?: { calls: number; empty_probes?: number; tokens: number; cost_usd: number };
+  external_gateways: { calls: number; empty_probes?: number; tokens: number; cost_usd: number };
   azure_monitor_direct: {
     calls: number;
+    empty_probes?: number;
     prompt_tokens: number;
     cache_read_tokens: number;
     output_tokens: number;
@@ -142,6 +143,8 @@ export interface TimeSeriesBucket {
 export interface TimeSeriesMeta {
   window_hours: number;
   step_minutes: number;
+  available_steps?: number[];
+  direct_min_step_minutes?: number;
   bucket_count: number;
   peak_tokens: number;
   peak_tokens_iso?: string | null;
@@ -274,6 +277,7 @@ export interface PulseSummary {
   }>;
   window_24h: {
     total_requests: number;
+    empty_probes_excluded?: number;
     uncached_input_tokens: number;
     cache_read_tokens: number;
     cache_write_tokens: number;

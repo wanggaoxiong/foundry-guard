@@ -650,8 +650,12 @@ WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo mult
     echo "[foundry-guard] ✓ Imported migration bundle and verified service healthy on ${HOST}:${PORT}!"
     ;;
 
+  docker-autoupdate)
+    exec "${REPO_DIR}/fg-deploy.sh" up --port "$PORT"
+    ;;
+
   *)
-    echo "Unknown command: $ACTION (expected install|uninstall|start|stop|restart|reload|upgrade|export-bundle|import-bundle|enable|disable|status|logs)" >&2
+    echo "Unknown command: $ACTION (expected install|uninstall|start|stop|restart|reload|upgrade|docker-autoupdate|export-bundle|import-bundle|enable|disable|status|logs)" >&2
     exit 1
     ;;
 esac

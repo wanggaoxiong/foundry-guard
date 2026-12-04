@@ -25,6 +25,7 @@ import { CapabilityCompassStrip } from "./components/LiveTopologyDiagram";
 import { SentinelDefenseView } from "./components/SentinelDefenseView";
 import { UnifiedLedgerHubView } from "./components/UnifiedLedgerHubView";
 import { MaskedSecretInput } from "./components/ActionPrimitives";
+import { DeploymentStatusPill } from "./components/DeploymentStatusPill";
 import type {
   AlertEventItem,
   AlertRetentionPolicy,
@@ -464,7 +465,7 @@ export const App: React.FC = () => {
             </div>
             <div>
               <div className="text-[14px] font-semibold tracking-tight text-[#1D1D1F]">Foundry Guard</div>
-              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance · v6.3.0</div>
+              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance</div>
             </div>
           </div>
 
@@ -472,7 +473,7 @@ export const App: React.FC = () => {
             <OmniVoiceCapsule onNavigateTab={handleNavigateTab} onRefreshAll={refreshAll} />
           </div>
 
-          <div className="order-2 flex items-center gap-2 md:order-3 shrink-0">
+          <div className="order-2 flex items-center gap-1.5 sm:gap-2 md:order-3 shrink-0">
             {bgActivity && (
               <span className="hidden xl:inline-flex items-center gap-1.5 rounded-full bg-[#0071E3]/10 px-3 py-1 text-[11px] font-medium text-[#0071E3]">
                 <Loader2 className="h-3 w-3 animate-spin" /> {bgActivity}
@@ -484,7 +485,7 @@ export const App: React.FC = () => {
                 value={scopeKey}
                 onChange={(e) => setScopeKey(e.target.value)}
                 aria-label="按账号或订阅全局筛选"
-                className="max-w-36 sm:max-w-48 rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 py-1 text-[11px] font-medium text-[#1D1D1F]"
+                className="hidden sm:block sm:max-w-48 rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 py-1 text-[11px] font-medium text-[#1D1D1F]"
               >
                 <option value="all">全部已勾选订阅</option>
                 {inventory.accounts
@@ -517,12 +518,21 @@ export const App: React.FC = () => {
               title="点击切换真实 Azure 环境 / 演示沙箱"
             >
               <span
-                className={`h-1.5 w-1.5 rounded-full ${
+                className={`h-1.5 w-1.5 rounded-full shrink-0 ${
                   inventory?.workspace_mode === "demo_sandbox" ? "bg-amber-500" : "bg-emerald-500"
                 }`}
               />
-              {inventory?.workspace_mode === "demo_sandbox" ? "Demo" : "Azure Live"}
+              {inventory?.workspace_mode === "demo_sandbox" ? (
+                "Demo"
+              ) : (
+                <span className="whitespace-nowrap">
+                  <span className="hidden sm:inline">Azure Live</span>
+                  <span className="sm:hidden">Live</span>
+                </span>
+              )}
             </button>
+
+            <DeploymentStatusPill />
 
             {/* Dev-Only Viewport Switcher (Shown strictly when ?dev=1 is present; normal UI auto-adapts responsively) */}
             {isDevViewportToggleEnabled && (

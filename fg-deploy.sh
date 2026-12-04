@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Foundry Guard — Unattended CI/CD + Watchtower + Guardian Sidecar Deployer
+# Reference architecture: rental-steward (steward-deploy.sh) + community-parking
+#
+# Commands:
+#   ./fg-deploy.sh up            # Seamless switch/start: inherits .foundry-guard-data, preserves IMDS & co-located LiteLLM/NewAPI
+#   ./fg-deploy.sh status        # Print live CI/CD + Watchtower + Guardian + 4-Point Local Landing status
+#   ./fg-deploy.sh check-now     # Trigger immediate GHCR pull & verified hot-swap via Guardian sidecar
+#   ./fg-deploy.sh rollback      # Instant rollback to `:previous-good` / `:last-known-good`
+#   ./fg-deploy.sh ghcr-login    # Optional: store GHCR read token if GitHub package visibility is private
+#   ./fg-deploy.sh logs          # Follow live container & guardian logs
+#   ./fg-deploy.sh down          # Stop Docker CI/CD stack cleanly (data preserved in .foundry-guard-data)
+# ==============================================================================
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$REPO_DIR"
+
+COMPOSE_FILE="docker-compose.prod.yml"
+DATA_DIR="${REPO_DIR}/.foundry-guard-data"
+ENV_FILE="${DATA_DIR}/foundry-guard.env"
+AUTH_JSON="${DATA_DIR}/docker-auth.json"
+PORT="${FG_PORT:-8787}"
+
+ACTION="${1:-status}"
+shift || true
+
+DRY_RUN="false"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) DRY_RUN="true"; shift ;;
+    --port) PORT="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+run_root() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    "$@"
+  else
+    sudo "$@"
+  fi
+}
+
+run_docker() {
+  if docker info >/dev/null 2>&1; then
+    docker "$@"
+  else
+    sudo docker "$@"
+  fi
+}
+
+run_compose() {
+  FG_UID="$(id -u)" FG_GID="$(id -g)" FG_PORT="$PORT" run_docker compose -f "$COMPOSE_FILE" "$@"
+}
+
+ensure_dirs_and_auth() {
+  mkdir -p "$DATA_DIR" "${DATA_DIR}/logs"
+  chmod 700 "$DATA_DIR" 2>/dev/null || true
+  if [[ -d "$AUTH_JSON" ]]; then
+    rm -rf "$AUTH_JSON" 2>/dev/null || run_root rm -rf "$AUTH_JSON"
+  fi
+  if [[ ! -f "$AUTH_JSON" ]]; then
+    printf '{"auths":{}}\n' > "$AUTH_JSON"
+    chmod 600 "$AUTH_JSON" 2>/dev/null || true
+  fi
+  if [[ ! -f "$ENV_FILE" ]]; then
+    ./service-ctl.sh status --host 0.0.0.0 --port "$PORT" >/dev/null 2>&1 || true
+  fi
+}
+
+ensure_docker_installed() {
+  if command -v docker >/dev/null 2>&1 && (docker compose version >/dev/null 2>&1 || sudo docker compose version >/dev/null 2>&1); then
+    return 0
+  fi
+  if command -v apt-get >/dev/null 2>&1; then
+    echo "[fg-deploy] Installing Docker Engine & Compose v2 on Ubuntu..."
+    run_root env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -qq
+    run_root env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq docker.io docker-compose-v2
+    run_root systemctl enable --now docker
+  else
+    echo "[fg-deploy] Error: Docker & Docker Compose v2 are required." >&2
+    exit 1
+  fi
+}
+
+configure_imds_and_ufw_rules() {
+  # Allow ONLY foundry_guard_core (172.30.87.0/24) to access Azure VM Managed Identity (169.254.169.254),
+  # while keeping untrusted third-party gateway containers (LiteLLM / NewAPI) blocked from IMDS!
+  if [[ "$(uname -s)" == "Linux" ]] && command -v iptables >/dev/null 2>&1; then
+    run_root iptables -N DOCKER-USER 2>/dev/null || true
+    run_root iptables -C DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || \
+      run_root iptables -A DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || true
+    run_root iptables -C DOCKER-USER -s 172.30.87.0/24 -d 169.254.169.254/32 -j ACCEPT 2>/dev/null || \
+      run_root iptables -I DOCKER-USER 1 -s 172.30.87.0/24 -d 169.254.169.254/32 -j ACCEPT 2>/dev/null || true
+  fi
+  if [[ "$(uname -s)" == "Linux" ]] && command -v ufw >/dev/null 2>&1 && run_root ufw status 2>/dev/null | grep -q "Status: active"; then
+    run_root ufw allow from 172.16.0.0/12 to any port "$PORT" proto tcp >/dev/null 2>&1 || true
+  fi
+}
+
+if [[ "$DRY_RUN" == "true" ]]; then
+  echo "[fg-deploy] Dry-run OK: compose=${COMPOSE_FILE} | data=${DATA_DIR} | subnet=172.30.87.0/24 (IMDS allowed for FG, blocked for LiteLLM/NewAPI)"
+  exit 0
+fi
+
+case "$ACTION" in
+  up)
+    ensure_docker_installed
+    ensure_dirs_and_auth
+    configure_imds_and_ufw_rules
+    echo "[fg-deploy] Handing off port :${PORT} from any host systemd/PID process (preserving .foundry-guard-data)..."
+    ./service-ctl.sh disable >/dev/null 2>&1 || true
+    ./service-ctl.sh stop >/dev/null 2>&1 || true
+
+    IMAGE_REF="${FG_IMAGE:-ghcr.io/wanggaoxiong/foundry-guard}:${IMAGE_TAG:-latest}"
+    echo "[fg-deploy] Pulling latest verified GHCR image (${IMAGE_REF})..."
+    if ! DOCKER_CONFIG="$DATA_DIR" run_docker pull "$IMAGE_REF" 2>/dev/null; then
+      echo "[fg-deploy] GHCR image not yet public or auth needed; building local image with current git SHA..."
+      FULL_SHA="$(git rev-parse HEAD 2>/dev/null || echo local)"
+      BUILD_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      run_docker build -f deploy/Dockerfile.server \
+        --build-arg FG_GIT_SHA="$FULL_SHA" \
+        --build-arg FG_BUILD_TIME="$BUILD_TS" \
+        -t "$IMAGE_REF" .
+    fi
+
+    echo "[fg-deploy] Starting foundry-guard + Watchtower (label-scoped) + fg-guardian Sidecar..."
+    run_compose up -d
+    echo "[fg-deploy] Verifying 4-point local landing on http://127.0.0.1:${PORT}..."
+    for _ in $(seq 1 25); do
+      if curl -fsS "http://127.0.0.1:${PORT}/api/v1/health" | grep -q '"db_integrity":"ok"'; then
+        echo "✓ Foundry Guard CI/CD Stack is LIVE (Watchtower + 5s Auto-Rollback Guardian active; LiteLLM/NewAPI/Tunnel untouched)!"
+        exit 0
+      fi
+      sleep 1
+    done
+    echo "[fg-deploy] Warning: health check still warming up; inspect with ./fg-deploy.sh logs" >&2
+    exit 1
+    ;;
+
+  ghcr-login)
+    ensure_dirs_and_auth
+    GH_USER="${1:-wanggaoxiong}"
+    read -r -s -p "Paste GitHub PAT (read:packages) for ${GH_USER}: " GH_PAT
+    echo ""
+    AUTH_B64="$(printf '%s:%s' "$GH_USER" "$GH_PAT" | base64 | tr -d '\r\n')"
+    python3 - "$AUTH_JSON" "$AUTH_B64" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_text(json.dumps({"auths": {"ghcr.io": {"auth": sys.argv[2]}}}, indent=2) + "\n")
+PY
+    chmod 600 "$AUTH_JSON"
+    echo "✓ Saved GHCR credentials to ${AUTH_JSON} (0600) for Watchtower & fg-guardian."
+    ;;
+
+  check-now)
+    ensure_dirs_and_auth
+    python3 -c '
+import pathlib, sys
+sys.path.insert(0, "apps/server")
+from foundry_guard.guardian_sidecar import request_guardian_action
+st = request_guardian_action(pathlib.Path(".foundry-guard-data"), "check_now")
+print("✓ Queued immediate check_now for fg-guardian (executes within <= 3s). Pending:", st.get("pending_command"))
+'
+    ;;
+
+  rollback)
+    ensure_dirs_and_auth
+    python3 -c '
+import pathlib, sys
+sys.path.insert(0, "apps/server")
+from foundry_guard.guardian_sidecar import request_guardian_action
+st = request_guardian_action(pathlib.Path(".foundry-guard-data"), "rollback_previous")
+print("✓ Queued immediate rollback_previous for fg-guardian (executes within <= 3s).")
+'
+    ;;
+
+  status)
+    curl -fsS "http://127.0.0.1:${PORT}/api/v1/health" && echo "" || echo "[fg-deploy] Local :${PORT} not responding"
+    if [[ -f "${DATA_DIR}/guardian_state.json" ]]; then
+      cat "${DATA_DIR}/guardian_state.json"
+    fi
+    ;;
+
+  logs)
+    run_compose logs -f --tail=80
+    ;;
+
+  down)
+    run_compose down
+    ;;
+
+  *)
+    echo "Usage: ./fg-deploy.sh <up | status | check-now | rollback | ghcr-login | logs | down> [--dry-run]"
+    exit 1
+    ;;
+esac

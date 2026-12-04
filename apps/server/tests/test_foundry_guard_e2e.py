@@ -4700,6 +4700,199 @@ def test_v630_empty_probe_isolation_multi_granularity_and_web_remote_rollback(
         th.join(timeout=3)
 
 
+def test_v640_watchtower_guardian_auto_rollback_and_deployment_truth_verification(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v6.4.0 E2E Regression Suite:
+    1) Production Compose & Deployer Iron Gates: Watchtower label+scope isolation (protects LiteLLM/NewAPI/Tunnel),
+       IMDS subnet allowlist (`172.30.87.0/24`), and `fg-deploy.sh --dry-run` + `dist/build-meta.json` emission.
+    2) Autonomous `GuardianController` State Machine: healthy LKG pinning -> faulty Watchtower update -> <5s auto-rollback
+       + `watchtower.enable=false` loop breaker + bad-digest quarantine -> auto-recovery on fixed `:latest` digest!
+    3) `/api/v1/system/deployment-status` & `/deployment-action`: 4-point local landing verification (`process_code_parity`,
+       `frontend_bundle_parity`, `sqlite_schema_ready`, `vault_and_sidecar_ready`) + GitHub upstream comparison (`up_to_date_and_landed` vs `behind_upstream`).
+    """
+    from foundry_guard.guardian_sidecar import GuardianController, load_guardian_state
+
+    # --- Part 1: Compose Watchtower Isolation & Deployer Dry-Run ---
+    compose_txt = (REPO_ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8")
+    assert "WATCHTOWER_LABEL_ENABLE=true" in compose_txt
+    assert "WATCHTOWER_SCOPE=foundry-guard" in compose_txt
+    assert 'com.centurylinklabs.watchtower.scope: "foundry-guard"' in compose_txt
+    assert "172.30.87.0/24" in compose_txt
+    assert "foundry_guard.guardian_sidecar" in compose_txt
+
+    deploy_dry = subprocess.run(
+        ["bash", str(REPO_ROOT / "fg-deploy.sh"), "up", "--dry-run"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "172.30.87.0/24" in deploy_dry.stdout
+
+    build_meta_f = REPO_ROOT / "apps" / "web" / "dist" / "build-meta.json"
+    assert build_meta_f.is_file(), "Vite build must emit apps/web/dist/build-meta.json"
+    bm = json.loads(build_meta_f.read_text(encoding="utf-8"))
+    assert bm["version"] == "6.4.0"
+
+    # --- Part 2: Guardian Sidecar Auto-Rollback, Quarantine & Self-Recovery ---
+    class _FakeDockerClient:
+        def __init__(self) -> None:
+            self.active_image_id = "sha256:good_v1_000000000000"
+            self.remote_latest_id = "sha256:good_v1_000000000000"
+            self.watchtower_enabled_label = "true"
+            self.tags: dict[str, str] = {}
+            self.recreate_calls: list[tuple[str, bool]] = []
+
+        def inspect_container(self, name: str) -> dict:
+            return {
+                "Id": "cid-fg-main",
+                "Image": self.active_image_id,
+                "State": {"Running": True},
+                "Config": {
+                    "Env": ["FG_PORT=8787"],
+                    "Labels": {
+                        "com.centurylinklabs.watchtower.enable": self.watchtower_enabled_label,
+                        "com.centurylinklabs.watchtower.scope": "foundry-guard",
+                    },
+                },
+                "HostConfig": {},
+                "NetworkSettings": {"Networks": {"foundry_guard_core": {"Aliases": [name]}}},
+            }
+
+        def inspect_image(self, image_ref: str) -> dict:
+            return {"Id": self.remote_latest_id}
+
+        def pull_image(self, image_ref: str) -> bool:
+            return True
+
+        def tag_image(self, source_image: str, repo: str, tag: str) -> None:
+            self.tags[f"{repo}:{tag}"] = source_image
+
+        def recreate_container_from_spec(
+            self, name: str, image_ref: str, prev_inspect: dict, watchtower_enable: bool = True
+        ) -> str:
+            self.recreate_calls.append((image_ref, watchtower_enable))
+            self.watchtower_enabled_label = "true" if watchtower_enable else "false"
+            if image_ref in self.tags:
+                self.active_image_id = self.tags[image_ref]
+            else:
+                self.active_image_id = self.remote_latest_id
+            return "cid-recreated"
+
+        def prune_dangling_images(self) -> None:
+            return None
+
+    fake_docker = _FakeDockerClient()
+    g_dir = tmp_path / "guardian_data"
+    g_dir.mkdir(parents=True)
+    (g_dir / ".master.key").write_text("secret-master-key", encoding="utf-8")
+
+    def _mock_smoke(_url: str) -> tuple[bool, dict]:
+        if "bad_" in fake_docker.active_image_id:
+            return False, {"reason": "HTTP 500 startup crash"}
+        return True, {"version": "6.4.0", "git_sha": "abc1234def5678", "summary": "4/4 项探针通过"}
+
+    ctrl = GuardianController(
+        docker_client=fake_docker,  # type: ignore[arg-type]
+        data_dir=g_dir,
+        smoke_fn=_mock_smoke,
+    )
+
+    # Step A: Certify healthy v1 -> pins `:last-known-good`
+    st1 = ctrl.step_once(check_upstream=False)
+    assert st1["status"] == "healthy"
+    assert st1["last_known_good_id"] == "sha256:good_v1_000000000000"
+    assert fake_docker.tags["foundry-guard:last-known-good"] == "sha256:good_v1_000000000000"
+
+    # Step B: Watchtower silently updates container to broken `bad_v2` -> Guardian rolls back in 1 tick & pauses Watchtower!
+    fake_docker.active_image_id = "sha256:bad_v2_999999999999"
+    fake_docker.remote_latest_id = "sha256:bad_v2_999999999999"
+    st2 = ctrl.step_once(check_upstream=False)
+    assert st2["status"] == "rolled_back_protected"
+    assert st2["current_image_id"] == "sha256:good_v1_000000000000"
+    assert st2["watchtower_temporarily_paused"] is True
+    assert fake_docker.watchtower_enabled_label == "false"
+    assert "sha256:bad_v2_999999999999" in st2["quarantined_digests"]
+
+    # Step C: Upstream poll while `bad_v2` is still `:latest` -> skips quarantined digest without touching container!
+    recreate_cnt_before = len(fake_docker.recreate_calls)
+    st3 = ctrl.step_once(check_upstream=True)
+    assert len(fake_docker.recreate_calls) == recreate_cnt_before
+    assert any(ev["event"] == "skip_quarantined" for ev in st3["events"])
+
+    # Step D: Upstream publishes fixed `good_v3` -> Guardian auto-upgrades, certifies LKG, and re-enables Watchtower!
+    fake_docker.remote_latest_id = "sha256:good_v3_777777777777"
+    st4 = ctrl.step_once(check_upstream=True)
+    assert st4["status"] == "healthy"
+    assert st4["current_image_id"] == "sha256:good_v3_777777777777"
+    assert st4["previous_good_id"] == "sha256:good_v1_000000000000"
+    assert st4["watchtower_temporarily_paused"] is False
+    assert fake_docker.watchtower_enabled_label == "true"
+
+    # --- Part 3: `/api/v1/system/deployment-status` & `/deployment-action` ---
+    dep0 = client.get("/api/v1/system/deployment-status").json()
+    assert dep0["local_build"]["version"] == "6.4.0"
+    assert dep0["local_landed"]["all_passed"] is True
+    assert dep0["local_landed"]["passed_count"] == 4
+
+    bundle = client.app.state.demo_bundle
+    cur_short = dep0["local_build"]["short_sha"] or "f0566a1"
+    bundle.deploy_truth._boot_git_sha = f"{cur_short}000000000000000000000000000000000"
+    # Keep build-meta mismatch check happy by aligning mocked upstream with running_short
+    monkeypatch.setattr(
+        bundle.deploy_truth,
+        "_read_build_meta",
+        lambda: {"version": "6.4.0", "git_sha": bundle.deploy_truth._boot_git_sha, "built_at": "2026-12-04T01:00:00Z"},
+    )
+    monkeypatch.setattr("foundry_guard.deployment_truth._read_git_head_sha", lambda _r: bundle.deploy_truth._boot_git_sha)
+    monkeypatch.setattr(
+        bundle.deploy_truth,
+        "_fetch_github_upstream",
+        lambda force_refresh=False: {
+            "reachable": True,
+            "repo": "wanggaoxiong/foundry-guard",
+            "branch": "main",
+            "latest_sha": bundle.deploy_truth._boot_git_sha,
+            "latest_short_sha": cur_short,
+            "commit_title": "feat(v6.4.0): cicd watchtower & guardian",
+            "committed_at": "2026-12-04T01:00:00Z",
+            "ci_status": "completed",
+            "ci_conclusion": "success",
+            "checked_at": "2026-12-04T01:05:00Z",
+            "note": "",
+        },
+    )
+    dep_match = client.get("/api/v1/system/deployment-status?force_refresh=true").json()
+    assert dep_match["sync_state"] == "up_to_date_and_landed"
+    assert dep_match["local_landed"]["all_passed"] is True
+
+    monkeypatch.setattr(
+        bundle.deploy_truth,
+        "_fetch_github_upstream",
+        lambda force_refresh=False: {
+            "reachable": True,
+            "repo": "wanggaoxiong/foundry-guard",
+            "branch": "main",
+            "latest_sha": "9999999888888877777776666666555555544444",
+            "latest_short_sha": "9999999",
+            "commit_title": "feat: brand new upstream commit",
+            "committed_at": "2026-12-04T02:00:00Z",
+            "ci_status": "completed",
+            "ci_conclusion": "success",
+            "checked_at": "2026-12-04T02:01:00Z",
+            "note": "",
+        },
+    )
+    dep_behind = client.get("/api/v1/system/deployment-status?force_refresh=true").json()
+    assert dep_behind["sync_state"] == "behind_upstream"
+
+    act_res = client.post("/api/v1/system/deployment-action", json={"action": "check_now"})
+    assert act_res.status_code == 200
+    saved_g = load_guardian_state(bundle.deploy_truth.state_dir)
+    assert saved_g["pending_command"] == "check_now"
+
+
+
 
 
 

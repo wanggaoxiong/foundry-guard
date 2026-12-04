@@ -160,6 +160,12 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
     expect(chartsSource).toContain("为什么 GPT 系列 Cache Write (CW) 为 0？");
     expect(chartsSource).toContain("available_steps");
     expect(pulseSource).toContain("[8760, \"1y\"]");
+
+    const deployPill = RAW_TSX_MODULES["./components/DeploymentStatusPill.tsx"] || "";
+    expect(appSource).toContain("<DeploymentStatusPill />");
+    expect(deployPill).toContain("/api/v1/system/deployment-status");
+    expect(deployPill).toContain("/api/v1/system/deployment-action");
+    expect(deployPill).toContain("本机落地四项硬核验");
   });
 
   it("formats multi-granularity step pills and bucket clocks from 1m through 1y (1mo)", () => {

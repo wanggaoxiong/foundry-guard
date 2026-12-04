@@ -527,6 +527,10 @@ class DeviceCommandAckRequest(BaseModel):
     snapshots: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class DeploymentActionRequest(BaseModel):
+    action: Literal["check_now", "rollback_previous", "clear_quarantine", "refresh_status"] = "check_now"
+
+
 
 
 

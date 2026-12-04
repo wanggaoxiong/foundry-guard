@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      promote_rollback_tag:
+        description: "可选远程一键回滚：填入历史镜像标签（如 sha-d6764e4 或 v20261204-d6764e4）验证后重新发布为 latest"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -36,7 +41,7 @@ jobs:
 
       - name: Verify operational shell scripts & version parity
         run: |
-          bash -n service-ctl.sh start-mac.sh deploy/install-ubuntu.sh deploy/setup-cloudflare-tunnel.sh deploy/guardian-sidecar.sh packages/bootstrap/bootstrap-gateway.sh packages/bootstrap/remote-deploy.sh packages/bootstrap/entra-token-daemon.sh
+          bash -n fg-deploy.sh service-ctl.sh start-mac.sh deploy/install-ubuntu.sh deploy/setup-cloudflare-tunnel.sh deploy/guardian-sidecar.sh packages/bootstrap/bootstrap-gateway.sh packages/bootstrap/remote-deploy.sh packages/bootstrap/entra-token-daemon.sh
           python3 - <<'PY'
           import json, pathlib, re
           init_v = re.search(r'__version__\s*=\s*"([^"]+)"', pathlib.Path("apps/server/foundry_guard/__init__.py").read_text()).group(1)
@@ -82,9 +87,9 @@ jobs:
           PY
 
   publish-ghcr:
-    name: Publish Immutable GHCR Image (:latest + :vYYYYMMDD-sha)
+    name: Container 4-Point Smoke Gate & Publish Immutable GHCR (:latest + :sha-*)
     needs: iron-gate-ci
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -100,21 +105,79 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute immutable rollback tag
+      - name: Compute immutable rollback & SHA tags
         id: tag
         run: |
+          FULL_SHA="$(git rev-parse HEAD)"
           SHORT_SHA="$(git rev-parse --short=7 HEAD)"
           DATE_STR="$(date -u +%Y%m%d)"
+          BUILD_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          VER_STR="$(python3 -c 'import json; print(json.load(open("apps/web/package.json"))["version"])')"
           IMAGE_LC="$(echo "ghcr.io/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
           echo "image=${IMAGE_LC}" >> "$GITHUB_OUTPUT"
+          echo "full_sha=${FULL_SHA}" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
           echo "immutable_tag=v${DATE_STR}-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "build_ts=${BUILD_TS}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER_STR}" >> "$GITHUB_OUTPUT"
 
-      - name: Build and push single-port production image
+      - name: Build candidate image (Normal Release)
+        if: ${{ (github.event.inputs.promote_rollback_tag || '') == '' }}
         uses: docker/build-push-action@v6
         with:
           context: .
           file: deploy/Dockerfile.server
-          push: true
-          tags: |
-            ${{ steps.tag.outputs.image }}:latest
-            ${{ steps.tag.outputs.image }}:${{ steps.tag.outputs.immutable_tag }}
+          load: true
+          tags: foundry-guard:ci-candidate
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            FG_GIT_SHA=${{ steps.tag.outputs.full_sha }}
+            FG_BUILD_TIME=${{ steps.tag.outputs.build_ts }}
+            FG_BUILD_VERSION=${{ steps.tag.outputs.version }}
+            FG_IMAGE_TAG=${{ steps.tag.outputs.immutable_tag }}
+
+      - name: Pull historical tag for remote rollback promotion
+        if: ${{ (github.event.inputs.promote_rollback_tag || '') != '' }}
+        env:
+          PROMOTE_TAG: ${{ github.event.inputs.promote_rollback_tag }}
+          IMAGE_REPO: ${{ steps.tag.outputs.image }}
+        run: |
+          docker pull "${IMAGE_REPO}:${PROMOTE_TAG}"
+          docker tag "${IMAGE_REPO}:${PROMOTE_TAG}" foundry-guard:ci-candidate
+
+      - name: Live Container 4-Point Smoke Gate before GHCR publish
+        run: |
+          docker run -d --name fg-ci-smoke \
+            -e FG_ADMIN_PASSCODE=ci-smoke-passcode-123456 \
+            -p 18787:8787 \
+            foundry-guard:ci-candidate
+          READY=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18787/api/v1/health | grep -q '"db_integrity":"ok"'; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "Container failed /api/v1/health smoke check!"
+            docker logs fg-ci-smoke || true
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:18787/ | grep -qi "Foundry Guard"
+          curl -fsS http://127.0.0.1:18787/build-meta.json | grep -q '"version"'
+          curl -fsS http://127.0.0.1:18787/api/v1/discovery/manifest | grep -q '"signature"'
+          docker rm -f fg-ci-smoke
+
+      - name: Push verified production image (:latest + :sha-* + :vYYYYMMDD-sha)
+        run: |
+          IMAGE="${{ steps.tag.outputs.image }}"
+          docker tag foundry-guard:ci-candidate "${IMAGE}:latest"
+          if [ -z "${{ github.event.inputs.promote_rollback_tag || '' }}" ]; then
+            docker tag foundry-guard:ci-candidate "${IMAGE}:${{ steps.tag.outputs.sha_tag }}"
+            docker tag foundry-guard:ci-candidate "${IMAGE}:${{ steps.tag.outputs.immutable_tag }}"
+            docker push "${IMAGE}:${{ steps.tag.outputs.sha_tag }}"
+            docker push "${IMAGE}:${{ steps.tag.outputs.immutable_tag }}"
+          fi
+          docker push "${IMAGE}:latest"

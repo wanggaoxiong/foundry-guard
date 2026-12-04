@@ -1,0 +1,156 @@
+# ==============================================================================
+# Foundry Guard — Unattended Production CI/CD Stack (Docker Compose v2)
+# GitHub Actions (4-Point Smoke Gate) -> GHCR (:latest + :sha-*)
+# -> Watchtower (Label + Scope Whitelist: NEVER touches LiteLLM / NewAPI / Tunnel)
+# -> fg-guardian Sidecar (<5s Auto-Rollback + SQLite/.master.key Backup + Quarantine)
+#
+# Quick Start / Seamless Upgrade from systemd on Ubuntu VM:
+#   ./fg-deploy.sh up
+# ==============================================================================
+
+services:
+  foundry-guard:
+    image: ${FG_IMAGE:-ghcr.io/wanggaoxiong/foundry-guard}:${IMAGE_TAG:-latest}
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.server
+    container_name: foundry-guard
+    restart: always
+    stop_grace_period: 25s
+    user: "${FG_UID:-10001}:${FG_GID:-10001}"
+    ports:
+      - "${FG_BIND_HOST:-0.0.0.0}:${FG_PORT:-8787}:8787"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - HOME=/tmp/fg-home
+      - FG_DB_PATH=/data/foundry_guard_live.db
+      - FG_HOST=0.0.0.0
+      - FG_PORT=8787
+      - FG_RUNTIME_MODE=docker
+      - FG_GITHUB_REPO=${FG_GITHUB_REPO:-wanggaoxiong/foundry-guard}
+      - FG_AZURE_MODE=${FG_AZURE_MODE:-auto}
+      - FG_REQUIRE_CONSOLE_AUTH=${FG_REQUIRE_CONSOLE_AUTH:-true}
+      - FG_AUTO_INIT_PASSCODE=${FG_AUTO_INIT_PASSCODE:-true}
+      - FG_ADMIN_PASSCODE=${FG_ADMIN_PASSCODE:-}
+      - FG_WEBHOOK_SECRET=${FG_WEBHOOK_SECRET:-}
+      - FG_TRUSTED_PROXIES=${FG_TRUSTED_PROXIES:-127.0.0.1/32,::1/128,172.16.0.0/12}
+    env_file:
+      - path: .foundry-guard-data/foundry-guard.env
+        required: false
+    volumes:
+      - ./.foundry-guard-data:/data
+    labels:
+      com.centurylinklabs.watchtower.enable: "true"
+      com.centurylinklabs.watchtower.scope: "foundry-guard"
+    networks:
+      foundry_guard_core:
+        aliases:
+          - foundry-guard
+          - server
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/api/v1/health', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 12s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Watchtower: nickfedor/watchtower supports Ubuntu 24.04 Docker Engine API 1.44+
+  # Strictly locked via WATCHTOWER_LABEL_ENABLE=true + WATCHTOWER_SCOPE=foundry-guard
+  # so co-located LiteLLM, NewAPI, and Cloudflared containers are NEVER restarted!
+  watchtower:
+    image: nickfedor/watchtower:latest
+    container_name: foundry-guard-watchtower
+    restart: always
+    depends_on:
+      - foundry-guard
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - DOCKER_CONFIG=/
+      - WATCHTOWER_LABEL_ENABLE=true
+      - WATCHTOWER_SCOPE=foundry-guard
+      - WATCHTOWER_CLEANUP=false
+      - WATCHTOWER_POLL_INTERVAL=${WATCHTOWER_POLL_INTERVAL:-180}
+      - WATCHTOWER_TIMEOUT=25s
+      - WATCHTOWER_INCLUDE_RESTARTING=true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./.foundry-guard-data/docker-auth.json:/config.json:ro
+    networks:
+      - foundry_guard_core
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  # Autonomous Guardian Sidecar:
+  # Certifies `:last-known-good` via 4-point business probes, backs up SQLite + .master.key,
+  # executes Web UI `check_now` / `rollback_previous` within <=3s, and auto-rolls back faulty
+  # releases in <5s while quarantining bad digests against Watchtower re-pull loops!
+  fg-guardian:
+    image: ${FG_IMAGE:-ghcr.io/wanggaoxiong/foundry-guard}:${IMAGE_TAG:-latest}
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.server
+    container_name: foundry-guard-guardian
+    restart: always
+    user: "0:0"
+    depends_on:
+      - foundry-guard
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    entrypoint: ["python", "-m", "foundry_guard.guardian_sidecar"]
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - FG_DATA_DIR=/data
+      - FG_IMAGE=${FG_IMAGE:-ghcr.io/wanggaoxiong/foundry-guard}:${IMAGE_TAG:-latest}
+      - GUARDIAN_TARGET_CONTAINER=foundry-guard
+      - GUARDIAN_TARGET_URL=http://foundry-guard:8787
+      - GUARDIAN_INTERVAL_SEC=${GUARDIAN_INTERVAL_SEC:-180}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./.foundry-guard-data:/data
+      - ./.foundry-guard-data/docker-auth.json:/config.json:ro
+    networks:
+      - foundry_guard_core
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  # Optional Containerized Cloudflare Tunnel (`--profile tunnel` when host cloudflared is not already running)
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: foundry-guard-tunnel
+    profiles: ["tunnel"]
+    restart: always
+    depends_on:
+      - foundry-guard
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    command: tunnel --no-autoupdate --protocol http2 run --token ${CF_TUNNEL_TOKEN:-}
+    networks:
+      - foundry_guard_core
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+networks:
+  foundry_guard_core:
+    name: foundry_guard_core
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.87.0/24

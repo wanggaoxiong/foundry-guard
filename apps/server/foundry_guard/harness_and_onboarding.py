@@ -13,6 +13,7 @@ import shlex
 import shutil
 from typing import Any
 
+from . import __version__
 from .crypto_and_redaction import redact_sensitive_text, validate_safe_outbound_url
 from .database import Database, hash_virtual_key, utc_now_iso
 from .local_radar_and_vault import LocalRadarAndConfigVault
@@ -2173,7 +2174,7 @@ install_npm_cli_rootless() {
         lines = [
             "#!/usr/bin/env bash",
             "set -uo pipefail",
-            f"echo {shlex.quote(f'=== Foundry Guard v6.3.0 Zero-Root Idempotent Setup ({safe_email}) ===')}",
+            f"echo {shlex.quote(f'=== Foundry Guard v{__version__} Zero-Root Idempotent Setup ({safe_email}) ===')}",
             'mkdir -p "$HOME/.foundry-guard/backups" "$HOME/.local/bin"',
             'chmod 700 "$HOME/.foundry-guard"',
             'HOST_STR="$(hostname 2>/dev/null || echo workstation)"',

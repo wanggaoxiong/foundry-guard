@@ -27,6 +27,7 @@ from .az_cli_manager import AzCliManager
 from .benchmark_and_arena import BenchmarkAndFinOpsEngine
 from .crypto_and_redaction import mask_webhook_url, redact_sensitive_text
 from .database import Database, hash_virtual_key, utc_now_iso
+from .deployment_truth import DeploymentTruthEngine
 from .github_copilot_governance import GitHubCopilotGovernanceEngine
 from .harness_and_onboarding import POLICY_TEMPLATES, EcosystemHarnessAndOnboardingEngine
 from .ledger_and_topology import UnifiedLedgerAndTopologyEngine
@@ -50,6 +51,7 @@ from .schemas import (
     ConnectionSettingsUpdate,
     ConsentPolicyUpdateRequest,
     CostSimulationRequest,
+    DeploymentActionRequest,
     DeploymentCreateRequest,
     DeploymentScaleRequest,
     DeviceCommandAckRequest,
@@ -112,7 +114,9 @@ class WorkspaceBundle:
     gh_copilot: GitHubCopilotGovernanceEngine
     ledger_hub: UnifiedLedgerAndTopologyEngine
     ecosystem: EcosystemHarnessAndOnboardingEngine
+    ecosystem: EcosystemHarnessAndOnboardingEngine
     sentinel: PlatformAISentinelEngine
+    deploy_truth: DeploymentTruthEngine
 
 
 def _build_bundle(db: Database, az_mgr: AzCliManager, local_vault: LocalRadarAndConfigVault, state_dir: Path) -> WorkspaceBundle:
@@ -123,6 +127,7 @@ def _build_bundle(db: Database, az_mgr: AzCliManager, local_vault: LocalRadarAnd
     voice = FoundryVoiceCopilot(db, azure_ctl, telemetry, alerts)
     sentinel = PlatformAISentinelEngine(db, telemetry)
     ecosystem = EcosystemHarnessAndOnboardingEngine(db, azure_ctl, telemetry, local_vault)
+    deploy_truth = DeploymentTruthEngine(db=db, state_dir=state_dir)
     proxy = GovernedInferenceProxy(
         db,
         telemetry,
@@ -149,6 +154,7 @@ def _build_bundle(db: Database, az_mgr: AzCliManager, local_vault: LocalRadarAnd
         ledger_hub=ledger_hub,
         ecosystem=ecosystem,
         sentinel=sentinel,
+        deploy_truth=deploy_truth,
     )
 
 
@@ -327,6 +333,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "status": "ok" if qc == "ok" else "degraded",
             "db_integrity": qc,
             "version": __version__,
+            "git_sha": b.deploy_truth._boot_git_sha,
             "workspace_mode": active_mode["mode"],
             "require_console_auth": require_console_auth,
             "azure": b.azure_ctl.detect_az_cli_status(),
@@ -2013,6 +2020,22 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.get("/api/v1/system/migration-readiness")
     def get_server_migration_readiness_api() -> dict[str, Any]:
         return ctx().ecosystem.get_server_migration_readiness()
+
+    @app.get("/api/v1/system/deployment-status")
+    def get_deployment_status_api(
+        response: Response,
+        force_refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        return ctx().deploy_truth.get_deployment_status(force_refresh=force_refresh)
+
+    @app.post("/api/v1/system/deployment-action")
+    def trigger_deployment_action_api(req: DeploymentActionRequest, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return ctx().deploy_truth.trigger_action(req.action)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/jml/verify-guardrails")
     async def verify_negative_guardrails_api() -> dict[str, Any]:

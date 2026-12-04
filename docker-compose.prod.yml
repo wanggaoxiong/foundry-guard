@@ -15,19 +15,16 @@ services:
       context: .
       dockerfile: deploy/Dockerfile.server
     container_name: foundry-guard
+    network_mode: host
     restart: always
     stop_grace_period: 25s
     user: "${FG_UID:-10001}:${FG_GID:-10001}"
-    ports:
-      - "${FG_BIND_HOST:-0.0.0.0}:${FG_PORT:-8787}:8787"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     environment:
       - TZ=${TZ:-Asia/Shanghai}
       - HOME=/tmp/fg-home
       - FG_DB_PATH=/data/foundry_guard_live.db
-      - FG_HOST=0.0.0.0
-      - FG_PORT=8787
+      - FG_HOST=${FG_BIND_HOST:-0.0.0.0}
+      - FG_PORT=${FG_PORT:-8787}
       - FG_RUNTIME_MODE=docker
       - FG_GITHUB_REPO=${FG_GITHUB_REPO:-wanggaoxiong/foundry-guard}
       - FG_AZURE_MODE=${FG_AZURE_MODE:-auto}
@@ -44,13 +41,8 @@ services:
     labels:
       com.centurylinklabs.watchtower.enable: "true"
       com.centurylinklabs.watchtower.scope: "foundry-guard"
-    networks:
-      foundry_guard_core:
-        aliases:
-          - foundry-guard
-          - server
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/api/v1/health', timeout=4)"]
+      test: ["CMD", "python", "-c", "import os,urllib.request; p=os.environ.get('FG_PORT','8787'); urllib.request.urlopen(f'http://127.0.0.1:{p}/api/v1/health', timeout=4)"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -84,8 +76,6 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./.foundry-guard-data/docker-auth.json:/config.json:ro
-    networks:
-      - foundry_guard_core
     logging:
       driver: "json-file"
       options:
@@ -102,6 +92,7 @@ services:
       context: .
       dockerfile: deploy/Dockerfile.server
     container_name: foundry-guard-guardian
+    network_mode: host
     restart: always
     user: "0:0"
     depends_on:
@@ -114,14 +105,12 @@ services:
       - FG_DATA_DIR=/data
       - FG_IMAGE=${FG_IMAGE:-ghcr.io/wanggaoxiong/foundry-guard}:${IMAGE_TAG:-latest}
       - GUARDIAN_TARGET_CONTAINER=foundry-guard
-      - GUARDIAN_TARGET_URL=http://foundry-guard:8787
+      - GUARDIAN_TARGET_URL=http://127.0.0.1:${FG_PORT:-8787}
       - GUARDIAN_INTERVAL_SEC=${GUARDIAN_INTERVAL_SEC:-180}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./.foundry-guard-data:/data
       - ./.foundry-guard-data/docker-auth.json:/config.json:ro
-    networks:
-      - foundry_guard_core
     logging:
       driver: "json-file"
       options:
@@ -132,6 +121,7 @@ services:
   cloudflared:
     image: cloudflare/cloudflared:latest
     container_name: foundry-guard-tunnel
+    network_mode: host
     profiles: ["tunnel"]
     restart: always
     depends_on:
@@ -139,18 +129,8 @@ services:
     labels:
       com.centurylinklabs.watchtower.enable: "false"
     command: tunnel --no-autoupdate --protocol http2 run --token ${CF_TUNNEL_TOKEN:-}
-    networks:
-      - foundry_guard_core
     logging:
       driver: "json-file"
       options:
         max-size: "5m"
         max-file: "2"
-
-networks:
-  foundry_guard_core:
-    name: foundry_guard_core
-    driver: bridge
-    ipam:
-      config:
-        - subnet: 172.30.87.0/24

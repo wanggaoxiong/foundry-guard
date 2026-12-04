@@ -1002,6 +1002,9 @@ export const GatewaysBootstrapView: React.FC<{
                             setGwMaskedCurls((prev) => ({ ...prev, [gw.id]: tr.curl_command }));
                           }
                           await onRefreshGateways();
+                          if (!tr.ok) {
+                            throw new Error(tr.error_detail || `HTTP ${tr.status_code}`);
+                          }
                         }}
                       />
                     )}

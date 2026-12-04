@@ -1535,8 +1535,26 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.get("/api/v1/gateways")
     def list_gateways(include_archived: bool = True) -> dict[str, Any]:
         b = ctx()
-        poll_statuses = b.db.get_setting("gateway_poll_status") or {}
+        poll_statuses = dict(b.db.get_setting("gateway_poll_status") or {})
+        state_base = Path(b.db.db_path).resolve().parent if b.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
         with b.db.connect() as conn:
+            # Self-heal local provisioned gateways that were falsely marked ConnectError or archived during bridge isolation
+            raw_heal = conn.execute(
+                "SELECT id, engine, port, target_type, action, archived_at FROM gateway_nodes WHERE target_type = 'local' AND action NOT IN ('dry_run_prepared', 'provision_failed')"
+            ).fetchall()
+            ps_dirty = False
+            for hr in raw_heal:
+                hid = str(hr["id"])
+                hst = str((poll_statuses.get(hid) or {}).get("status") or "")
+                if "ConnectError" in hst:
+                    ld = b.azure_ctl._resolve_local_gateway_dir(str(hr["engine"]), int(hr["port"]), state_base)
+                    if (ld / "docker-compose.yml").is_file():
+                        if hr["archived_at"]:
+                            conn.execute("UPDATE gateway_nodes SET archived_at = '' WHERE id = ?", (hid,))
+                        poll_statuses[hid] = {"status": "ready", "polled_at": utc_now_iso()}
+                        ps_dirty = True
+            if ps_dirty:
+                b.db.set_setting("gateway_poll_status", poll_statuses)
             rows = conn.execute(
                 """
                 SELECT g.*,

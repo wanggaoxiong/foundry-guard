@@ -19,7 +19,12 @@ import httpx
 from .alerts_and_guardrails import AlertAndGuardrailEngine
 from .database import Database, utc_now_iso
 from .pricing_and_telemetry import TelemetryEngine
-from .security_and_azure import AzureFoundryControlEngine, build_resilient_http_client
+from .security_and_azure import (
+    AzureFoundryControlEngine,
+    build_resilient_http_client,
+    resolve_reachable_gateway_endpoint,
+    try_newapi_root_session_login,
+)
 
 logger = logging.getLogger("foundry_guard.collectors")
 
@@ -486,7 +491,7 @@ class OmniTelemetryCollector:
         with build_resilient_http_client() as http:
             for node in nodes:
                 nid = node["id"]
-                endpoint = str(node["endpoint"]).rstrip("/")
+                endpoint = resolve_reachable_gateway_endpoint(str(node["endpoint"]).rstrip("/"))
                 raw_enc_key = str(node.get("admin_key") or "").strip()
                 admin_key = self.db.decrypt_secret(raw_enc_key) if raw_enc_key else ""
                 headers = {"Accept": "application/json"}
@@ -508,13 +513,27 @@ class OmniTelemetryCollector:
                     else:
                         headers["New-Api-User"] = "1"
                         http_ok_newapi = False
-                        for page_idx in range(5):
+                        tried_root_cookie = False
+                        page_idx = 0
+                        while page_idx < 5:
                             resp = http.get(f"{endpoint}/api/log/?p={page_idx}&size=100&type=2", headers=headers)
                             if resp.status_code != 200:
+                                if resp.status_code in (401, 403) and not tried_root_cookie and node.get("target_type") == "local":
+                                    tried_root_cookie = True
+                                    sb = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
+                                    disc_pw = self.azure_ctl._discover_authoritative_local_gateway_secrets("newapi", int(node["port"]), sb)
+                                    if try_newapi_root_session_login(http, endpoint, disc_pw.get("root_password", "")):
+                                        continue
                                 status_note = f"http_{resp.status_code}"
                                 break
                             body = resp.json()
                             if isinstance(body, dict) and body.get("success") is False:
+                                if not tried_root_cookie and node.get("target_type") == "local":
+                                    tried_root_cookie = True
+                                    sb = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
+                                    disc_pw = self.azure_ctl._discover_authoritative_local_gateway_secrets("newapi", int(node["port"]), sb)
+                                    if try_newapi_root_session_login(http, endpoint, disc_pw.get("root_password", "")):
+                                        continue
                                 status_note = f"api_rejected:{str(body.get('message') or 'unauthenticated')[:48]}"
                                 break
                             http_ok_newapi = True
@@ -531,6 +550,7 @@ class OmniTelemetryCollector:
                             node_ingested += page_added
                             if hit_existing or len(items) < 100:
                                 break
+                            page_idx += 1
 
                         # QuantumNous NewAPI v0.11+ fallback: when /api/log/ requires browser session cookie (returns 200 + success:false),
                         # read `logs LEFT JOIN channels` directly from the local NewAPI Postgres container!

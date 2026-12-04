@@ -219,13 +219,20 @@ class DockerUnixClient:
         labels["com.centurylinklabs.watchtower.enable"] = "true" if watchtower_enable else "false"
         labels.setdefault("com.centurylinklabs.watchtower.scope", "foundry-guard")
 
+        net_mode = str(host_cfg.get("NetworkMode") or "")
         net_settings = (prev_inspect.get("NetworkSettings") or {}).get("Networks") or {}
         endpoints_cfg: dict[str, Any] = {}
-        for net_name, net_obj in net_settings.items():
-            aliases = list((net_obj or {}).get("Aliases") or [])
-            if name not in aliases:
-                aliases.append(name)
-            endpoints_cfg[net_name] = {"Aliases": aliases}
+        if net_mode not in ("host", "none") and not net_mode.startswith("container:"):
+            for net_name, net_obj in net_settings.items():
+                if net_name in ("host", "none"):
+                    continue
+                if net_name == "bridge":
+                    endpoints_cfg[net_name] = {}
+                else:
+                    aliases = list((net_obj or {}).get("Aliases") or [])
+                    if name not in aliases:
+                        aliases.append(name)
+                    endpoints_cfg[net_name] = {"Aliases": aliases}
 
         create_body: dict[str, Any] = {
             "Image": image_ref,
@@ -610,7 +617,7 @@ def main() -> None:
     sock_path = os.environ.get("DOCKER_SOCK_PATH", "/var/run/docker.sock")
     target_container = os.environ.get("GUARDIAN_TARGET_CONTAINER", "foundry-guard")
     target_image = os.environ.get("FG_IMAGE", "ghcr.io/wanggaoxiong/foundry-guard:latest")
-    target_url = os.environ.get("GUARDIAN_TARGET_URL", "http://foundry-guard:8787")
+    target_url = os.environ.get("GUARDIAN_TARGET_URL", "http://127.0.0.1:8787")
     poll_sec = max(30, int(os.environ.get("GUARDIAN_INTERVAL_SEC", "180")))
 
     print(

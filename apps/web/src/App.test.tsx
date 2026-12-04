@@ -166,6 +166,7 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
     expect(deployPill).toContain("/api/v1/system/deployment-status");
     expect(deployPill).toContain("/api/v1/system/deployment-action");
     expect(deployPill).toContain("本机落地四项硬核验");
+    expect(accessSource).toContain("if (!tr.ok)");
   });
 
   it("formats multi-granularity step pills and bucket clocks from 1m through 1y (1mo)", () => {

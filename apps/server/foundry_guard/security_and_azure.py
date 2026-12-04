@@ -8,6 +8,7 @@ import platform
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -42,6 +43,49 @@ def build_resilient_http_client(headers: dict[str, str] | None = None) -> httpx.
     transport = httpx.HTTPTransport(retries=2)
     timeout = httpx.Timeout(connect=6.0, read=15.0, write=10.0, pool=10.0)
     return httpx.Client(headers=headers or {}, transport=transport, timeout=timeout)
+
+
+def resolve_reachable_gateway_endpoint(raw_endpoint: str) -> str:
+    """Resolve `127.0.0.1` / `localhost` gateway URLs seamlessly across host, `network_mode: host`, and Docker bridge modes."""
+    ep = str(raw_endpoint or "").strip().rstrip("/")
+    m = re.match(r"^(https?://)(127\.0\.0\.1|localhost)(:\d+)(/.*)?$", ep, re.IGNORECASE)
+    if not m:
+        return ep
+    is_container = os.environ.get("FG_RUNTIME_MODE") == "docker" or Path("/.dockerenv").exists()
+    if not is_container:
+        return ep
+    scheme, host_part, port_part, rest = m.group(1), m.group(2), m.group(3), m.group(4) or ""
+    port_num = int(port_part[1:])
+    try:
+        with socket.create_connection((host_part, port_num), timeout=0.25):
+            return ep
+    except OSError:
+        pass
+    try:
+        with socket.create_connection(("host.docker.internal", port_num), timeout=0.35):
+            return f"{scheme}host.docker.internal{port_part}{rest}"
+    except OSError:
+        return ep
+
+
+def try_newapi_root_session_login(http: httpx.Client, endpoint: str, root_password: str) -> bool:
+    """Authenticate `http` client cookies against QuantumNous NewAPI v0.11+ `/api/user/login` without needing `docker exec`."""
+    pw = (root_password or "").strip()
+    if not pw:
+        return False
+    try:
+        r = http.post(
+            f"{endpoint.rstrip('/')}/api/user/login",
+            headers={"Content-Type": "application/json", "New-Api-User": "1"},
+            json={"username": "root", "password": pw},
+        )
+        if r.status_code == 200:
+            body = r.json()
+            if isinstance(body, dict) and body.get("success") is True:
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def _mask_secret(raw: str) -> str:
@@ -3164,7 +3208,7 @@ class AzureFoundryControlEngine:
                             node_id,
                         ),
                     )
-        endpoint = str(node["endpoint"]).rstrip("/")
+        endpoint = resolve_reachable_gateway_endpoint(str(node["endpoint"]).rstrip("/"))
         up_mode = str(node.get("upstream_mode") or "fg_bridge")
         selected_res = self.parse_gateway_selected_resources(
             str(node.get("upstream_resources_json") or ""),
@@ -3430,6 +3474,15 @@ class AzureFoundryControlEngine:
                                 if self.db.db_path != ":memory:"
                                 else (Path.cwd() / ".foundry-guard-data")
                             )
+                            disc_pw = self._discover_authoritative_local_gateway_secrets("newapi", int(node["port"]), state_base)
+                            if try_newapi_root_session_login(http, endpoint, disc_pw.get("root_password", "")):
+                                ok_http, note_http = _attempt_newapi_http_upsert()
+                        if not ok_http and node.get("target_type") == "local" and self.mode != "twin":
+                            state_base = (
+                                Path(self.db.db_path).resolve().parent
+                                if self.db.db_path != ":memory:"
+                                else (Path.cwd() / ".foundry-guard-data")
+                            )
                             local_dir = state_base / f"gateway-newapi-{node['port']}"
                             dk_prefix = self._docker_cmd_prefix()
                             if (local_dir / "docker-compose.yml").is_file() and dk_prefix:
@@ -3590,7 +3643,8 @@ class AzureFoundryControlEngine:
                 raise KeyError(f"Gateway node {node_id} not found")
             node = dict(row)
 
-        endpoint = str(node["endpoint"]).rstrip("/")
+        display_endpoint = str(node["endpoint"]).rstrip("/")
+        endpoint = resolve_reachable_gateway_endpoint(display_endpoint)
         admin_key = self.db.decrypt_secret(str(node.get("admin_key") or ""))
         t0 = time.perf_counter()
         healthy = False
@@ -3619,7 +3673,7 @@ class AzureFoundryControlEngine:
         self.db.set_setting("gateway_poll_status", poll_map)
         return {
             "node_id": node_id,
-            "endpoint": endpoint,
+            "endpoint": display_endpoint,
             "engine": node["engine"],
             "healthy": healthy,
             "latency_ms": latency_ms,
@@ -3640,15 +3694,32 @@ class AzureFoundryControlEngine:
     def archive_unreachable_gateways(self) -> dict[str, Any]:
         poll_statuses = self.db.get_setting("gateway_poll_status") or {}
         now_iso = utc_now_iso()
+        state_base = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
         archived_ids: list[str] = []
         with self.db.connect() as conn:
-            rows = conn.execute("SELECT id, action FROM gateway_nodes WHERE COALESCE(archived_at, '') = ''").fetchall()
+            rows = conn.execute(
+                """
+                SELECT g.id, g.action, g.target_type, g.engine, g.port, COALESCE(c.ingested_count, 0) AS ingested_count
+                FROM gateway_nodes g
+                LEFT JOIN gateway_node_credentials c ON g.id = c.node_id
+                WHERE COALESCE(g.archived_at, '') = ''
+                """
+            ).fetchall()
             for r in rows:
                 nid = str(r["id"])
                 if r["action"] == "provisioning_async":
                     continue
+                if r["action"] == "dry_run_prepared":
+                    conn.execute("UPDATE gateway_nodes SET archived_at = ? WHERE id = ?", (now_iso, nid))
+                    archived_ids.append(nid)
+                    continue
+                # Never bulk-archive a provisioned co-located gateway whose compose directory exists on disk or has historical traffic!
+                if r["target_type"] == "local":
+                    local_d = self._resolve_local_gateway_dir(str(r["engine"]), int(r["port"]), state_base)
+                    if (local_d / "docker-compose.yml").is_file() or int(r["ingested_count"] or 0) > 0:
+                        continue
                 st = str((poll_statuses.get(nid) or {}).get("status") or "")
-                if r["action"] == "dry_run_prepared" or st not in ("", "ok", "ready", "dry_run_preview", "missing_admin_key"):
+                if st not in ("", "ok", "ready", "dry_run_preview", "missing_admin_key"):
                     conn.execute("UPDATE gateway_nodes SET archived_at = ? WHERE id = ?", (now_iso, nid))
                     archived_ids.append(nid)
         return {"archived_count": len(archived_ids), "archived_node_ids": archived_ids, "archived_at": now_iso}
@@ -4098,6 +4169,7 @@ class AzureFoundryControlEngine:
                 newapi_root_pw = live_disc["root_password"]
 
         endpoint = str(node["endpoint"]).rstrip("/")
+        internal_ep = resolve_reachable_gateway_endpoint(endpoint)
 
         # Auto-mint dedicated non-admin LiteLLM client virtual key so callers never share LITELLM_MASTER_KEY!
         if node["engine"] == "litellm" and not client_key and admin_key and self.mode != "twin":
@@ -4106,7 +4178,7 @@ class AzureFoundryControlEngine:
                     headers={"Authorization": f"Bearer {admin_key}", "Content-Type": "application/json"}
                 ) as http:
                     kr = http.post(
-                        f"{endpoint}/key/generate",
+                        f"{internal_ep}/key/generate",
                         json={"key_alias": "fg-default-client", "user_id": "fg-gateway-client", "metadata": {"managed_by": "foundry-guard"}},
                     )
                     if kr.status_code == 200:
@@ -4116,20 +4188,26 @@ class AzureFoundryControlEngine:
             except Exception:
                 pass
 
-        if node["engine"] == "newapi" and not client_key and admin_key and self.mode != "twin":
-            hdrs = {"Authorization": f"Bearer {admin_key}", "New-Api-User": "1", "Content-Type": "application/json"}
+        if node["engine"] == "newapi" and not client_key and (admin_key or newapi_root_pw) and self.mode != "twin":
+            hdrs = {"New-Api-User": "1", "Content-Type": "application/json"}
+            if admin_key:
+                hdrs["Authorization"] = f"Bearer {admin_key}"
             try:
                 with build_resilient_http_client(headers=hdrs) as http:
-                    tr = http.get(f"{endpoint}/api/token/?p=0&size=20")
-                    if tr.status_code == 200:
+                    tr = http.get(f"{internal_ep}/api/token/?p=0&size=20")
+                    tr_ok = tr.status_code == 200 and not (isinstance(tr.json(), dict) and tr.json().get("success") is False)
+                    if not tr_ok and newapi_root_pw and try_newapi_root_session_login(http, internal_ep, newapi_root_pw):
+                        tr = http.get(f"{internal_ep}/api/token/?p=0&size=20")
+                        tr_ok = tr.status_code == 200 and not (isinstance(tr.json(), dict) and tr.json().get("success") is False)
+                    if tr_ok:
                         t_data = tr.json().get("data")
                         t_items = t_data.get("items", []) if isinstance(t_data, dict) else (t_data if isinstance(t_data, list) else [])
                         if not t_items:
                             http.post(
-                                f"{endpoint}/api/token/",
+                                f"{internal_ep}/api/token/",
                                 json={"name": "foundry-guard-client", "remain_quota": 50000000, "expired_time": -1, "unlimited_quota": True},
                             )
-                            tr2 = http.get(f"{endpoint}/api/token/?p=0&size=20")
+                            tr2 = http.get(f"{internal_ep}/api/token/?p=0&size=20")
                             if tr2.status_code == 200:
                                 td2 = tr2.json().get("data")
                                 t_items = td2.get("items", []) if isinstance(td2, dict) else (td2 if isinstance(td2, list) else [])
@@ -4246,13 +4324,14 @@ class AzureFoundryControlEngine:
 
     def test_gateway_inference(self, node_id: str, req: GatewayTestInferenceRequest) -> dict[str, Any]:
         cred = self.get_gateway_credentials(node_id, reveal_raw=True)
-        endpoint = str(cred["endpoint"]).rstrip("/")
+        display_endpoint = str(cred["endpoint"]).rstrip("/")
+        endpoint = resolve_reachable_gateway_endpoint(display_endpoint)
         inf_key = str(cred.get("inference_api_key") or "")
         inf_masked = str(cred.get("inference_api_key_masked") or "<GATEWAY_KEY>")
         chosen_model = req.model.strip() or str(cred["recommended_test_model"])
         prompt_text = req.prompt.strip() or "Reply with OK in one short sentence."
         curl_cmd_masked = (
-            f"curl -sS {endpoint}/v1/chat/completions \\\n"
+            f"curl -sS {display_endpoint}/v1/chat/completions \\\n"
             f'  -H "Authorization: Bearer {inf_masked}" \\\n'
             '  -H "Content-Type: application/json" \\\n'
             f'  -d \'{{"model":"{chosen_model}","messages":[{{"role":"user","content":"Ping via {cred["engine"].upper()}"}}]}}\''
@@ -4322,7 +4401,7 @@ class AzureFoundryControlEngine:
                         inf_key = str(cred.get("inference_api_key") or d_cli or d_adm)
                         inf_masked = str(cred.get("inference_api_key_masked") or _mask_secret(inf_key))
                         curl_cmd_masked = (
-                            f"curl -sS {endpoint}/v1/chat/completions \\\n"
+                            f"curl -sS {display_endpoint}/v1/chat/completions \\\n"
                             f'  -H "Authorization: Bearer {inf_masked}" \\\n'
                             '  -H "Content-Type: application/json" \\\n'
                             f'  -d \'{{"model":"{chosen_model}","messages":[{{"role":"user","content":"Ping via {cred["engine"].upper()}"}}]}}\''
@@ -4373,6 +4452,9 @@ class AzureFoundryControlEngine:
                         )
             lat = max(5, int((time.perf_counter() - t0) * 1000))
             if 200 <= resp.status_code < 300:
+                poll_map = dict(self.db.get_setting("gateway_poll_status") or {})
+                poll_map[node_id] = {"status": "ok", "polled_at": utc_now_iso()}
+                self.db.set_setting("gateway_poll_status", poll_map)
                 body = resp.json()
                 choices = body.get("choices") or []
                 reply_txt = str(((choices[0].get("message") or {}).get("content")) if choices else "")[:160]
@@ -4638,7 +4720,8 @@ class AzureFoundryControlEngine:
         safe_email = re.sub(r"[^a-zA-Z0-9_.@+\-]", "", req.email.strip())
         alias_name = f"fg:{safe_email}"
         node_id = str(node["id"]) if node else f"pending-{engine}"
-        endpoint = str(node["endpoint"]).rstrip("/") if node else (f"http://127.0.0.1:{4000 if engine == 'litellm' else 3000}")
+        display_endpoint = str(node["endpoint"]).rstrip("/") if node else (f"http://127.0.0.1:{4000 if engine == 'litellm' else 3000}")
+        endpoint = resolve_reachable_gateway_endpoint(display_endpoint)
         raw_gw_key = ""
         gw_tok_id = alias_name
 
@@ -4743,7 +4826,7 @@ class AzureFoundryControlEngine:
 
         return {
             "gateway_node_id": node_id,
-            "gateway_endpoint": endpoint,
+            "gateway_endpoint": display_endpoint,
             "gateway_token_id": gw_tok_id,
             "raw_gateway_key": raw_gw_key,
             "gateway_key_masked": _mask_secret(raw_gw_key),
@@ -4767,7 +4850,7 @@ class AzureFoundryControlEngine:
         try:
             cred = self.get_gateway_credentials(node_id, reveal_raw=True)
             adm = str(cred.get("admin_key") or "")
-            endpoint = str(node["endpoint"]).rstrip("/")
+            endpoint = resolve_reachable_gateway_endpoint(str(node["endpoint"]).rstrip("/"))
             raw_tid = str(principal_row.get("gateway_token_id") or "")
             dec_tok = self.db.decrypt_secret(raw_tid) if raw_tid else ""
             if t_chan == "litellm" and adm:
@@ -4827,7 +4910,7 @@ class AzureFoundryControlEngine:
         try:
             cred = self.get_gateway_credentials(node_id, reveal_raw=True)
             adm = str(cred.get("admin_key") or "")
-            endpoint = str(node["endpoint"]).rstrip("/")
+            endpoint = resolve_reachable_gateway_endpoint(str(node["endpoint"]).rstrip("/"))
             if target_channel == "litellm" and adm:
                 with build_resilient_http_client(
                     headers={"Authorization": f"Bearer {adm}", "Content-Type": "application/json"}

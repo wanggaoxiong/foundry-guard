@@ -4711,6 +4711,7 @@ def test_v640_watchtower_guardian_auto_rollback_and_deployment_truth_verificatio
     3) `/api/v1/system/deployment-status` & `/deployment-action`: 4-point local landing verification (`process_code_parity`,
        `frontend_bundle_parity`, `sqlite_schema_ready`, `vault_and_sidecar_ready`) + GitHub upstream comparison (`up_to_date_and_landed` vs `behind_upstream`).
     """
+    from foundry_guard import __version__
     from foundry_guard.guardian_sidecar import GuardianController, load_guardian_state
 
     # --- Part 1: Compose Watchtower Isolation & Deployer Dry-Run ---
@@ -4718,7 +4719,7 @@ def test_v640_watchtower_guardian_auto_rollback_and_deployment_truth_verificatio
     assert "WATCHTOWER_LABEL_ENABLE=true" in compose_txt
     assert "WATCHTOWER_SCOPE=foundry-guard" in compose_txt
     assert 'com.centurylinklabs.watchtower.scope: "foundry-guard"' in compose_txt
-    assert "172.30.87.0/24" in compose_txt
+    assert "network_mode: host" in compose_txt
     assert "foundry_guard.guardian_sidecar" in compose_txt
 
     deploy_dry = subprocess.run(
@@ -4727,12 +4728,12 @@ def test_v640_watchtower_guardian_auto_rollback_and_deployment_truth_verificatio
         text=True,
         check=True,
     )
-    assert "172.30.87.0/24" in deploy_dry.stdout
+    assert "network_mode=host" in deploy_dry.stdout
 
     build_meta_f = REPO_ROOT / "apps" / "web" / "dist" / "build-meta.json"
     assert build_meta_f.is_file(), "Vite build must emit apps/web/dist/build-meta.json"
     bm = json.loads(build_meta_f.read_text(encoding="utf-8"))
-    assert bm["version"] == "6.4.0"
+    assert bm["version"] == __version__
 
     # --- Part 2: Guardian Sidecar Auto-Rollback, Quarantine & Self-Recovery ---
     class _FakeDockerClient:
@@ -4831,7 +4832,7 @@ def test_v640_watchtower_guardian_auto_rollback_and_deployment_truth_verificatio
 
     # --- Part 3: `/api/v1/system/deployment-status` & `/deployment-action` ---
     dep0 = client.get("/api/v1/system/deployment-status").json()
-    assert dep0["local_build"]["version"] == "6.4.0"
+    assert dep0["local_build"]["version"] == __version__
     assert dep0["local_landed"]["all_passed"] is True
     assert dep0["local_landed"]["passed_count"] == 4
 
@@ -4842,7 +4843,7 @@ def test_v640_watchtower_guardian_auto_rollback_and_deployment_truth_verificatio
     monkeypatch.setattr(
         bundle.deploy_truth,
         "_read_build_meta",
-        lambda: {"version": "6.4.0", "git_sha": bundle.deploy_truth._boot_git_sha, "built_at": "2026-12-04T01:00:00Z"},
+        lambda: {"version": __version__, "git_sha": bundle.deploy_truth._boot_git_sha, "built_at": "2026-12-04T01:00:00Z"},
     )
     monkeypatch.setattr("foundry_guard.deployment_truth._read_git_head_sha", lambda _r: bundle.deploy_truth._boot_git_sha)
     monkeypatch.setattr(
@@ -4890,6 +4891,160 @@ def test_v640_watchtower_guardian_auto_rollback_and_deployment_truth_verificatio
     assert act_res.status_code == 200
     saved_g = load_guardian_state(bundle.deploy_truth.state_dir)
     assert saved_g["pending_command"] == "check_now"
+
+
+def test_v641_hostnet_recreate_loopback_bridge_newapi_cookie_and_gateway_unarchive_protection(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v6.4.1 Regression Suite:
+    1) `DockerUnixClient.recreate_container_from_spec` omits `NetworkingConfig` when `HostConfig.NetworkMode == 'host'`.
+    2) `resolve_reachable_gateway_endpoint` transparently bridges `127.0.0.1:<port>` -> `host.docker.internal:<port>` inside Docker bridge mode.
+    3) Pure-HTTP `try_newapi_root_session_login` logs into NewAPI `/api/user/login` via `NEWAPI_ROOT_PASSWORD` when `/api/log/` requires session cookie.
+    4) `archive_unreachable_gateways` protects provisioned co-located gateways (`docker-compose.yml` on disk), and `list_gateways` self-heals `ConnectError`-archived local nodes!
+    """
+    import socket
+    from foundry_guard.guardian_sidecar import DockerUnixClient
+    from foundry_guard.security_and_azure import resolve_reachable_gateway_endpoint, try_newapi_root_session_login
+
+    # 1. Verify `recreate_container_from_spec` with `NetworkMode == "host"` never sends invalid `NetworkingConfig.EndpointsConfig.host.Aliases`!
+    captured_bodies: list[dict] = []
+
+    class _StubUnixClient(DockerUnixClient):
+        def stop_and_remove_container(self, name: str, stop_timeout: int = 20) -> None:
+            return None
+
+        def request_json(self, method: str, subpath: str, body: dict | None = None, **kwargs: object) -> object:
+            if method == "POST" and subpath.startswith("/containers/create"):
+                assert body is not None
+                captured_bodies.append(body)
+                return {"Id": "cid-hostnet-ok"}
+            return {}
+
+    stub_dc = _StubUnixClient()
+    stub_dc.recreate_container_from_spec(
+        "foundry-guard",
+        "ghcr.io/wanggaoxiong/foundry-guard:latest",
+        {
+            "Config": {"Env": ["FG_PORT=8787"], "Labels": {}},
+            "HostConfig": {"NetworkMode": "host"},
+            "NetworkSettings": {"Networks": {"host": {}}},
+        },
+        watchtower_enable=True,
+    )
+    assert len(captured_bodies) == 1
+    assert "NetworkingConfig" not in captured_bodies[0]
+
+    # 2. Verify `resolve_reachable_gateway_endpoint` falls back from dead `127.0.0.1` inside container to live `host.docker.internal`
+    monkeypatch.setenv("FG_RUNTIME_MODE", "docker")
+
+    def _fake_create_conn(addr: tuple[str, int], timeout: float = 0.25) -> object:
+        host, _p = addr
+        if host in ("127.0.0.1", "localhost"):
+            raise ConnectionRefusedError("isolated container loopback")
+
+        class _DummySock:
+            def __enter__(self) -> "_DummySock":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        return _DummySock()
+
+    orig_create_conn = socket.create_connection
+    monkeypatch.setattr(socket, "create_connection", _fake_create_conn)
+    assert resolve_reachable_gateway_endpoint("http://127.0.0.1:3000") == "http://host.docker.internal:3000"
+    monkeypatch.setattr(socket, "create_connection", orig_create_conn)
+    monkeypatch.delenv("FG_RUNTIME_MODE", raising=False)
+
+    # 3. Verify pure-HTTP `try_newapi_root_session_login` sets session cookie and unlocks `/api/log/` without `docker` CLI!
+    class _MockNewApiCookieServer(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            return None
+
+        def do_POST(self) -> None:
+            if self.path == "/api/user/login":
+                length = int(self.headers.get("Content-Length") or "0")
+                jb = json.loads(self.rfile.read(length).decode("utf-8"))
+                if jb.get("username") == "root" and jb.get("password") == "rootpw-123":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Set-Cookie", "session=valid_newapi_cookie; Path=/")
+                    self.end_headers()
+                    self.wfile.write(b'{"success":true,"message":""}')
+                    return
+            self.send_response(401)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/api/log/"):
+                cookie_hdr = self.headers.get("Cookie") or ""
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                if "valid_newapi_cookie" in cookie_hdr:
+                    self.wfile.write(
+                        b'{"success":true,"data":{"items":[{"id":901,"type":2,"username":"eric","token_name":"fg:eric@contoso.com","model_name":"gpt-5.6-sol","prompt_tokens":500,"completion_tokens":80,"channel_name":"foundry-guard-entra-bridge","ip":"127.0.0.1","use_time":1}]}}'
+                    )
+                else:
+                    self.wfile.write(b'{"success":false,"message":"session required"}')
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    na_srv = HTTPServer(("127.0.0.1", 0), _MockNewApiCookieServer)
+    na_port = na_srv.server_address[1]
+    na_th = threading.Thread(target=na_srv.serve_forever, daemon=True)
+    na_th.start()
+    try:
+        import httpx
+
+        with httpx.Client() as hc:
+            assert try_newapi_root_session_login(hc, f"http://127.0.0.1:{na_port}", "rootpw-123") is True
+            r_log = hc.get(f"http://127.0.0.1:{na_port}/api/log/?p=0&size=10&type=2", headers={"New-Api-User": "1"})
+            assert r_log.json()["success"] is True
+
+        # 4. Provisioned local gateway with `docker-compose.yml` is protected from `archive_unreachable_gateways` and self-heals from `ConnectError`!
+        bundle = client.app.state.demo_bundle
+        state_base = Path(bundle.db.db_path).resolve().parent
+        gw_dir = state_base / f"gateway-litellm-4000"
+        gw_dir.mkdir(parents=True, exist_ok=True)
+        (gw_dir / "docker-compose.yml").write_text("services:\n  litellm:\n    image: litellm\n", encoding="utf-8")
+
+        with bundle.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO gateway_nodes (
+                    id, name, engine, target_type, host, os_family, port, endpoint, action,
+                    skipped_install, detected_version, synced_models_count, last_checked_at,
+                    upstream_mode, upstream_resource_name, upstream_region, archived_at
+                ) VALUES (
+                    'gw-coloc-ll', 'LITELLM (localhost:4000)', 'litellm', 'local', 'localhost', 'linux',
+                    4000, 'http://127.0.0.1:4000', 'deployed', 1, 'v1.63.11', 11, '2026-12-04T03:00:00Z',
+                    'fg_bridge', '', 'multi-region', '2026-12-04T03:05:00Z'
+                )
+                """
+            )
+        bundle.db.set_setting(
+            "gateway_poll_status",
+            {"gw-coloc-ll": {"status": "unreachable:ConnectError", "polled_at": "2026-12-04T03:04:00Z"}},
+        )
+
+        # `list_gateways` self-heals the `ConnectError`-archived co-located gateway back into `items`!
+        gws_after = client.get("/api/v1/gateways").json()["items"]
+        healed_ll = next(g for g in gws_after if g["id"] == "gw-coloc-ll")
+        assert healed_ll["last_poll_status"] == "ready"
+
+        # And even if `gateway_poll_status` goes temporarily unreachable, `archive-unreachable` refuses to archive a provisioned local compose gateway!
+        bundle.db.set_setting(
+            "gateway_poll_status",
+            {"gw-coloc-ll": {"status": "unreachable:TimeoutException", "polled_at": "2026-12-04T03:10:00Z"}},
+        )
+        arch_res = client.post("/api/v1/gateways/archive-unreachable").json()
+        assert "gw-coloc-ll" not in arch_res["archived_node_ids"]
+    finally:
+        na_srv.shutdown()
+
 
 
 

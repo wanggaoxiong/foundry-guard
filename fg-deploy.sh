@@ -86,22 +86,47 @@ ensure_docker_installed() {
 }
 
 configure_imds_and_ufw_rules() {
-  # Allow ONLY foundry_guard_core (172.30.87.0/24) to access Azure VM Managed Identity (169.254.169.254),
-  # while keeping untrusted third-party gateway containers (LiteLLM / NewAPI) blocked from IMDS!
+  # foundry-guard runs with network_mode: host (reaches Azure VM IMDS + co-located 127.0.0.1:3000/4000 natively),
+  # while DOCKER-USER strictly blocks untrusted bridge containers (LiteLLM / NewAPI) from reading 169.254.169.254!
   if [[ "$(uname -s)" == "Linux" ]] && command -v iptables >/dev/null 2>&1; then
     run_root iptables -N DOCKER-USER 2>/dev/null || true
+    run_root iptables -D DOCKER-USER -s 172.30.87.0/24 -d 169.254.169.254/32 -j ACCEPT 2>/dev/null || true
     run_root iptables -C DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || \
-      run_root iptables -A DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || true
-    run_root iptables -C DOCKER-USER -s 172.30.87.0/24 -d 169.254.169.254/32 -j ACCEPT 2>/dev/null || \
-      run_root iptables -I DOCKER-USER 1 -s 172.30.87.0/24 -d 169.254.169.254/32 -j ACCEPT 2>/dev/null || true
+      run_root iptables -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP 2>/dev/null || true
   fi
   if [[ "$(uname -s)" == "Linux" ]] && command -v ufw >/dev/null 2>&1 && run_root ufw status 2>/dev/null | grep -q "Status: active"; then
     run_root ufw allow from 172.16.0.0/12 to any port "$PORT" proto tcp >/dev/null 2>&1 || true
   fi
 }
 
+heal_colocated_gateway_state() {
+  # Self-heal any co-located LiteLLM/NewAPI nodes that were marked unreachable:ConnectError or archived during bridge-mode test
+  if [[ -f "${DATA_DIR}/foundry_guard_live.db" ]]; then
+    python3 - "${DATA_DIR}/foundry_guard_live.db" <<'PY' 2>/dev/null || true
+import json, pathlib, sqlite3, sys
+db_p = pathlib.Path(sys.argv[1])
+conn = sqlite3.connect(str(db_p), timeout=8.0)
+conn.execute(
+    "UPDATE gateway_nodes SET archived_at = '' WHERE target_type = 'local' AND action NOT IN ('dry_run_prepared', 'provision_failed') AND COALESCE(archived_at, '') != ''"
+)
+row = conn.execute("SELECT value_json FROM platform_settings WHERE key = 'gateway_poll_status'").fetchone()
+if row and row[0]:
+    st = json.loads(row[0])
+    changed = False
+    for k, v in list(st.items()):
+        if isinstance(v, dict) and "ConnectError" in str(v.get("status") or ""):
+            st[k] = {"status": "ok", "polled_at": v.get("polled_at", "")}
+            changed = True
+    if changed:
+        conn.execute("UPDATE platform_settings SET value_json = ? WHERE key = 'gateway_poll_status'", (json.dumps(st),))
+conn.commit()
+conn.close()
+PY
+  fi
+}
+
 if [[ "$DRY_RUN" == "true" ]]; then
-  echo "[fg-deploy] Dry-run OK: compose=${COMPOSE_FILE} | data=${DATA_DIR} | subnet=172.30.87.0/24 (IMDS allowed for FG, blocked for LiteLLM/NewAPI)"
+  echo "[fg-deploy] Dry-run OK: compose=${COMPOSE_FILE} | data=${DATA_DIR} | network_mode=host (co-located 127.0.0.1:3000/4000 + IMDS ready; DOCKER-USER blocks bridge IMDS)"
   exit 0
 fi
 
@@ -110,6 +135,7 @@ case "$ACTION" in
     ensure_docker_installed
     ensure_dirs_and_auth
     configure_imds_and_ufw_rules
+    heal_colocated_gateway_state
     echo "[fg-deploy] Handing off port :${PORT} from any host systemd/PID process (preserving .foundry-guard-data)..."
     ./service-ctl.sh disable >/dev/null 2>&1 || true
     ./service-ctl.sh stop >/dev/null 2>&1 || true

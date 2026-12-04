@@ -587,6 +587,13 @@ if [[ "$DOCKER_RUNNING" == "true" ]]; then
     fi
     sleep 1
   done
+  if [[ "$ENGINE" == "litellm" ]]; then
+    # Ensure LiteLLM Postgres has default_user_id so /ui Web login with admin + LITELLM_MASTER_KEY succeeds immediately!
+    curl -sS -X POST "http://127.0.0.1:${PORT}/user/new" \
+      -H "Authorization: Bearer ${ADMIN_KEY}" \
+      -H "Content-Type: application/json" \
+      -d '{"user_id":"default_user_id","user_role":"proxy_admin"}' >/dev/null 2>&1 || true
+  fi
   if [[ "$ENGINE" == "newapi" ]]; then
     # Auto-complete NewAPI first-boot setup, wire root access_token AND auto-create a ready-to-call sk-... client token!
     SETUP_BODY="$(curl -sf "http://127.0.0.1:${PORT}/api/setup" 2>/dev/null || true)"
@@ -594,6 +601,18 @@ if [[ "$DOCKER_RUNNING" == "true" ]]; then
       curl -sf -X POST "http://127.0.0.1:${PORT}/api/setup" \
         -H "Content-Type: application/json" \
         -d "{\"username\":\"root\",\"password\":\"${NEWAPI_ROOT_PASSWORD}\",\"confirmPassword\":\"${NEWAPI_ROOT_PASSWORD}\",\"SelfUseModeEnabled\":true,\"DemoSiteEnabled\":false}" >/dev/null 2>&1 || true
+    else
+      # When INITIAL_ROOT_TOKEN auto-initialized user_id=1 with factory password '123456', immediately upgrade it to NEWAPI_ROOT_PASSWORD!
+      COOKIE_JAR_TMP="$(mktemp)"
+      if curl -sf -c "$COOKIE_JAR_TMP" -X POST "http://127.0.0.1:${PORT}/api/user/login" \
+        -H "Content-Type: application/json" \
+        -d '{"username":"root","password":"123456"}' 2>/dev/null | grep -q '"success":true'; then
+        curl -sf -b "$COOKIE_JAR_TMP" -X PUT "http://127.0.0.1:${PORT}/api/user/self" \
+          -H "New-Api-User: 1" \
+          -H "Content-Type: application/json" \
+          -d "{\"id\":1,\"username\":\"root\",\"password\":\"${NEWAPI_ROOT_PASSWORD}\",\"original_password\":\"123456\"}" >/dev/null 2>&1 || true
+      fi
+      rm -f "$COOKIE_JAR_TMP"
     fi
     SAFE_ADMIN_KEY="$(printf '%s' "$ADMIN_KEY" | tr -cd 'a-zA-Z0-9_-')"
     RAW_CLIENT_TOKEN="$(printf '%s' "${NEWAPI_CLIENT_KEY#sk-}" | tr -cd 'a-zA-Z0-9')"

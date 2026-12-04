@@ -5046,6 +5046,144 @@ def test_v641_hostnet_recreate_loopback_bridge_newapi_cookie_and_gateway_unarchi
         na_srv.shutdown()
 
 
+def test_v642_gateway_web_login_password_unification_and_self_heal(client: TestClient) -> None:
+    """v6.4.2 Regression Suite:
+    1) LiteLLM `/user/new` `default_user_id` (`proxy_admin`) auto-provision so `/ui` login never throws `User not found`.
+    2) NewAPI factory-default `'123456'` -> `NEWAPI_ROOT_PASSWORD` (`FgAdm_...`) automatic HTTP upgrade via `PUT /api/user/self`
+       with strict Read-After-Write login verification, exposing unified `web_login_username` & `web_login_password` (never confusing `sk-fg-...` API token with `root` web password!).
+    """
+    bundle = client.app.state.demo_bundle
+    orig_mode = bundle.azure_ctl.mode
+
+    litellm_state = {"default_user_created": False}
+    newapi_state = {"root_pw": "123456"}
+
+    class _MockGatewaysAuthHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            return None
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+            if self.path == "/user/new":
+                if self.headers.get("Authorization") == "Bearer sk-fg-master-live-001" and body.get("user_id") == "default_user_id":
+                    litellm_state["default_user_created"] = True
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"user_id":"default_user_id","user_role":"proxy_admin"}')
+                    return
+                self.send_response(401)
+                self.end_headers()
+                return
+            if self.path == "/key/generate":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"key":"sk-litellm-client-001"}')
+                return
+            if self.path == "/api/user/login":
+                if body.get("username") == "root" and body.get("password") == newapi_state["root_pw"]:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Set-Cookie", "session=na_root_sess; Path=/")
+                    self.end_headers()
+                    self.wfile.write(b'{"success":true,"data":{"id":1,"username":"root"}}')
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"success":false,"message":"invalid password"}')
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_PUT(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+            if self.path == "/api/user/self" and "na_root_sess" in (self.headers.get("Cookie") or ""):
+                if body.get("original_password") == newapi_state["root_pw"] and body.get("password"):
+                    newapi_state["root_pw"] = str(body["password"])
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"success":true}')
+                    return
+            self.send_response(400)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/api/token/"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"success":true,"data":{"items":[{"key":"abcdef1234567890abcdef1234567890"}]}}')
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    mock_srv = HTTPServer(("127.0.0.1", 0), _MockGatewaysAuthHandler)
+    m_port = mock_srv.server_address[1]
+    th = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        bundle.azure_ctl.mode = "live"
+        state_base = Path(bundle.db.db_path).resolve().parent
+
+        # Seed local NewAPI compose dir with `NEWAPI_ROOT_PASSWORD=FgAdm_StrongPass!9` while mock server still has factory `'123456'`
+        na_dir = state_base / f"gateway-newapi-{m_port}"
+        na_dir.mkdir(parents=True, exist_ok=True)
+        (na_dir / "docker-compose.yml").write_text("services:\n  newapi:\n    image: newapi\n", encoding="utf-8")
+        (na_dir / "gateway-credentials.env").write_text(
+            "GATEWAY_ADMIN_KEY=sk-fg-newapi-api-tok-999\nNEWAPI_ROOT_PASSWORD=FgAdm_StrongPass!9\n",
+            encoding="utf-8",
+        )
+
+        with bundle.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO gateway_nodes (
+                    id, name, engine, target_type, host, os_family, port, endpoint, action,
+                    skipped_install, detected_version, synced_models_count, last_checked_at
+                ) VALUES
+                  ('gw-v642-ll', 'LITELLM-TEST', 'litellm', 'local', 'localhost', 'linux', ?, ?, 'deployed', 1, 'v1.63.11', 5, '2026-12-04T06:00:00Z'),
+                  ('gw-v642-na', 'NEWAPI-TEST', 'newapi', 'local', 'localhost', 'linux', ?, ?, 'deployed', 1, 'v0.11.4', 5, '2026-12-04T06:00:00Z')
+                """,
+                (m_port, f"http://127.0.0.1:{m_port}", m_port, f"http://127.0.0.1:{m_port}"),
+            )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO gateway_node_credentials (node_id, admin_key, callback_url)
+                VALUES
+                  ('gw-v642-ll', ?, ''),
+                  ('gw-v642-na', ?, '')
+                """,
+                (
+                    bundle.db.encrypt_secret("sk-fg-master-live-001"),
+                    bundle.db.encrypt_secret("sk-fg-newapi-api-tok-999"),
+                ),
+            )
+
+        # 1. LiteLLM credentials call auto-creates `default_user_id` and returns `admin` + Master Key
+        ll_cred = client.get("/api/v1/gateways/gw-v642-ll/credentials").json()
+        assert litellm_state["default_user_created"] is True
+        assert ll_cred["web_login_username"] == "admin"
+        assert ll_cred["web_login_password"] == "sk-fg-master-live-001"
+        assert ll_cred["web_login_password_verified"] is True
+
+        # 2. NewAPI credentials call auto-upgrades `'123456'` -> `'FgAdm_StrongPass!9'`, Read-After-Write verifies, and NEVER returns `sk-fg-newapi-api-tok-999` as `web_login_password`!
+        na_cred = client.get("/api/v1/gateways/gw-v642-na/credentials").json()
+        assert newapi_state["root_pw"] == "FgAdm_StrongPass!9"
+        assert na_cred["web_login_username"] == "root"
+        assert na_cred["web_login_password"] == "FgAdm_StrongPass!9"
+        assert na_cred["web_login_password"] != na_cred["admin_key"]
+        assert na_cred["web_login_password_verified"] is True
+    finally:
+        bundle.azure_ctl.mode = orig_mode
+        mock_srv.shutdown()
+
+
+
 
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import logging
 import os
@@ -86,6 +87,97 @@ def try_newapi_root_session_login(http: httpx.Client, endpoint: str, root_passwo
     except Exception:
         pass
     return False
+
+
+_VERIFIED_LITELLM_UI_USERS: set[str] = set()
+_VERIFIED_NEWAPI_ROOT_PWS: dict[str, tuple[str, float]] = {}
+
+
+def ensure_litellm_default_ui_user(endpoint: str, admin_key: str) -> bool:
+    """Idempotently ensure LiteLLM Postgres has `default_user_id` (`proxy_admin`) so `/ui` Web login never fails with 400 User not found."""
+    ep = (endpoint or "").strip().rstrip("/")
+    adm = (admin_key or "").strip()
+    if not ep or not adm:
+        return False
+    ck = f"{ep}|{hashlib.sha256(adm.encode('utf-8')).hexdigest()[:12]}"
+    if ck in _VERIFIED_LITELLM_UI_USERS:
+        return True
+    try:
+        with httpx.Client(timeout=4.0) as hc:
+            r = hc.post(
+                f"{ep}/user/new",
+                headers={"Authorization": f"Bearer {adm}", "Content-Type": "application/json"},
+                json={"user_id": "default_user_id", "user_role": "proxy_admin"},
+            )
+            if 200 <= r.status_code < 300:
+                _VERIFIED_LITELLM_UI_USERS.add(ck)
+                return True
+            if r.status_code in (400, 409) and "already exists" in r.text.lower():
+                _VERIFIED_LITELLM_UI_USERS.add(ck)
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def reconcile_newapi_root_password(endpoint: str, desired_password: str) -> tuple[str, bool]:
+    """
+    Verify or self-heal NewAPI's Web Console `root` password with strict Read-After-Write verification:
+      1. If `desired_password` already logs into `/api/user/login`, returns `(desired_password, True)`.
+      2. If NewAPI initialized `root` with factory default `'123456'` (triggered when `INITIAL_ROOT_TOKEN` is set),
+         logs in with `'123456'`, upgrades `root` password to `desired_password` via `PUT /api/user/self`,
+         and Read-After-Write verifies on a fresh HTTP client!
+      3. Never returns an unverified guess as `verified=True`.
+    """
+    ep = (endpoint or "").strip().rstrip("/")
+    want_pw = (desired_password or "").strip()
+    if not ep:
+        return want_pw, False
+
+    now_m = time.monotonic()
+    cached = _VERIFIED_NEWAPI_ROOT_PWS.get(ep)
+    if cached and cached[1] > now_m and (not want_pw or cached[0] == want_pw):
+        return cached[0], True
+
+    if want_pw:
+        try:
+            with httpx.Client(timeout=4.0) as hc1:
+                if try_newapi_root_session_login(hc1, ep, want_pw):
+                    _VERIFIED_NEWAPI_ROOT_PWS[ep] = (want_pw, now_m + 120.0)
+                    return want_pw, True
+        except Exception:
+            pass
+
+    # Check if factory-default `123456` is still active on `root` (happens when INITIAL_ROOT_TOKEN bypassed /api/setup)
+    try:
+        with httpx.Client(timeout=4.5) as hc_def:
+            r_def = hc_def.post(
+                f"{ep}/api/user/login",
+                headers={"Content-Type": "application/json", "New-Api-User": "1"},
+                json={"username": "root", "password": "123456"},
+            )
+            if r_def.status_code == 200:
+                jb = r_def.json()
+                if isinstance(jb, dict) and jb.get("success") is True:
+                    uid = int(((jb.get("data") or {}).get("id")) or 1)
+                    target_pw = want_pw if len(want_pw) >= 8 else f"FgAdm_{secrets.token_hex(6)}!9"
+                    hc_def.put(
+                        f"{ep}/api/user/self",
+                        headers={"Content-Type": "application/json", "New-Api-User": str(uid)},
+                        json={"id": uid, "username": "root", "password": target_pw, "original_password": "123456"},
+                    )
+                    # Anti-Fake-200 Read-After-Write check on a clean cookie-free client!
+                    with httpx.Client(timeout=4.0) as hc_ver:
+                        if try_newapi_root_session_login(hc_ver, ep, target_pw):
+                            _VERIFIED_NEWAPI_ROOT_PWS[ep] = (target_pw, now_m + 120.0)
+                            return target_pw, True
+                    with httpx.Client(timeout=4.0) as hc_fb:
+                        if try_newapi_root_session_login(hc_fb, ep, "123456"):
+                            return "123456", True
+    except Exception:
+        pass
+
+    return want_pw, False
 
 
 def _mask_secret(raw: str) -> str:
@@ -3223,6 +3315,8 @@ class AzureFoundryControlEngine:
         pushed_routes = 0
         delivery_status = "skipped_no_admin_key"
         if admin_key:
+            if node["engine"] == "litellm" and self.mode != "twin":
+                ensure_litellm_default_ui_user(endpoint, admin_key)
             allowed_res_scope = selected_res if selected_res else ["*"]
             bridge_vk = bridge_vk_override or (
                 self.db.ensure_service_bridge_principal(
@@ -4170,6 +4264,28 @@ class AzureFoundryControlEngine:
 
         endpoint = str(node["endpoint"]).rstrip("/")
         internal_ep = resolve_reachable_gateway_endpoint(endpoint)
+        web_login_username = "admin" if node["engine"] == "litellm" else "root"
+        web_login_password = ""
+        web_login_verified = False
+
+        if node["engine"] == "litellm":
+            web_login_password = admin_key
+            if admin_key and self.mode != "twin":
+                web_login_verified = ensure_litellm_default_ui_user(internal_ep, admin_key)
+            else:
+                web_login_verified = bool(admin_key)
+        else:
+            if self.mode != "twin":
+                eff_pw, pw_verified = reconcile_newapi_root_password(internal_ep, newapi_root_pw)
+                if eff_pw:
+                    newapi_root_pw = eff_pw
+                    if node["target_type"] == "local" and local_dir.is_dir() and eff_pw != "123456":
+                        self._upsert_env_kv(cred_env, {"NEWAPI_ROOT_PASSWORD": eff_pw})
+                web_login_password = newapi_root_pw
+                web_login_verified = pw_verified
+            else:
+                web_login_password = newapi_root_pw or "FgAdm_TwinDemo!9"
+                web_login_verified = True
 
         # Auto-mint dedicated non-admin LiteLLM client virtual key so callers never share LITELLM_MASTER_KEY!
         if node["engine"] == "litellm" and not client_key and admin_key and self.mode != "twin":
@@ -4320,6 +4436,10 @@ class AzureFoundryControlEngine:
             "newapi_root_username": "root" if node["engine"] == "newapi" else "",
             "has_newapi_root_password": bool(newapi_root_pw),
             "newapi_root_password": newapi_root_pw if reveal_raw else "",
+            "web_login_username": web_login_username,
+            "web_login_password": web_login_password if reveal_raw else "",
+            "web_login_password_masked": _mask_secret(web_login_password) if web_login_password else "",
+            "web_login_password_verified": web_login_verified,
         }
 
     def test_gateway_inference(self, node_id: str, req: GatewayTestInferenceRequest) -> dict[str, Any]:

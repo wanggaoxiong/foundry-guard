@@ -194,6 +194,48 @@ export const GatewaysBootstrapView: React.FC<{
     }
   };
 
+  const copyGatewayWebLoginPassword = async (gw: GatewayNode) => {
+    const cred = await apiFetch<{
+      admin_key: string;
+      admin_key_masked?: string;
+      newapi_root_password?: string;
+      web_login_username?: string;
+      web_login_password?: string;
+      web_login_password_masked?: string;
+      web_login_password_verified?: boolean;
+    }>(`/api/v1/gateways/${gw.id}/credentials`);
+
+    const loginPw =
+      cred.web_login_password ||
+      (gw.engine === "litellm" ? cred.admin_key : cred.newapi_root_password || "");
+
+    if (!loginPw) {
+      setProbeMsg(
+        gw.engine === "newapi"
+          ? `未读取到 ${gw.name} 的初始 root 网页密码（若曾在 NewAPI 内手动改密请用新密码；注意接口令牌 sk-fg- 并非网页密码）。`
+          : `当前 ${gw.name} 尚未配置可用的后台 Master Key。`
+      );
+      return;
+    }
+
+    if (gw.engine === "litellm") {
+      await performBlindCopyGw(
+        loginPw,
+        `已盲复制 ${gw.name} 后台登录密码（用户名 admin · Master Key ${cred.web_login_password_masked || cred.admin_key_masked || "sk-fg-••••"}）至剪贴板。`,
+        "LiteLLM 后台登录密码"
+      );
+    } else {
+      const verTag = cred.web_login_password_verified
+        ? " · 已实测与容器登录态对齐"
+        : " · 若曾手动改密请以新密码为准";
+      await performBlindCopyGw(
+        loginPw,
+        `已盲复制 NewAPI 后台登录密码（用户名 root${verTag}）至剪贴板。`,
+        "NewAPI root 登录密码"
+      );
+    }
+  };
+
   const buildPayload = () => ({
     target_type: targetType,
     ssh_host: targetType === "ssh" ? sshHost : null,
@@ -1072,19 +1114,33 @@ export const GatewaysBootstrapView: React.FC<{
                                 type="button"
                                 onClick={async () => {
                                   setOpenMenuGwId(null);
+                                  await copyGatewayWebLoginPassword(gw);
+                                }}
+                                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[#1D1D1F] hover:bg-[#F5F5F7]"
+                              >
+                                <KeyRound className="h-3.5 w-3.5 shrink-0 text-[#0071E3]" />{" "}
+                                {gw.engine === "litellm" ? "盲复制后台登录密码 (Master Key)" : "盲复制 root 网页登录密码"}
+                              </button>
+                            )}
+
+                            {Boolean(gw.has_admin_key) && gw.engine === "newapi" && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  setOpenMenuGwId(null);
                                   const cred = await apiFetch<{
                                     admin_key: string;
                                     admin_key_masked?: string;
                                   }>(`/api/v1/gateways/${gw.id}/credentials`);
                                   await performBlindCopyGw(
                                     cred.admin_key,
-                                    `已盲复制 ${gw.name} 管理台 Root/Master Key (${cred.admin_key_masked || "sk-fg-••••"}) 至剪贴板。`,
-                                    `${gw.name} Master Key`
+                                    `已盲复制 ${gw.name} 系统 API 令牌 (${cred.admin_key_masked || "sk-fg-••••"}) — 仅供 API Header 调用，不可作为网页登录密码。`,
+                                    "NewAPI 系统 API 令牌"
                                   );
                                 }}
-                                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[#1D1D1F] hover:bg-[#F5F5F7]"
+                                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[#515154] hover:bg-[#F5F5F7]"
                               >
-                                <KeyRound className="h-3.5 w-3.5 text-[#0071E3]" /> 盲复制管理台 Master Key
+                                <Settings2 className="h-3.5 w-3.5 shrink-0 text-[#86868B]" /> 复制系统 API 令牌 (非登录密码)
                               </button>
                             )}
 
@@ -1134,13 +1190,14 @@ export const GatewaysBootstrapView: React.FC<{
                                     }
                                   );
                                   setProbeMsg(
-                                    `已完成 ${gw.name} 全量密钥重签（含 Master/Root Key → ${rot.admin_key_masked}）。`
+                                    `已完成 ${gw.name} 全量密钥重签（${gw.engine === "litellm" ? "Master Key" : "系统 API 令牌"} → ${rot.admin_key_masked}）。`
                                   );
                                   await onRefreshGateways();
                                 }}
                                 className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-amber-900 hover:bg-amber-50"
                               >
-                                <ShieldCheck className="h-3.5 w-3.5 text-amber-600" /> 深度重签含 Master/Root Key
+                                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-amber-600" />{" "}
+                                {gw.engine === "litellm" ? "深度重签含 Master Key" : "深度重签含系统 API 令牌"}
                               </button>
                             )}
 
@@ -1202,7 +1259,7 @@ export const GatewaysBootstrapView: React.FC<{
                   </div>
                 </div>
 
-                {/* Native Gateway Admin UI Access & Zero-Trust SSH Tunnel Drawer */}
+                {/* Native Gateway Admin UI Access & Zero-Trust Tunnel Drawer */}
                 {openConsoleGuideGwId === gw.id &&
                   (() => {
                     const browserHost =
@@ -1210,10 +1267,15 @@ export const GatewaysBootstrapView: React.FC<{
                         ? window.location.hostname
                         : "127.0.0.1";
                     const isRemoteBrowser = browserHost !== "127.0.0.1" && browserHost !== "localhost";
-                    const uiSuffix = gw.engine === "litellm" ? "/ui" : "";
-                    const localTunnelUrl = `http://127.0.0.1:${gw.port}${uiSuffix}`;
-                    const directPublicUrl = `http://${browserHost}:${gw.port}${uiSuffix}`;
-                    const sshTunnelCmd = `ssh -N -L ${gw.port}:127.0.0.1:${gw.port} root@${browserHost}`;
+                    const isDomainHost = isRemoteBrowser && !/^\d{1,3}(\.\d{1,3}){3}$/.test(browserHost);
+                    const hostParts = browserHost.split(".");
+                    const rootDomain = hostParts.length >= 2 ? hostParts.slice(-2).join(".") : browserHost;
+                    const uiSuffix = gw.engine === "litellm" ? "/ui/" : "/login";
+                    const cfSuggestedUrl = `https://${gw.engine}.${rootDomain}${uiSuffix}`;
+                    const localTunnelUrl = `http://127.0.0.1:${gw.port}${gw.engine === "litellm" ? "/ui" : ""}`;
+                    const directPublicUrl = `http://${browserHost}:${gw.port}${gw.engine === "litellm" ? "/ui" : ""}`;
+                    const sshTunnelCmd = `ssh -N -L ${gw.port}:127.0.0.1:${gw.port} root@<服务器IP>`;
+                    const sshIpCmd = `ssh -N -L ${gw.port}:127.0.0.1:${gw.port} root@${browserHost}`;
                     const isLocalOnlyBind = !gw.bind_host || gw.bind_host === "127.0.0.1" || gw.bind_host === "localhost";
 
                     return (
@@ -1221,8 +1283,8 @@ export const GatewaysBootstrapView: React.FC<{
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="font-semibold text-[#1D1D1F]">
                             {gw.engine === "litellm"
-                              ? `访问 LiteLLM 原生管理后台 (${uiSuffix})`
-                              : "访问 NewAPI 原生管理后台 (渠道 / 令牌 / 用户中心)"}
+                              ? "访问 LiteLLM 原生管理后台 (/ui)"
+                              : "访问 NewAPI 原生管理后台 (渠道 / 令牌 / 系统设置)"}
                           </div>
                           <button
                             type="button"
@@ -1236,60 +1298,79 @@ export const GatewaysBootstrapView: React.FC<{
                         <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
                           <div className="min-w-0 rounded-xl bg-white p-3 space-y-1.5">
                             <div className="text-[11px] font-semibold text-[#1D1D1F]">
-                              方式 A（推荐 · 零公网暴露）：本地 SSH 安全隧道直连
+                              {isDomainHost ? "1. 安全访问入口（Cloudflare Tunnel / SSH）" : "1. 安全访问入口（本地 SSH 隧道）"}
                             </div>
                             <div className="text-[11px] text-[#515154]">
-                              默认仅监听本机 <code className="font-mono-tabular">127.0.0.1:{gw.port}</code> 防公网爆破；在您自己电脑终端执行下方隧道后访问{" "}
-                              <a
-                                href={localTunnelUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="font-mono-tabular text-[#0071E3] underline"
-                              >
-                                {localTunnelUrl}
-                              </a>
-                              ：
+                              {isDomainHost ? (
+                                <>
+                                  在 Cloudflare Tunnel 新增域名转发至 <code className="font-mono-tabular">HTTP 127.0.0.1:{gw.port}</code>（
+                                  <strong>Path 留空</strong>），即可直接访问{" "}
+                                  <a
+                                    href={cfSuggestedUrl}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="font-mono-tabular text-[#0071E3] underline break-all"
+                                  >
+                                    {cfSuggestedUrl}
+                                  </a>
+                                  ；或用下方 SSH 隧道访问 <code className="font-mono-tabular break-all">{localTunnelUrl}</code>：
+                                </>
+                              ) : (
+                                <>
+                                  默认仅监听本机 <code className="font-mono-tabular">127.0.0.1:{gw.port}</code> 防公网爆破；在您自己电脑终端执行下方隧道后访问{" "}
+                                  <a
+                                    href={localTunnelUrl}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="font-mono-tabular text-[#0071E3] underline break-all"
+                                  >
+                                    {localTunnelUrl}
+                                  </a>
+                                  ：
+                                </>
+                              )}
                             </div>
                             <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                               <code className="rounded-lg bg-[#F5F5F7] px-2 py-1 text-[11px] font-mono-tabular text-[#1D1D1F] truncate max-w-full">
-                                {isRemoteBrowser ? sshTunnelCmd : localTunnelUrl}
+                                {isDomainHost ? sshTunnelCmd : isRemoteBrowser ? sshIpCmd : localTunnelUrl}
                               </code>
                               <button
                                 type="button"
                                 onClick={() =>
                                   void performBlindCopyGw(
-                                    isRemoteBrowser ? sshTunnelCmd : localTunnelUrl,
+                                    isDomainHost ? sshTunnelCmd : isRemoteBrowser ? sshIpCmd : localTunnelUrl,
                                     isRemoteBrowser
-                                      ? `已复制 SSH 隧道命令（将 root 改为您登录服务器的用户名后运行，随后浏览器打开 ${localTunnelUrl}）`
+                                      ? `已复制 SSH 隧道命令，连接后浏览器打开 ${localTunnelUrl}`
                                       : `已复制本机后台地址 ${localTunnelUrl}`,
                                     "后台隧道命令"
                                   )
                                 }
                                 className="shrink-0 rounded-full bg-[#1D1D1F] px-2.5 py-1 text-[11px] font-medium text-white"
                               >
-                                复制命令
+                                复制隧道命令
                               </button>
                             </div>
                           </div>
 
-                          <div className="rounded-xl bg-white p-3 border border-black/[0.06] space-y-1.5">
+                          <div className="min-w-0 rounded-xl bg-white p-3 space-y-1.5">
                             <div className="text-[11px] font-semibold text-[#1D1D1F]">
-                              方式 B：登录账号凭证 & 公网直连说明
+                              2. 后台登录凭证
                             </div>
                             <div className="text-[11px] text-[#515154]">
                               {gw.engine === "litellm" ? (
                                 <>
-                                  登录用户名填 <code className="font-mono-tabular font-semibold">admin</code>，密码即加密托管的{" "}
-                                  <strong>Master Key</strong>。
+                                  登录用户名填 <code className="font-mono-tabular font-semibold">admin</code>，密码即{" "}
+                                  <strong>Master Key</strong>（复制时自动校准内置管理员会话）。
                                 </>
                               ) : (
                                 <>
-                                  默认管理员账号为 <code className="font-mono-tabular font-semibold">root</code>（首次密码自动生成于加密库，若曾手动改密请用新密码）。
+                                  登录用户名填 <code className="font-mono-tabular font-semibold">root</code>，点击下方按钮复制{" "}
+                                  <strong>网页登录密码</strong>（自动与容器校准；注意 <code className="font-mono-tabular">sk-fg-</code> 接口令牌不能登录网页）。
                                 </>
                               )}
-                              {isLocalOnlyBind && isRemoteBrowser && (
+                              {isLocalOnlyBind && isRemoteBrowser && !isDomainHost && (
                                 <span className="block text-[#86868B] mt-0.5">
-                                  注：若需直接打开 <span className="font-mono-tabular">{directPublicUrl}</span>，需在高级选项切为 0.0.0.0 并放行云安全组端口。
+                                  注：若需直接打开 <span className="font-mono-tabular">{directPublicUrl}</span>，需在高级选项将执行策略选为 provision + 0.0.0.0 并放行安全组。
                                 </span>
                               )}
                             </div>
@@ -1297,42 +1378,33 @@ export const GatewaysBootstrapView: React.FC<{
                               {Boolean(gw.has_admin_key) && (
                                 <button
                                   type="button"
-                                  onClick={async () => {
-                                    const cred = await apiFetch<{
-                                      admin_key: string;
-                                      admin_key_masked?: string;
-                                      newapi_root_password?: string;
-                                      has_newapi_root_password?: boolean;
-                                    }>(`/api/v1/gateways/${gw.id}/credentials`);
-                                    const secretToCopy =
-                                      gw.engine === "newapi" && cred.has_newapi_root_password && cred.newapi_root_password
-                                        ? cred.newapi_root_password
-                                        : cred.admin_key;
-                                    const secretLabel =
-                                      gw.engine === "newapi" && cred.has_newapi_root_password
-                                        ? "NewAPI root 登录密码"
-                                        : `${gw.name} Master Key`;
-                                    await performBlindCopyGw(
-                                      secretToCopy,
-                                      `已盲复制 ${secretLabel} 至剪贴板（零明文上屏）。`,
-                                      secretLabel
-                                    );
-                                  }}
+                                  onClick={() => void copyGatewayWebLoginPassword(gw)}
                                   className="inline-flex items-center gap-1 rounded-full bg-[#0071E3] px-2.5 py-1 text-[11px] font-medium text-white"
                                 >
                                   <KeyRound className="h-3 w-3" />{" "}
-                                  {gw.engine === "litellm" ? "盲复制登录密码 (Master Key)" : "盲复制 root 密码 / Admin Key"}
+                                  {gw.engine === "litellm" ? "盲复制后台登录密码 (Master Key)" : "盲复制 root 网页登录密码"}
                                 </button>
                               )}
-                              {(!isLocalOnlyBind || !isRemoteBrowser) && (
+                              {isDomainHost ? (
                                 <a
-                                  href={isRemoteBrowser ? directPublicUrl : localTunnelUrl}
+                                  href={cfSuggestedUrl}
                                   target="_blank"
                                   rel="noreferrer"
                                   className="inline-flex items-center gap-1 rounded-full border border-black/15 bg-white px-2.5 py-1 text-[11px] font-medium text-[#1D1D1F]"
                                 >
-                                  ↗ 新窗口打开后台
+                                  ↗ 打开 {gw.engine}.{rootDomain}
                                 </a>
+                              ) : (
+                                (!isLocalOnlyBind || !isRemoteBrowser) && (
+                                  <a
+                                    href={isRemoteBrowser ? directPublicUrl : localTunnelUrl}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="inline-flex items-center gap-1 rounded-full border border-black/15 bg-white px-2.5 py-1 text-[11px] font-medium text-[#1D1D1F]"
+                                  >
+                                    ↗ 新窗口打开后台
+                                  </a>
+                                )
                               )}
                             </div>
                           </div>

@@ -14,7 +14,7 @@ FROM python:3.12-slim
 ARG FG_GIT_SHA=""
 ARG FG_BUILD_TIME=""
 ARG FG_IMAGE_TAG="latest"
-ARG FG_BUILD_VERSION="6.4.1"
+ARG FG_BUILD_VERSION="6.4.2"
 
 LABEL org.opencontainers.image.title="Foundry Guard" \
       org.opencontainers.image.description="Enterprise Azure Foundry & GitHub Copilot Governance Control/Data Plane + Autonomous Guardian Sidecar" \

@@ -274,6 +274,8 @@ def load_guardian_state(data_dir: Path) -> dict[str, Any]:
         "target_container": os.environ.get("GUARDIAN_TARGET_CONTAINER", "foundry-guard"),
         "target_image": os.environ.get("FG_IMAGE", "ghcr.io/wanggaoxiong/foundry-guard:latest"),
         "watchtower_scope": os.environ.get("WATCHTOWER_SCOPE", "foundry-guard"),
+        "update_policy": "pinned" if os.environ.get("FG_UPDATE_POLICY", "auto").strip().lower() == "pinned" else "auto",
+        "available_upstream_id": "",
         "status": "idle",
         "heartbeat_at": "",
         "last_checked_at": "",
@@ -310,15 +312,23 @@ def save_guardian_state(data_dir: Path, state: dict[str, Any]) -> None:
 
 
 def request_guardian_action(data_dir: Path, action: str) -> dict[str, Any]:
-    """Enqueue an admin action (`check_now` | `rollback_previous` | `clear_quarantine`) from Web Console."""
-    if action not in ("check_now", "rollback_previous", "clear_quarantine"):
+    """Enqueue an admin action (`check_now` | `rollback_previous` | `clear_quarantine` | `set_policy_auto` | `set_policy_pinned`) from Web Console."""
+    if action not in ("check_now", "rollback_previous", "clear_quarantine", "set_policy_auto", "set_policy_pinned"):
         raise ValueError(f"Unsupported guardian action: {action}")
     st = load_guardian_state(data_dir)
     now = utc_now_iso()
     if action == "clear_quarantine":
         st["quarantined_digests"] = {}
-        st["watchtower_temporarily_paused"] = False
+        st["watchtower_temporarily_paused"] = st.get("update_policy") == "pinned"
         st["events"].append({"ts": now, "level": "info", "event": "clear_quarantine", "detail": "管理员清空故障镜像隔离名单"})
+    elif action == "set_policy_pinned":
+        st["update_policy"] = "pinned"
+        st["watchtower_temporarily_paused"] = True
+        st["events"].append({"ts": now, "level": "info", "event": "policy_pinned", "detail": "已切换为稳健人工批准升级模式 (仅检测不自动重启)"})
+    elif action == "set_policy_auto":
+        st["update_policy"] = "auto"
+        st["watchtower_temporarily_paused"] = False
+        st["events"].append({"ts": now, "level": "info", "event": "policy_auto", "detail": "已切换为无人值守自动热更模式"})
     elif action == "rollback_previous":
         st["pending_command"] = "rollback_previous"
         st["events"].append({"ts": now, "level": "warn", "event": "rollback_requested", "detail": "管理员请求回退至上一健康镜像"})
@@ -552,10 +562,22 @@ class GuardianController:
                 remote_id = str((remote_img or {}).get("Id") or "")
                 quar_map = dict(state.get("quarantined_digests") or {})
                 if remote_id and remote_id != state.get("current_image_id"):
+                    is_pinned_mode = str(state.get("update_policy") or "auto") == "pinned"
                     if remote_id in quar_map:
                         state["events"].append(
                             {"ts": utc_now_iso(), "level": "warn", "event": "skip_quarantined", "detail": f"跳过已隔离的故障镜像 {remote_id[:19]}"}
                         )
+                    elif is_pinned_mode and cmd != "check_now":
+                        if state.get("available_upstream_id") != remote_id:
+                            state["available_upstream_id"] = remote_id
+                            state["events"].append(
+                                {
+                                    "ts": utc_now_iso(),
+                                    "level": "info",
+                                    "event": "update_available_pinned",
+                                    "detail": f"检测到新镜像 {remote_id[:19]} 待管理员批准升级 (当前为稳健锁定模式)",
+                                }
+                            )
                     else:
                         snapshot_sqlite_and_master_key(self.data_dir, "lkg")
                         state["status"] = "upgrading"
@@ -564,7 +586,7 @@ class GuardianController:
                             self.target_container,
                             self.target_image,
                             self._last_spec or insp,
-                            watchtower_enable=True,
+                            watchtower_enable=(not is_pinned_mode),
                         )
                         ok_up, info_up = self.smoke_fn(self.target_url)
                         if ok_up:
@@ -575,10 +597,11 @@ class GuardianController:
                             self.docker.tag_image(remote_id, "foundry-guard", "last-known-good")
                             state["current_image_id"] = remote_id
                             state["last_known_good_id"] = remote_id
+                            state["available_upstream_id"] = ""
                             state["current_version"] = str(info_up.get("version") or "")
                             state["current_git_sha"] = str(info_up.get("git_sha") or "")
                             state["last_updated_at"] = utc_now_iso()
-                            state["watchtower_temporarily_paused"] = False
+                            state["watchtower_temporarily_paused"] = is_pinned_mode
                             state["status"] = "healthy"
                             state["last_smoke_summary"] = str(info_up.get("summary") or "")
                             state["events"].append(

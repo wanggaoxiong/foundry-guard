@@ -165,7 +165,16 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
     expect(appSource).toContain("<DeploymentStatusPill />");
     expect(deployPill).toContain("/api/v1/system/deployment-status");
     expect(deployPill).toContain("/api/v1/system/deployment-action");
+    expect(deployPill).toContain("/api/v1/system/appliance-kit.tar.gz");
+    expect(deployPill).toContain("/api/v1/system/appliance-kit-lease");
+    expect(deployPill).toContain("/api/v1/system/support-bundle.json");
+    expect(deployPill).toContain("客户交付包与指引");
+    expect(deployPill).not.toContain("{lease.install_command_once}");
     expect(deployPill).toContain("本机落地四项硬核验");
+    expect(ledgerHub).toContain("/api/v1/github-copilot/mint-sync-command");
+    expect(ledgerHub).toContain("复制提取 Token 到剪贴板命令");
+    expect(ledgerHub).not.toContain("{ticketRes.sync_command_macos_linux_once}");
+    expect(ledgerHub).not.toContain("{ticketRes.sync_command_windows_ps1_once}");
     expect(accessSource).toContain("if (!tr.ok)");
     expect(accessSource).toContain("copyGatewayWebLoginPassword");
     expect(accessSource).not.toContain("盲复制管理台 Master Key");

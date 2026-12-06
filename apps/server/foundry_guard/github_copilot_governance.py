@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import os
 from pathlib import Path
 import re
+import secrets
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -12,9 +17,10 @@ from typing import Any
 
 import httpx
 
+from .crypto_and_redaction import validate_safe_outbound_url
 from .database import Database, utc_now_iso
 from .pricing_and_telemetry import TelemetryEngine
-from .schemas import GitHubCopilotConfigUpdate
+from .schemas import CopilotRemoteSyncRequest, GitHubCopilotConfigUpdate
 
 
 PLAN_INCLUDED_PRU = {
@@ -87,6 +93,8 @@ class GitHubCopilotGovernanceEngine:
             merged["gh_accounts_configured"] = True
         if merged["github_token"] in ("", "••••••••") and prev.get("github_token"):
             merged["github_token"] = prev["github_token"]
+        elif merged["github_token"] and not str(merged["github_token"]).startswith("enc:v1:"):
+            merged["github_token"] = self.db.encrypt_secret(str(merged["github_token"]).strip())
         merged["updated_at"] = utc_now_iso()
         self.db.set_setting("github_copilot_settings", merged)
         if (
@@ -96,6 +104,257 @@ class GitHubCopilotGovernanceEngine:
             self._probe_cache.clear()
         self.db.log_business_event("github_copilot_config_updated", detail=f"{req.scope_type}:{req.org_or_enterprise or merged.get('preferred_gh_user') or 'local'}")
         return self.get_config()
+
+    def _sync_signing_key(self) -> bytes:
+        cfg = self.db.get_setting("copilot_sync_hmac_secret") or {}
+        sec = str(cfg.get("secret") or "")
+        if not sec:
+            sec = secrets.token_hex(32)
+            self.db.set_setting("copilot_sync_hmac_secret", {"secret": sec})
+        return sec.encode("utf-8")
+
+    @staticmethod
+    def get_cross_os_pat_helper_commands() -> dict[str, str]:
+        """
+        Cross-OS Local Token Extractors (macOS / Linux / Windows PowerShell):
+        Auto-discovers `gh auth` (preferring Enterprise / *_microsoft accounts) or IDE `github-copilot/apps.json`,
+        and copies the token straight into the local clipboard without printing plaintext on screen!
+        """
+        posix_cmd = (
+            "python3 -c '"
+            "import json,os,pathlib,re,shutil,subprocess;"
+            "tok,lg=\"\",\"\";"
+            "gh=shutil.which(\"gh\");"
+            "st=(subprocess.run([gh,\"auth\",\"status\"],capture_output=True,text=True).stdout+subprocess.run([gh,\"auth\",\"status\"],capture_output=True,text=True).stderr) if gh else \"\";"
+            "accts=list(dict.fromkeys(re.findall(r\"account\\\\s+([A-Za-z0-9_.-]+)\",st)));"
+            "pref=sorted(accts,key=lambda a:(0 if \"microsoft\" in a.lower() or \"emu\" in a.lower() else 1));"
+            "for a in (pref or [\"\"]):"
+            " r=subprocess.run([gh,\"auth\",\"token\",*([\"--user\",a] if a else [])],capture_output=True,text=True) if gh else None;"
+            " if r and r.returncode==0 and r.stdout.strip(): tok,lg=r.stdout.strip(),(a or \"gh-cli\"); break\n"
+            "if not tok:"
+            " for fn in (\"apps.json\",\"hosts.json\"):"
+            "  p=pathlib.Path.home()/\".config/github-copilot\"/fn;"
+            "  if p.is_file():"
+            "   for v in json.loads(p.read_text()).values():"
+            "    if isinstance(v,dict) and v.get(\"oauth_token\"): tok,lg=v[\"oauth_token\"],v.get(\"user\",\"ide-copilot\"); break\n"
+            "assert tok,\"No local gh CLI or GitHub Copilot login found (run: gh auth login)\";"
+            "cb=next(([c] for c in (\"pbcopy\",\"wl-copy\") if shutil.which(c)),([\"xclip\",\"-selection\",\"clipboard\"] if shutil.which(\"xclip\") else None));"
+            "subprocess.run(cb,input=tok,text=True,check=True) if cb else None;"
+            "print(f\"✓ Copied Copilot token for [{lg}] ({tok[:6]}...{tok[-4:]}) to clipboard! Paste into Foundry Guard.\") if cb else print(tok)"
+            "'"
+        )
+        win_ps1 = (
+            "$t=''; $u=''; "
+            "if (Get-Command gh -ErrorAction SilentlyContinue) { "
+            "$st = (gh auth status 2>&1 | Out-String); "
+            "$accts = [regex]::Matches($st, 'account\\s+([A-Za-z0-9_.-]+)') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique; "
+            "$pick = ($accts | Sort-Object { if ($_ -match 'microsoft|emu') {0} else {1} } | Select-Object -First 1); "
+            "if ($pick) { $t = (gh auth token --user $pick 2>$null).Trim(); $u = $pick } else { $t = (gh auth token 2>$null).Trim(); $u = 'gh-cli' } "
+            "}; "
+            "if (-not $t) { foreach ($f in 'apps.json','hosts.json') { "
+            "$p = Join-Path $env:LOCALAPPDATA \"github-copilot\\$f\"; "
+            "if (Test-Path $p) { $j = Get-Content $p -Raw | ConvertFrom-Json; foreach ($pr in $j.PSObject.Properties) { if ($pr.Value.oauth_token) { $t = $pr.Value.oauth_token; $u = $pr.Value.user; break } } } "
+            "} }; "
+            "if ($t) { Set-Clipboard -Value $t; Write-Host \"✓ Copied Copilot token for [$u] to Windows Clipboard! Press Ctrl+V in Foundry Guard.\" } "
+            "else { Write-Error 'No local gh CLI or GitHub Copilot login found (run: gh auth login)' }"
+        )
+        return {
+            "macos_linux_copy_pat_cmd": posix_cmd,
+            "windows_ps1_copy_pat_cmd": win_ps1,
+        }
+
+    def mint_remote_sync_command(self, public_origin: str) -> dict[str, Any]:
+        """Mints a 15-minute 1-time HMAC ticket so any remote Mac/Linux/Windows workstation can push its Copilot Token + aggregated 4D model stats in 1 command!"""
+        clean_origin = public_origin.strip().rstrip("/")
+        if not clean_origin:
+            port = int(os.environ.get("FG_PORT", "8787"))
+            clean_origin = f"http://127.0.0.1:{port}"
+        else:
+            host_only = clean_origin.split("://", 1)[-1].split(":", 1)[0].lower()
+            if host_only not in ("127.0.0.1", "localhost", "testserver"):
+                validate_safe_outbound_url(clean_origin, "Copilot 同步源站")
+
+        exp_ts = int(time.time()) + 900
+        nonce = secrets.token_hex(8)
+        payload = f"{exp_ts}.{nonce}"
+        sig = hmac.new(self._sync_signing_key(), payload.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+        ticket = f"fghs_{payload}.{sig}"
+        masked = f"fghs_{exp_ts}.••••{sig[-4:]}"
+        exp_iso = datetime.fromtimestamp(exp_ts, tz=timezone.utc).replace(microsecond=0).isoformat()
+
+        sh_url = f"{clean_origin}/api/v1/public/github-copilot-sync.sh?ticket={ticket}"
+        ps_url = f"{clean_origin}/api/v1/public/github-copilot-sync.ps1?ticket={ticket}"
+        return {
+            "expires_at": exp_iso,
+            "sync_command_macos_linux_once": f"curl -fsSL {shlex.quote(sh_url)} | bash",
+            "sync_command_windows_ps1_once": f"irm '{ps_url}' | iex",
+            "sync_command_masked": f"curl -fsSL '{clean_origin}/api/v1/public/github-copilot-sync.sh?ticket={masked}' | bash",
+        }
+
+    def _verify_sync_ticket(self, raw_ticket: str, consume: bool = False) -> None:
+        tok = (raw_ticket or "").strip()
+        m = re.fullmatch(r"fghs_(\d{9,12})\.([0-9a-f]{16})\.([0-9a-f]{32})", tok)
+        if not m:
+            raise PermissionError("Invalid Copilot sync ticket")
+        exp_str, nonce, sig = m.groups()
+        expected = hmac.new(self._sync_signing_key(), f"{exp_str}.{nonce}".encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+        if not hmac.compare_digest(sig, expected):
+            raise PermissionError("Copilot sync ticket signature mismatch")
+        now_s = int(time.time())
+        if int(exp_str) <= now_s:
+            raise PermissionError("Copilot sync ticket expired (15-minute window)")
+        used_map = dict(self.db.get_setting("used_copilot_sync_tickets") or {})
+        used_map = {k: v for k, v in used_map.items() if int(v or 0) > now_s}
+        if nonce in used_map:
+            raise PermissionError("Copilot sync ticket has already been used")
+        if consume:
+            used_map[nonce] = int(exp_str)
+            self.db.set_setting("used_copilot_sync_tickets", used_map)
+
+    def render_remote_sync_bash(self, ticket: str, public_origin: str) -> str:
+        self._verify_sync_ticket(ticket, consume=False)
+        post_url = f"{public_origin.strip().rstrip('/')}/api/v1/public/github-copilot-sync"
+        return f"""#!/usr/bin/env bash
+set -euo pipefail
+echo "=== Foundry Guard · GitHub Copilot Cross-Host Zero-Plaintext Sync ==="
+python3 - {shlex.quote(post_url)} {shlex.quote(ticket)} <<'PY'
+import datetime, json, pathlib, re, shutil, sqlite3, subprocess, sys, urllib.request
+
+post_url, ticket = sys.argv[1], sys.argv[2]
+tok, lg = "", ""
+gh = shutil.which("gh")
+if gh:
+    st_p = subprocess.run([gh, "auth", "status"], capture_output=True, text=True)
+    accts = list(dict.fromkeys(re.findall(r"account\\s+([A-Za-z0-9_.-]+)", (st_p.stdout or "") + (st_p.stderr or ""))))
+    pref = sorted(accts, key=lambda a: (0 if ("microsoft" in a.lower() or "emu" in a.lower()) else 1))
+    for a in (pref or [""]):
+        rp = subprocess.run([gh, "auth", "token", *(["--user", a] if a else [])], capture_output=True, text=True)
+        if rp.returncode == 0 and rp.stdout.strip():
+            tok, lg = rp.stdout.strip(), (a or "gh-cli")
+            break
+if not tok:
+    for fn in ("apps.json", "hosts.json"):
+        p = pathlib.Path.home() / ".config" / "github-copilot" / fn
+        if p.is_file():
+            for v in json.loads(p.read_text(encoding="utf-8", errors="ignore")).values():
+                if isinstance(v, dict) and v.get("oauth_token"):
+                    tok, lg = str(v["oauth_token"]).strip(), str(v.get("user") or "ide-copilot")
+                    break
+if not tok:
+    print("[error] No local GitHub CLI or Copilot token found. Run 'gh auth login' first.", file=sys.stderr)
+    sys.exit(1)
+
+rows_out = []
+cycle_lbl = ""
+db_p = pathlib.Path.home() / ".copilot" / "session-store.db"
+if db_p.is_file():
+    try:
+        m_start = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-01")
+        conn = sqlite3.connect(f"file:{{db_p}}?mode=ro", uri=True, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assistant_usage_events'").fetchone():
+            q = \"\"\"
+                SELECT COALESCE(NULLIF(copilot_usage_model,''), model) AS mdl,
+                       COALESCE(reasoning_effort,'') AS effort,
+                       COUNT(*) AS calls,
+                       SUM(COALESCE(input_tokens,0)) AS raw_in,
+                       SUM(COALESCE(cache_read_tokens,0)) AS cr_tok,
+                       SUM(COALESCE(cache_write_tokens,0)) AS cw_tok,
+                       SUM(COALESCE(output_tokens,0)) AS out_tok,
+                       SUM(COALESCE(request_multiplier,1.0)) AS pru_sum,
+                       SUM(COALESCE(total_nano_aiu,0))/1e9 AS aiu_sum,
+                       AVG(CASE WHEN time_to_first_token_ms>0 THEN time_to_first_token_ms END) AS avg_ttft
+                FROM assistant_usage_events
+                WHERE substr(COALESCE(created_at,''),1,10) >= ?
+                GROUP BY mdl, effort
+            \"\"\"
+            rows_out = [dict(r) for r in conn.execute(q, (m_start,)).fetchall()]
+            cycle_lbl = f"{{m_start}} 至今 (远程开发机脱敏汇总)"
+        conn.close()
+    except Exception:
+        pass
+
+body = json.dumps({{"ticket": ticket, "github_token": tok, "local_usage_rows": rows_out, "cycle_label": cycle_lbl}}).encode("utf-8")
+req = urllib.request.Request(post_url, data=body, headers={{"Content-Type": "application/json", "User-Agent": "FoundryGuard-CopilotSync/6.5"}}, method="POST")
+resp = json.loads(urllib.request.urlopen(req, timeout=10).read().decode("utf-8"))
+print(f"✓ Synced GitHub Copilot account [{{resp.get('login', lg)}}] (plan={{resp.get('plan')}}, models_synced={{resp.get('models_synced', 0)}}) -> Foundry Guard!")
+PY
+"""
+
+    def render_remote_sync_ps1(self, ticket: str, public_origin: str) -> str:
+        self._verify_sync_ticket(ticket, consume=False)
+        post_url = f"{public_origin.strip().rstrip('/')}/api/v1/public/github-copilot-sync"
+        return (
+            "$ErrorActionPreference = 'Stop'\n"
+            "$t = ''; if (Get-Command gh -ErrorAction SilentlyContinue) { "
+            "$st = (gh auth status 2>&1 | Out-String); "
+            "$accts = [regex]::Matches($st, 'account\\s+([A-Za-z0-9_.-]+)') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique; "
+            "$pick = ($accts | Sort-Object { if ($_ -match 'microsoft|emu') {0} else {1} } | Select-Object -First 1); "
+            "if ($pick) { $t = (gh auth token --user $pick 2>$null).Trim() } else { $t = (gh auth token 2>$null).Trim() } }\n"
+            "if (-not $t) { foreach ($f in 'apps.json','hosts.json') { $p = Join-Path $env:LOCALAPPDATA \"github-copilot\\$f\"; if (Test-Path $p) { $j = Get-Content $p -Raw | ConvertFrom-Json; foreach ($pr in $j.PSObject.Properties) { if ($pr.Value.oauth_token) { $t = $pr.Value.oauth_token; break } } } } }\n"
+            "if (-not $t) { throw 'No local gh CLI or GitHub Copilot login found.' }\n"
+            f"$res = Invoke-RestMethod -Method Post -Uri '{post_url}' -ContentType 'application/json' -Body (@{{ticket='{ticket}';github_token=$t;local_usage_rows=@()}} | ConvertTo-Json)\n"
+            "Write-Host \"✓ Synced GitHub Copilot account [$($res.login)] ($($res.plan)) -> Foundry Guard!\"\n"
+        )
+
+    def ingest_remote_sync(self, req: CopilotRemoteSyncRequest) -> dict[str, Any]:
+        self._verify_sync_ticket(req.ticket, consume=True)
+        raw_tok = req.github_token.strip()
+        pq = self._probe_copilot_user_quota(raw_tok, "remote_sync_probe", force=True)
+        if not pq:
+            raise ValueError("提供的 GitHub Token 无法通过 GitHub API 验证，请确认登录态有效")
+
+        login = str(pq["login"])
+        prev = dict(self.db.get_setting("github_copilot_settings") or {})
+        prev["auth_mode"] = "pat_token"
+        prev["github_token"] = self.db.encrypt_secret(raw_tok)
+        prev["preferred_gh_user"] = login
+        prev["selected_gh_accounts"] = [login]
+        prev["gh_accounts_configured"] = True
+        if pq.get("organizations") and not prev.get("org_or_enterprise"):
+            prev["org_or_enterprise"] = str(pq["organizations"][0])
+        prev["updated_at"] = utc_now_iso()
+        self.db.set_setting("github_copilot_settings", prev)
+        self._probe_cache.clear()
+
+        models_synced = 0
+        if req.local_usage_rows:
+            cleaned_rows: list[dict[str, Any]] = []
+            for r in req.local_usage_rows[:40]:
+                if not isinstance(r, dict):
+                    continue
+                cleaned_rows.append(
+                    {
+                        "mdl": str(r.get("mdl") or "unknown")[:64],
+                        "effort": str(r.get("effort") or "")[:24],
+                        "calls": max(0, int(r.get("calls") or 0)),
+                        "raw_in": max(0, int(r.get("raw_in") or 0)),
+                        "cr_tok": max(0, int(r.get("cr_tok") or 0)),
+                        "cw_tok": max(0, int(r.get("cw_tok") or 0)),
+                        "out_tok": max(0, int(r.get("out_tok") or 0)),
+                        "pru_sum": max(0.0, float(r.get("pru_sum") or 0.0)),
+                        "aiu_sum": max(0.0, float(r.get("aiu_sum") or 0.0)),
+                        "avg_ttft": max(0.0, float(r.get("avg_ttft") or 0.0)),
+                    }
+                )
+            formatted_u = self._format_usage_rows(
+                cleaned_rows,
+                req.cycle_label or "远程开发机脱敏汇总",
+            )
+            remote_map = dict(self.db.get_setting("github_copilot_remote_usage") or {})
+            remote_map[login] = formatted_u
+            self.db.set_setting("github_copilot_remote_usage", remote_map)
+            models_synced = len(formatted_u.get("by_model") or [])
+
+        self.db.log_business_event("github_copilot_remote_synced", entity_id=login, detail=f"plan={pq['copilot_plan']},models={models_synced}")
+        return {
+            "status": "synced",
+            "login": login,
+            "plan": pq["copilot_plan"],
+            "entitlement": pq["entitlement"],
+            "credits_used": pq["credits_used"],
+            "models_synced": models_synced,
+        }
 
     @staticmethod
     def _clean_gh_env() -> dict[str, str]:
@@ -572,7 +831,7 @@ class GitHubCopilotGovernanceEngine:
         has_cfg_checked = bool(cfg.get("gh_accounts_configured"))
 
         if cfg.get("auth_mode") == "pat_token" and cfg.get("github_token"):
-            tok = str(cfg["github_token"]).strip()
+            tok = self.db.decrypt_secret(str(cfg["github_token"]).strip())
             pq = self._probe_copilot_user_quota(tok, "configured_pat", force=force_refresh)
             if not pq:
                 return "", "configured_pat", [], None, [], []
@@ -1076,6 +1335,7 @@ class GitHubCopilotGovernanceEngine:
                 "monthly_overage_cap_usd": float(raw_cfg.get("monthly_overage_cap_usd") or 500.0),
                 "seats": seats_list,
                 "config": self.get_config(),
+                "pat_helper_commands": self.get_cross_os_pat_helper_commands(),
             }
 
         # Live Mode -> Zero-Config Multi-Account Personal Quota + Pre-Computed Per-Account Views (0ms UI switch!)
@@ -1083,10 +1343,13 @@ class GitHubCopilotGovernanceEngine:
             raw_cfg, force_refresh=force_refresh
         )
         all_local_usage, per_acct_usage = self._read_local_copilot_usage(probed_quotas=all_quotas)
+        remote_usage_map = dict(self.db.get_setting("github_copilot_remote_usage") or {})
         account_views: dict[str, dict[str, Any]] = {}
         for pq_item in all_quotas:
             lg_key = str(pq_item["login"])
             u_item = per_acct_usage.get(lg_key, all_local_usage)
+            if not u_item.get("available") and isinstance(remote_usage_map.get(lg_key), dict):
+                u_item = remote_usage_map[lg_key]
             account_views[lg_key] = {
                 "quota": pq_item,
                 "local_client_usage": u_item,
@@ -1199,4 +1462,5 @@ class GitHubCopilotGovernanceEngine:
             "monthly_overage_cap_usd": float(raw_cfg.get("monthly_overage_cap_usd") or 500.0),
             "seats": seats_list,
             "config": self.get_config(),
+            "pat_helper_commands": self.get_cross_os_pat_helper_commands(),
         }

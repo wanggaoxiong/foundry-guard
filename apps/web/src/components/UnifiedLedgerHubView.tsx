@@ -4,6 +4,7 @@ import {
   Building2,
   Calculator,
   Clock,
+  Copy,
   Cpu,
   Download,
   GitBranch,
@@ -14,11 +15,12 @@ import {
   Settings2,
   ShieldBan,
   Sparkles,
+  Terminal,
   Trash2,
   Wrench,
   X,
 } from "lucide-react";
-import { API_BASE, apiFetch, formatNumber, formatUsd, getConsoleSessionToken } from "../lib/api";
+import { API_BASE, apiFetch, copyTextSafely, formatNumber, formatUsd, getConsoleSessionToken } from "../lib/api";
 import type {
   GitHubCopilotAccountView,
   GitHubCopilotLocalUsage,
@@ -287,6 +289,12 @@ export const UnifiedLedgerHubView: React.FC<{
   const [ghPlan, setGhPlan] = useState<"business" | "enterprise">("enterprise");
   const [ghSeatsOverride, setGhSeatsOverride] = useState(0);
   const [ghAcrSubId, setGhAcrSubId] = useState("");
+  const [copilotCmdOs, setCopilotCmdOs] = useState<"posix" | "windows">(() =>
+    typeof navigator !== "undefined" && /win/i.test(navigator.userAgent) ? "windows" : "posix"
+  );
+  const [copilotHelperNotice, setCopilotHelperNotice] = useState<string | null>(null);
+  const [pendingCopilotCopy, setPendingCopilotCopy] = useState<{ label: string; text: string } | null>(null);
+  const [awaitingRemoteCopilotSync, setAwaitingRemoteCopilotSync] = useState(false);
 
   const buildAnalyticsQuery = useCallback(() => {
     const sp = new URLSearchParams({
@@ -333,6 +341,30 @@ export const UnifiedLedgerHubView: React.FC<{
   useEffect(() => {
     void loadAnalytics();
   }, [loadAnalytics]);
+
+  useEffect(() => {
+    if (!awaitingRemoteCopilotSync) return;
+    let ticks = 0;
+    const timer = window.setInterval(() => {
+      ticks += 1;
+      void apiFetch("/api/v1/github-copilot?refresh=true")
+        .then(() => loadAnalytics())
+        .catch(() => null);
+      if (ticks >= 16) setAwaitingRemoteCopilotSync(false);
+    }, 3500);
+    return () => window.clearInterval(timer);
+  }, [awaitingRemoteCopilotSync, loadAnalytics]);
+
+  const copyCopilotCmdBlindly = async (rawCmd: string, okMsg: string, label: string) => {
+    const ok = await copyTextSafely(rawCmd);
+    if (ok) {
+      setPendingCopilotCopy(null);
+      setCopilotHelperNotice(okMsg);
+    } else {
+      setPendingCopilotCopy({ label, text: rawCmd });
+      setCopilotHelperNotice("浏览器限制异步写入剪贴板，请点击右侧「确认写入剪贴板」。");
+    }
+  };
 
   useEffect(() => {
     setPage(1);
@@ -1474,6 +1506,104 @@ export const UnifiedLedgerHubView: React.FC<{
                     onClick={saveGitHubCopilotConfig}
                   />
                 </div>
+
+                {ghAuthMode === "pat_token" && (
+                  <div className="rounded-2xl bg-[#F5F5F7] p-3.5 space-y-2 text-[11.5px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-medium text-[#1D1D1F]">
+                        跨系统快速获取或同步当前开发机的 GitHub Copilot 凭证（自动识别 gh 登录态与 IDE 配置）
+                      </span>
+                      <div className="inline-flex rounded-xl bg-white p-0.5 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setCopilotCmdOs("posix")}
+                          className={`rounded-lg px-2.5 py-0.5 font-medium transition ${
+                            copilotCmdOs === "posix" ? "bg-[#1D1D1F] text-white" : "text-[#515154]"
+                          }`}
+                        >
+                          macOS / Linux
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCopilotCmdOs("windows")}
+                          className={`rounded-lg px-2.5 py-0.5 font-medium transition ${
+                            copilotCmdOs === "windows" ? "bg-[#1D1D1F] text-white" : "text-[#515154]"
+                          }`}
+                        >
+                          Windows PS
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <ActionButton
+                        size="sm"
+                        variant="blue"
+                        icon={<Terminal className="h-3.5 w-3.5" />}
+                        label="复制一键直连同步命令 (免手动粘贴)"
+                        busyLabel="签发中..."
+                        doneLabel="已盲复制"
+                        onClick={async () => {
+                          const ticketRes = await apiFetch<{
+                            sync_command_macos_linux_once: string;
+                            sync_command_windows_ps1_once: string;
+                          }>("/api/v1/github-copilot/mint-sync-command", { method: "POST" });
+                          const cmd =
+                            copilotCmdOs === "windows"
+                              ? ticketRes.sync_command_windows_ps1_once
+                              : ticketRes.sync_command_macos_linux_once;
+                          setAwaitingRemoteCopilotSync(true);
+                          await copyCopilotCmdBlindly(
+                            cmd,
+                            `✓ 已复制 ${copilotCmdOs === "windows" ? "Windows PowerShell" : "macOS / Linux"} 一键直连同步命令（15m 单次有效）：在您的电脑终端执行后，将自动加密上报 Copilot Token 与当月脱敏 4D 模型明细并刷新本页！`,
+                            "Copilot 一键直连同步命令"
+                          );
+                        }}
+                      />
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const helper = gh.pat_helper_commands;
+                          const fallbackPosix = `gh auth token`;
+                          const fallbackWin = `(gh auth token).Trim() | Set-Clipboard`;
+                          const cmd =
+                            copilotCmdOs === "windows"
+                              ? helper?.windows_ps1_copy_pat_cmd || fallbackWin
+                              : helper?.macos_linux_copy_pat_cmd || fallbackPosix;
+                          void copyCopilotCmdBlindly(
+                            cmd,
+                            `✓ 已复制 ${copilotCmdOs === "windows" ? "Windows PowerShell" : "macOS / Linux"} 提取命令：在终端执行后会自动把当前 Copilot Token 写入剪贴板，回上方输入框粘贴保存即可。`,
+                            "提取本机 Copilot Token 命令"
+                          );
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-black/12 bg-white px-3 py-1 text-[11px] font-medium text-[#1D1D1F] hover:bg-black/[0.03]"
+                      >
+                        <Copy className="h-3 w-3 text-[#0071E3] shrink-0" />
+                        <span>复制提取 Token 到剪贴板命令</span>
+                      </button>
+                    </div>
+
+                    {copilotHelperNotice && (
+                      <div className="rounded-xl bg-white px-3 py-1.5 text-[11px] text-emerald-900 flex flex-wrap items-center justify-between gap-2">
+                        <span>{copilotHelperNotice}</span>
+                        {pendingCopilotCopy && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await copyTextSafely(pendingCopilotCopy.text);
+                              setPendingCopilotCopy(null);
+                              setCopilotHelperNotice(`✓ 已写入剪贴板：${pendingCopilotCopy.label}`);
+                            }}
+                            className="rounded-full bg-[#1D1D1F] px-2.5 py-0.5 text-[10.5px] text-white"
+                          >
+                            确认写入剪贴板
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 

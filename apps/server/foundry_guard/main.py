@@ -23,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from . import __version__
 from .ai_sentinel import PlatformAISentinelEngine
 from .alerts_and_guardrails import AlertAndGuardrailEngine
+from .appliance_delivery import CustomerApplianceDeliveryEngine
 from .az_cli_manager import AzCliManager
 from .benchmark_and_arena import BenchmarkAndFinOpsEngine
 from .crypto_and_redaction import mask_webhook_url, redact_sensitive_text
@@ -39,6 +40,7 @@ from .proxy_and_ratelimit import GovernedInferenceProxy
 from .schemas import (
     AlertRetentionPolicyUpdate,
     AlertRuleUpdateRequest,
+    ApplianceKitLeaseRequest,
     AuthLoginRequest,
     AzCliInstallRequest,
     BenchmarkRunRequest,
@@ -50,6 +52,7 @@ from .schemas import (
     CodexFleetConfigUpdate,
     ConnectionSettingsUpdate,
     ConsentPolicyUpdateRequest,
+    CopilotRemoteSyncRequest,
     CostSimulationRequest,
     DeploymentActionRequest,
     DeploymentCreateRequest,
@@ -114,9 +117,9 @@ class WorkspaceBundle:
     gh_copilot: GitHubCopilotGovernanceEngine
     ledger_hub: UnifiedLedgerAndTopologyEngine
     ecosystem: EcosystemHarnessAndOnboardingEngine
-    ecosystem: EcosystemHarnessAndOnboardingEngine
     sentinel: PlatformAISentinelEngine
     deploy_truth: DeploymentTruthEngine
+    appliance: CustomerApplianceDeliveryEngine
 
 
 def _build_bundle(db: Database, az_mgr: AzCliManager, local_vault: LocalRadarAndConfigVault, state_dir: Path) -> WorkspaceBundle:
@@ -128,6 +131,7 @@ def _build_bundle(db: Database, az_mgr: AzCliManager, local_vault: LocalRadarAnd
     sentinel = PlatformAISentinelEngine(db, telemetry)
     ecosystem = EcosystemHarnessAndOnboardingEngine(db, azure_ctl, telemetry, local_vault)
     deploy_truth = DeploymentTruthEngine(db=db, state_dir=state_dir)
+    appliance = CustomerApplianceDeliveryEngine(db=db, deploy_truth=deploy_truth, state_dir=state_dir)
     proxy = GovernedInferenceProxy(
         db,
         telemetry,
@@ -155,6 +159,7 @@ def _build_bundle(db: Database, az_mgr: AzCliManager, local_vault: LocalRadarAnd
         ecosystem=ecosystem,
         sentinel=sentinel,
         deploy_truth=deploy_truth,
+        appliance=appliance,
     )
 
 
@@ -277,6 +282,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 "/api/v1/onboarding/bootstrap.ps1",
                 "/api/v1/onboarding/lease",
                 "/api/v1/onboarding/ack",
+                "/api/v1/public/appliance-install.sh",
+                "/api/v1/public/appliance-kit.tar.gz",
+                "/api/v1/public/github-copilot-sync.sh",
+                "/api/v1/public/github-copilot-sync.ps1",
+                "/api/v1/public/github-copilot-sync",
                 "/api/v1/debug/secrets",
             )
             or path.startswith("/api/v1/me/")
@@ -300,7 +310,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 or (path.startswith("/api/v1/gateways/") and path.endswith("/credentials"))
                 or (path.startswith("/api/v1/principals/") and path.endswith("/copy-key"))
                 or path.startswith("/api/v1/admin/me-preview/")
-                or path in ("/api/v1/security/key-hygiene", "/api/v1/onboarding/links", "/api/v1/jml/roster", "/api/v1/sentinel/overview")
+                or path
+                in (
+                    "/api/v1/security/key-hygiene",
+                    "/api/v1/onboarding/links",
+                    "/api/v1/jml/roster",
+                    "/api/v1/sentinel/overview",
+                    "/api/v1/system/appliance-kit-meta",
+                    "/api/v1/system/appliance-kit.tar.gz",
+                )
             )
             if (request.method in ("POST", "PUT", "PATCH", "DELETE") or is_sensitive_get) and sess["role"] != "admin":
                 return JSONResponse(status_code=403, content={"detail": "Admin role required for mutating or credential-export operations", "code": "forbidden_role"})
@@ -515,6 +533,49 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def update_github_copilot_governance(req: GitHubCopilotConfigUpdate) -> dict[str, Any]:
         ctx().gh_copilot.update_config(req)
         return ctx().gh_copilot.get_summary(workspace_mode=active_mode["mode"])
+
+    @app.post("/api/v1/github-copilot/mint-sync-command")
+    def mint_github_copilot_sync_command_api(request: Request, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        fwd_proto = (request.headers.get("X-Forwarded-Proto") or request.url.scheme or "http").split(",")[0].strip()
+        fwd_host = (request.headers.get("X-Forwarded-Host") or request.headers.get("Host") or request.url.netloc or "127.0.0.1:8787").split(",")[0].strip()
+        origin = f"{fwd_proto}://{fwd_host}"
+        try:
+            return live_bundle.gh_copilot.mint_remote_sync_command(origin)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/public/github-copilot-sync.sh")
+    def public_github_copilot_sync_sh_api(request: Request, ticket: str = Query(..., min_length=12)) -> PlainTextResponse:
+        fwd_proto = (request.headers.get("X-Forwarded-Proto") or request.url.scheme or "http").split(",")[0].strip()
+        fwd_host = (request.headers.get("X-Forwarded-Host") or request.headers.get("Host") or request.url.netloc or "127.0.0.1:8787").split(",")[0].strip()
+        origin = f"{fwd_proto}://{fwd_host}"
+        try:
+            txt = live_bundle.gh_copilot.render_remote_sync_bash(ticket, origin)
+            return PlainTextResponse(content=txt, headers={"Cache-Control": "no-store"})
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @app.get("/api/v1/public/github-copilot-sync.ps1")
+    def public_github_copilot_sync_ps1_api(request: Request, ticket: str = Query(..., min_length=12)) -> PlainTextResponse:
+        fwd_proto = (request.headers.get("X-Forwarded-Proto") or request.url.scheme or "http").split(",")[0].strip()
+        fwd_host = (request.headers.get("X-Forwarded-Host") or request.headers.get("Host") or request.url.netloc or "127.0.0.1:8787").split(",")[0].strip()
+        origin = f"{fwd_proto}://{fwd_host}"
+        try:
+            txt = live_bundle.gh_copilot.render_remote_sync_ps1(ticket, origin)
+            return PlainTextResponse(content=txt, headers={"Cache-Control": "no-store"})
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @app.post("/api/v1/public/github-copilot-sync")
+    def public_github_copilot_sync_ingest_api(req: CopilotRemoteSyncRequest, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return live_bundle.gh_copilot.ingest_remote_sync(req)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/topology/live")
     def get_live_architecture_topology(
@@ -2054,6 +2115,79 @@ def create_app(db_path: str | None = None) -> FastAPI:
             return ctx().deploy_truth.trigger_action(req.action)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/system/appliance-kit-meta")
+    def get_appliance_kit_meta_api(request: Request, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        fwd_proto = (request.headers.get("X-Forwarded-Proto") or request.url.scheme or "http").split(",")[0].strip()
+        fwd_host = (request.headers.get("X-Forwarded-Host") or request.headers.get("Host") or request.url.netloc or "").split(",")[0].strip()
+        origin = f"{fwd_proto}://{fwd_host}" if fwd_host else ""
+        return live_bundle.appliance.get_kit_metadata(request_origin=origin)
+
+    @app.get("/api/v1/system/appliance-kit.tar.gz")
+    def download_appliance_kit_admin_api(channel: str = Query(default="pinned")) -> Response:
+        if not live_bundle.appliance.get_kit_metadata()["can_distribute_kit"]:
+            raise HTTPException(status_code=403, detail="Customer appliance role hides downstream kit distribution")
+        tar_bytes, fname, sha256_hex = live_bundle.appliance.build_clean_room_kit_tar_gz(channel=channel)
+        return Response(
+            content=tar_bytes,
+            media_type="application/gzip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{fname}"',
+                "Cache-Control": "no-store",
+                "X-FG-Kit-SHA256": sha256_hex,
+            },
+        )
+
+    @app.post("/api/v1/system/appliance-kit-lease")
+    def mint_appliance_kit_lease_api(request: Request, req: ApplianceKitLeaseRequest, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        fwd_proto = (request.headers.get("X-Forwarded-Proto") or request.url.scheme or "http").split(",")[0].strip()
+        fwd_host = (request.headers.get("X-Forwarded-Host") or request.headers.get("Host") or request.url.netloc or "").split(",")[0].strip()
+        origin = req.public_origin.strip() or (f"{fwd_proto}://{fwd_host}" if fwd_host else "")
+        try:
+            return live_bundle.appliance.mint_install_lease(
+                public_origin=origin,
+                channel=req.channel,
+                ttl_minutes=req.ttl_minutes,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/public/appliance-install.sh")
+    def public_appliance_install_sh_api(request: Request, token: str = Query(..., min_length=16)) -> PlainTextResponse:
+        fwd_proto = (request.headers.get("X-Forwarded-Proto") or request.url.scheme or "http").split(",")[0].strip()
+        fwd_host = (request.headers.get("X-Forwarded-Host") or request.headers.get("Host") or request.url.netloc or "127.0.0.1:8787").split(",")[0].strip()
+        origin = f"{fwd_proto}://{fwd_host}"
+        try:
+            script_txt = live_bundle.appliance.render_public_install_script(token, origin)
+            return PlainTextResponse(content=script_txt, headers={"Cache-Control": "no-store"})
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @app.get("/api/v1/public/appliance-kit.tar.gz")
+    def public_appliance_kit_tar_api(token: str = Query(..., min_length=16)) -> Response:
+        try:
+            channel = live_bundle.appliance.verify_install_lease_token(token)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        tar_bytes, fname, sha256_hex = live_bundle.appliance.build_clean_room_kit_tar_gz(channel=channel)
+        return Response(
+            content=tar_bytes,
+            media_type="application/gzip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{fname}"',
+                "Cache-Control": "no-store",
+                "X-FG-Kit-SHA256": sha256_hex,
+            },
+        )
+
+    @app.get("/api/v1/system/support-bundle.json")
+    def download_redacted_support_bundle_api(response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        return ctx().appliance.build_redacted_support_bundle()
 
     @app.post("/api/v1/jml/verify-guardrails")
     async def verify_negative_guardrails_api() -> dict[str, Any]:

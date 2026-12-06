@@ -758,6 +758,10 @@ export interface GitHubCopilotSummary {
     azure_acr_subscription_id?: string;
     monthly_overage_cap_usd?: number;
   };
+  pat_helper_commands?: {
+    macos_linux_copy_pat_cmd: string;
+    windows_ps1_copy_pat_cmd: string;
+  };
 }
 
 export interface UnifiedStreamRow {

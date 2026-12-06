@@ -5183,6 +5183,277 @@ def test_v642_gateway_web_login_password_unification_and_self_heal(client: TestC
         mock_srv.shutdown()
 
 
+def test_v650_clean_room_customer_appliance_delivery_pinned_guardian_and_copilot_sync(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v6.5.0 Production Council Regression Suite:
+    1) Clean-Room Customer Appliance Kit (`.tar.gz`): 100% zero mother-node DB/key/passcode/domain leakage, root-owned tar headers,
+       valid bash syntax & `--dry-run` on `fg-deploy.sh` + `azure-rbac-bootstrap.sh` (3 least-privilege roles).
+    2) 30-Minute HMAC-Signed Customer 1-Liner (`fgkit_...`), SHA-256 verified extraction, default-deny on tampered/expired tokens,
+       and `FG_APPLIANCE_ROLE=customer` distribution hiding + 100%-redacted `support-bundle.json`.
+    3) Guardian Sidecar `update_policy='pinned'` (detects new image without restarting until explicit admin `check_now` approval).
+    4) GitHub Copilot Cross-OS PAT Helper & 15-Minute One-Time Remote Sync (`fghs_...`): envelope-encrypted token storage (`enc:v1:`),
+       replay prevention, and cloud-hosted 4D `session-store.db` summary display!
+    """
+    import hashlib
+    import io
+    import os
+    import socket
+    import tarfile
+    import time as _time
+    import uvicorn
+    from foundry_guard.crypto_and_redaction import ENC_PREFIX
+    from foundry_guard.guardian_sidecar import GuardianController, request_guardian_action
+
+    # Seed mother-node sensitive markers to prove 0% leakage into customer kit or support bundle!
+    monkeypatch.setenv("FG_ADMIN_PASSCODE", "fgadm-mother-super-secret-9988")
+    monkeypatch.setenv("FG_WEBHOOK_SECRET", "fgwh-mother-webhook-7766")
+
+    # --- 1. Clean-Room Customer Kit Tarball & Scripts Verification ---
+    meta = client.get("/api/v1/system/appliance-kit-meta").json()
+    assert meta["can_distribute_kit"] is True
+    assert meta["version"] == "6.5.0"
+    assert "azure-rbac-bootstrap.sh" in meta["included_files"]
+
+    kit_resp = client.get("/api/v1/system/appliance-kit.tar.gz?channel=pinned")
+    assert kit_resp.status_code == 200
+    expected_sha = kit_resp.headers["X-FG-Kit-SHA256"]
+    assert hashlib.sha256(kit_resp.content).hexdigest() == expected_sha
+
+    extract_dir = tmp_path / "customer_clean_room"
+    extract_dir.mkdir(parents=True)
+    with tarfile.open(fileobj=io.BytesIO(kit_resp.content), mode="r:gz") as tf:
+        names = tf.getnames()
+        assert "foundry-guard-appliance/docker-compose.prod.yml" in names
+        assert "foundry-guard-appliance/fg-deploy.sh" in names
+        assert "foundry-guard-appliance/azure-rbac-bootstrap.sh" in names
+        for m in tf.getmembers():
+            assert m.uid == 0 and m.uname == "root"
+            assert not m.name.endswith((".db", ".key", "foundry-guard.env"))
+            if m.isfile():
+                txt = tf.extractfile(m).read().decode("utf-8")  # type: ignore[union-attr]
+                for forbidden in ("listingworker", "fgadm-mother-super-secret-9988", "fgwh-mother-webhook-7766", "enc:v1:", "fg-vk-"):
+                    assert forbidden not in txt
+        tf.extractall(path=extract_dir, filter="data")
+
+    kit_root = extract_dir / "foundry-guard-appliance"
+    subprocess.run(["bash", "-n", str(kit_root / "fg-deploy.sh"), str(kit_root / "azure-rbac-bootstrap.sh")], check=True)
+    d_dry = subprocess.run(["bash", str(kit_root / "fg-deploy.sh"), "up", "--dry-run"], capture_output=True, text=True, check=True)
+    assert "channel=pinned" in d_dry.stdout
+
+    rbac_dry = subprocess.run(
+        [
+            "bash",
+            str(kit_root / "azure-rbac-bootstrap.sh"),
+            "--subscription",
+            "00000000-1111-2222-3333-444444444444",
+            "--vm-rg",
+            "rg-cust-ai",
+            "--vm-name",
+            "vm-cust-fg",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert '"Reader"' in rbac_dry.stdout
+    assert '"Monitoring Reader"' in rbac_dry.stdout
+    assert '"Cognitive Services OpenAI User"' in rbac_dry.stdout
+
+    # --- 2. 30m Signed Online Install Script + End-to-End Extraction + Customer Role Isolation ---
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_sock:
+        s_sock.bind(("127.0.0.1", 0))
+        live_port = s_sock.getsockname()[1]
+
+    uv_srv = uvicorn.Server(uvicorn.Config(client.app, host="127.0.0.1", port=live_port, log_level="error"))
+    th = threading.Thread(target=uv_srv.run, daemon=True)
+    th.start()
+    base_url = f"http://127.0.0.1:{live_port}"
+    try:
+        for _ in range(40):
+            if uv_srv.started:
+                break
+            _time.sleep(0.05)
+
+        lease = client.post(
+            "/api/v1/system/appliance-kit-lease",
+            json={"channel": "pinned", "public_origin": base_url, "ttl_minutes": 30},
+        ).json()
+        assert "••••" in lease["install_command_masked"]
+        assert lease["install_command_once"] != lease["install_command_masked"]
+
+        # Tampered token MUST fail 403
+        bad_tok = client.get("/api/v1/public/appliance-install.sh?token=fgkit_1999999999.pinned.0011223344556677.deadbeef00000000deadbeef00000000")
+        assert bad_tok.status_code == 403
+
+        # Execute real `curl -fsSL ... | bash` with `FG_DOWNLOAD_ONLY=1` into isolated customer folder!
+        cust_home = tmp_path / "remote_customer_host"
+        cust_target = cust_home / "foundry-guard"
+        run_inst = subprocess.run(
+            ["bash", "-c", lease["install_command_once"]],
+            env={**os.environ, "HOME": str(cust_home), "FG_INSTALL_DIR": str(cust_target), "FG_DOWNLOAD_ONLY": "1"},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "Clean-room kit extracted" in run_inst.stdout
+        assert (cust_target / "docker-compose.prod.yml").is_file()
+        assert (cust_target / "fg-deploy.sh").is_file()
+    finally:
+        uv_srv.should_exit = True
+        th.join(timeout=3)
+
+    # Verify Customer Role hides downstream kit distribution while allowing redacted support bundle export
+    monkeypatch.setenv("FG_APPLIANCE_ROLE", "customer")
+    cust_dep = client.get("/api/v1/system/deployment-status").json()
+    assert cust_dep["appliance_role"] == "customer"
+    assert cust_dep["can_distribute_kit"] is False
+    assert client.get("/api/v1/system/appliance-kit.tar.gz").status_code == 403
+
+    sup_bundle = client.get("/api/v1/system/support-bundle.json")
+    assert sup_bundle.status_code == 200
+    sup_txt = sup_bundle.text
+    assert "alice@contoso.com" not in sup_txt
+    assert "fgadm-mother-super-secret-9988" not in sup_txt
+    monkeypatch.delenv("FG_APPLIANCE_ROLE", raising=False)
+
+    # --- 3. Guardian `pinned` Policy: Detect Without Restart -> Upgrade Only On Explicit `check_now` ---
+    class _PinnedFakeDocker:
+        def __init__(self) -> None:
+            self.active_id = "sha256:cust_v1_stable_0001"
+            self.remote_id = "sha256:cust_v1_stable_0001"
+            self.recreates = 0
+
+        def inspect_container(self, name: str) -> dict:
+            return {"Id": "c1", "Image": self.active_id, "State": {"Running": True}, "Config": {"Labels": {}}, "HostConfig": {"NetworkMode": "host"}, "NetworkSettings": {"Networks": {"host": {}}}}
+
+        def inspect_image(self, ref: str) -> dict:
+            return {"Id": self.remote_id}
+
+        def pull_image(self, ref: str) -> bool:
+            return True
+
+        def tag_image(self, src: str, repo: str, tag: str) -> None:
+            return None
+
+        def recreate_container_from_spec(self, name: str, ref: str, prev: dict, watchtower_enable: bool = True) -> str:
+            self.recreates += 1
+            self.active_id = self.remote_id
+            return "c2"
+
+        def prune_dangling_images(self) -> None:
+            return None
+
+    p_docker = _PinnedFakeDocker()
+    p_dir = tmp_path / "pinned_guardian"
+    p_dir.mkdir(parents=True)
+    request_guardian_action(p_dir, "set_policy_pinned")
+    p_ctrl = GuardianController(docker_client=p_docker, data_dir=p_dir, smoke_fn=lambda _u: (True, {"version": "6.5.0", "git_sha": "abcdef1", "summary": "ok"}))  # type: ignore[arg-type]
+    p_ctrl.step_once(check_upstream=False)
+
+    p_docker.remote_id = "sha256:cust_v2_new_release_0002"
+    st_pinned = p_ctrl.step_once(check_upstream=True)
+    assert p_docker.recreates == 0
+    assert st_pinned["current_image_id"] == "sha256:cust_v1_stable_0001"
+    assert st_pinned["available_upstream_id"] == "sha256:cust_v2_new_release_0002"
+
+    # Admin clicks "批准并立即热更" (`check_now`) -> upgrades cleanly!
+    request_guardian_action(p_dir, "check_now")
+    st_approved = p_ctrl.step_once(check_upstream=False)
+    assert p_docker.recreates == 1
+    assert st_approved["current_image_id"] == "sha256:cust_v2_new_release_0002"
+    assert st_approved["available_upstream_id"] == ""
+
+    # --- 4. GitHub Copilot Cross-OS PAT Helper & One-Time Encrypted Remote Sync ---
+    gh_init = client.get("/api/v1/github-copilot").json()
+    assert "macos_linux_copy_pat_cmd" in gh_init["pat_helper_commands"]
+    assert "windows_ps1_copy_pat_cmd" in gh_init["pat_helper_commands"]
+
+    mint_sync = client.post("/api/v1/github-copilot/mint-sync-command").json()
+    ticket_val = mint_sync["sync_command_macos_linux_once"].split("ticket=", 1)[1].split("'", 1)[0].split('"', 1)[0]
+    sh_resp = client.get(f"/api/v1/public/github-copilot-sync.sh?ticket={ticket_val}")
+    assert sh_resp.status_code == 200 and "session-store.db" in sh_resp.text
+
+    live_b = client.app.state.demo_bundle
+    monkeypatch.setattr(
+        live_b.gh_copilot,
+        "_probe_copilot_user_quota",
+        lambda token, cache_key, force=False: {
+            "login": "eric_emeu_synced",
+            "copilot_plan": "enterprise",
+            "raw_copilot_plan": "enterprise",
+            "access_type_sku": "copilot_enterprise",
+            "organizations": ["ms-copilot"],
+            "seat_price_usd": 39.0,
+            "included_pru_standard": 1000,
+            "counts_toward_org_acr": True,
+            "governance_channel": "组织席位 (ms-copilot) · 计入企业账单/ACR",
+            "token_based_billing": True,
+            "quota_reset_date": "2027-01-01",
+            "entitlement": 1000000,
+            "credits_used": 122156,
+            "remaining": 877844,
+            "used_pct": 12.2,
+            "remaining_pct": 87.8,
+            "unlimited_chat": True,
+            "overage_count": 0,
+            "overage_permitted": True,
+            "is_internal_mega_pool": True,
+        }
+        if token == "gho_test_remote_sync_pat_12345"
+        else None,
+    )
+    sync_post = client.post(
+        "/api/v1/public/github-copilot-sync",
+        json={
+            "ticket": ticket_val,
+            "github_token": "gho_test_remote_sync_pat_12345",
+            "cycle_label": "2026-12-01 至今 (远程开发机脱敏汇总)",
+            "local_usage_rows": [
+                {
+                    "mdl": "gpt-6.2-sol",
+                    "effort": "high",
+                    "calls": 85,
+                    "raw_in": 920000,
+                    "cr_tok": 780000,
+                    "cw_tok": 0,
+                    "out_tok": 42000,
+                    "pru_sum": 85.0,
+                    "aiu_sum": 910.5,
+                    "avg_ttft": 260.0,
+                }
+            ],
+        },
+    )
+    assert sync_post.status_code == 200
+    assert sync_post.json()["login"] == "eric_emeu_synced"
+    assert sync_post.json()["models_synced"] == 1
+
+    # Replay of the SAME one-time ticket MUST be rejected with 403!
+    replay_post = client.post(
+        "/api/v1/public/github-copilot-sync",
+        json={"ticket": ticket_val, "github_token": "gho_test_remote_sync_pat_12345"},
+    )
+    assert replay_post.status_code == 403
+
+    # Verify stored token AT REST in SQLite `platform_settings` is envelope-encrypted (`enc:v1:...`), NEVER raw `gho_...`!
+    with live_b.db.connect() as conn:
+        raw_json_str = conn.execute("SELECT value_json FROM platform_settings WHERE key = 'github_copilot_settings'").fetchone()["value_json"]
+    raw_stored_cfg = json.loads(raw_json_str)
+    assert str(raw_stored_cfg["github_token"]).startswith(ENC_PREFIX)
+    assert "gho_test_remote_sync_pat_12345" not in raw_json_str
+
+    # Verify `get_summary("azure_live")` on a cloud server without local `session-store.db` displays BOTH quota AND synced 4D model rows!
+    monkeypatch.delenv("FG_AZURE_MODE", raising=False)
+    live_b.gh_copilot.session_store_path = tmp_path / "nonexistent-cloud-session-store.db"
+    live_summary = live_b.gh_copilot.get_summary(workspace_mode="azure_live", force_refresh=True)
+    assert live_summary["personal_seat_quota"]["login"] == "eric_emeu_synced"
+    assert live_summary["local_client_usage"]["available"] is True
+    assert live_summary["local_client_usage"]["by_model"][0]["model"] == "gpt-6.2-sol"
+
+
+
 
 
 

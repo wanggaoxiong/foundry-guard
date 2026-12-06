@@ -30,6 +30,8 @@ SENSITIVE_SETTINGS_FIELDS: dict[str, tuple[str, ...]] = {
     "github_copilot_settings": ("github_token",),
     "onboarding_hmac_secret": ("secret",),
     "sentinel_canary_secret": ("secret",),
+    "appliance_kit_hmac_secret": ("secret",),
+    "copilot_sync_hmac_secret": ("secret",),
 }
 
 DEFAULT_MODEL_PRICING = [

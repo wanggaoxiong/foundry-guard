@@ -303,7 +303,10 @@ class DeploymentTruthEngine:
             sync_state = "local_verified_offline"
             headline = f"本机 v{__version__} 四项落地已核验就绪" + (f" ({running_short})" if running_short else "")
 
+        is_cust = os.environ.get("FG_APPLIANCE_ROLE", "vendor").strip().lower() == "customer" and os.environ.get("FG_ENABLE_KIT_BUILDER", "").strip().lower() != "true"
         return {
+            "appliance_role": "customer" if is_cust else "vendor",
+            "can_distribute_kit": not is_cust,
             "sync_state": sync_state,
             "headline": headline,
             "local_build": {
@@ -325,6 +328,8 @@ class DeploymentTruthEngine:
             "guardian": {
                 "online": guardian_online,
                 "status": guardian.get("status") or ("healthy" if guardian_online else "standby"),
+                "update_policy": guardian.get("update_policy") or "auto",
+                "available_upstream_id": guardian.get("available_upstream_id") or "",
                 "heartbeat_at": hb_raw,
                 "last_checked_at": guardian.get("last_checked_at") or "",
                 "last_updated_at": guardian.get("last_updated_at") or "",

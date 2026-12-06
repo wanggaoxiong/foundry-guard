@@ -371,6 +371,15 @@ class AzureFoundryControlEngine:
                     except Exception:
                         continue
 
+        # Method 4 (Customer Azure VM Zero-Config Auto-Detection):
+        # When running on an Azure VM without host `az` CLI (e.g. inside self-hosted Docker container),
+        # automatically probe IMDS Managed Identity and promote `auth_method -> 'managed_identity'` on success!
+        if not token and auth_method == "az_cli" and not os.environ.get("PYTEST_CURRENT_TEST"):
+            imds_tok = fetch_imds_managed_identity_token(scope_resource, client_id=str(cfg.get("client_id") or ""))
+            if imds_tok:
+                token = imds_tok
+                self.db.set_setting("connection_settings", {**cfg, "auth_method": "managed_identity"})
+
         if token:
             with self._token_lock:
                 self._token_cache[cache_key] = (token, now + 2700.0)

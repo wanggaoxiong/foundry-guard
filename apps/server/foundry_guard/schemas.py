@@ -528,7 +528,27 @@ class DeviceCommandAckRequest(BaseModel):
 
 
 class DeploymentActionRequest(BaseModel):
-    action: Literal["check_now", "rollback_previous", "clear_quarantine", "refresh_status"] = "check_now"
+    action: Literal[
+        "check_now",
+        "rollback_previous",
+        "clear_quarantine",
+        "refresh_status",
+        "set_policy_auto",
+        "set_policy_pinned",
+    ] = "check_now"
+
+
+class ApplianceKitLeaseRequest(BaseModel):
+    channel: Literal["pinned", "auto"] = "pinned"
+    public_origin: str = Field(default="", max_length=240)
+    ttl_minutes: int = Field(default=30, ge=5, le=120)
+
+
+class CopilotRemoteSyncRequest(BaseModel):
+    ticket: str = Field(min_length=12, max_length=200)
+    github_token: str = Field(min_length=8, max_length=300)
+    local_usage_rows: list[dict[str, Any]] = Field(default_factory=list)
+    cycle_label: str = Field(default="", max_length=80)
 
 
 

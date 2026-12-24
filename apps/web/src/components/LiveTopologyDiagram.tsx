@@ -104,11 +104,11 @@ export const CapabilityCompassStrip: React.FC<{
                     }}
                     className="group rounded-2xl border border-black/[0.06] bg-[#F5F5F7]/70 p-3 text-left transition hover:bg-white hover:border-[#0071E3]/35"
                   >
-                    <div className="flex items-center justify-between text-[10px] font-mono-tabular text-[#86868B]">
+                    <div className="flex items-center justify-between text-[11px] font-mono-tabular text-[#86868B]">
                       <span>{d.domain}</span>
                       <Icon className="h-3.5 w-3.5 text-[#0071E3]" />
                     </div>
-                    <div className="mt-1 text-[12.5px] font-semibold text-[#1D1D1F] group-hover:text-[#0071E3] flex items-center gap-1">
+                    <div className="mt-1 text-[13px] font-semibold text-[#1D1D1F] group-hover:text-[#0071E3] flex items-center gap-1">
                       {d.title} <ArrowRight className="h-3 w-3 opacity-0 group-hover:opacity-100 transition" />
                     </div>
                     <div className="mt-0.5 text-[11px] text-[#515154]">{d.desc}</div>
@@ -332,7 +332,7 @@ export const LiveTopologyDiagram: React.FC<{
             <button
               type="button"
               onClick={() => onSelectPath("all")}
-              className="ml-2 rounded-full bg-[#1D1D1F] px-2.5 py-0.5 text-[10.5px] font-medium text-white"
+              className="ml-2 rounded-full bg-[#1D1D1F] px-2.5 py-0.5 text-[11px] font-medium text-white"
             >
               过滤中: {activePathFilter} · 重置
             </button>
@@ -726,7 +726,7 @@ export const LiveTopologyDiagram: React.FC<{
                   {(selectedInfo.badges || []).map((b) => (
                     <span
                       key={b}
-                      className="rounded-full border border-black/[0.06] bg-white px-2.5 py-0.5 text-[10.5px] font-medium text-[#515154]"
+                      className="rounded-full border border-black/[0.06] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#515154]"
                     >
                       {b}
                     </span>
@@ -770,7 +770,7 @@ export const LiveTopologyDiagram: React.FC<{
                 </div>
               )}
 
-              {selectedInfo.body && <div className="text-[11.5px] text-[#515154]">{selectedInfo.body}</div>}
+              {selectedInfo.body && <div className="text-[12px] text-[#515154]">{selectedInfo.body}</div>}
             </div>
           )}
         </div>

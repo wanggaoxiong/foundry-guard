@@ -26,62 +26,24 @@ import type {
   GitHubCopilotLocalUsage,
   GitHubCopilotQuotaSnapshot,
   GitHubCopilotShadowEval,
+  FinOpsReconciliation,
   Principal,
   TabId,
   UnifiedLedgerAnalytics,
   UnifiedStreamRow,
 } from "../types/api";
-import { ActionButton, HelpTip, MaskedSecretInput } from "./ActionPrimitives";
+import { ActionButton, EstimateBadge, HelpTip, MaskedSecretInput } from "./ActionPrimitives";
 import { formatBucketClock } from "./AnalyticsCharts";
 
 type LedgerDim = "stream" | "keys" | "models" | "time" | "org" | "copilot";
 
-function buildClientShadowEval(
-  pq: GitHubCopilotQuotaSnapshot | null | undefined,
-  localU: GitHubCopilotLocalUsage | undefined
-): GitHubCopilotShadowEval {
-  const lt = localU?.totals || {};
-  const planNorm = String(pq?.copilot_plan || "enterprise").toLowerCase();
-  const creditsUsed = Number(pq?.credits_used || Math.round(Number(lt.ai_credits || 0)));
-  const entitlement = Number(pq?.entitlement || 0);
-  let observedPru = Number(lt.classic_pru || 0);
-  if (observedPru <= 0 && creditsUsed > 0) {
-    observedPru =
-      pq?.token_based_billing && entitlement >= 10000
-        ? Math.round((creditsUsed / 10) * 10) / 10
-        : creditsUsed;
-  }
-  if (planNorm === "free" && creditsUsed <= 0 && observedPru <= 0) {
-    return {
-      observed_ai_credits: 0,
-      observed_classic_pru: 0,
-      internal_actual_overage_usd: 0,
-      external_enterprise_1seat_usd: 0,
-      external_enterprise_overage_usd: 0,
-      external_business_1seat_usd: 0,
-      self_hosted_foundry_cached_usd: 0,
-      verdict: "当前个人 Free / Basic 账号未消耗高级请求 (PRU / AI Credit)，不纳入企业席位月费或微软云 ACR 结算。",
-    };
-  }
-  const entOver = Math.max(0, observedPru - 1000);
-  const entUsd = Math.round((39 + entOver * 0.04) * 100) / 100;
-  const bizOver = Math.max(0, observedPru - 300);
-  const bizUsd = Math.round((19 + bizOver * 0.04) * 100) / 100;
-  const eqFoundry = Math.round(Number(lt.equivalent_foundry_usd || observedPru * 0.065) * 100) / 100;
-  return {
-    observed_ai_credits: creditsUsed,
-    observed_classic_pru: Math.round(observedPru * 10) / 10,
-    internal_actual_overage_usd: Math.round(Number(pq?.overage_count || 0) * 0.04 * 100) / 100,
-    external_enterprise_1seat_usd: entUsd,
-    external_enterprise_overage_usd: Math.round(entOver * 0.04 * 100) / 100,
-    external_business_1seat_usd: bizUsd,
-    self_hosted_foundry_cached_usd: eqFoundry,
-    verdict:
-      eqFoundry > 0 && entUsd < eqFoundry * 0.75
-        ? "高频交互式 Agent 编程在商业版 Copilot Enterprise ($39+PRU) 下比纯 API 按量直连更省成本；批量无人值守任务建议接自家 Azure Foundry。"
-        : "重度长上下文批处理可结合自家 Azure Foundry Prompt Cache (1折缓存读) 分流，避免单席位超额 PRU 持续冲高客户 ACR。",
-  };
-}
+// v6.6: invented request/credit → USD conversions were removed. Same-token dual pricing now comes from
+// the server-side `dual_price_comparison` (GitHub billing API actuals vs Foundry price-sheet estimate).
+const DEPRECATED_SHADOW_EVAL: GitHubCopilotShadowEval = {
+  available: false,
+  deprecated: true,
+  reason: "已改为「同 token 双价目对比」（GitHub 账单实付 vs Foundry 价目估算）。",
+};
 
 function aggregateCheckedAccountViews(
   accountViews: Record<string, GitHubCopilotAccountView>,
@@ -118,7 +80,7 @@ function aggregateCheckedAccountViews(
     return {
       quota: emptyQ,
       local_client_usage: emptyU,
-      commercial_shadow_eval: buildClientShadowEval(emptyQ, emptyU),
+      commercial_shadow_eval: DEPRECATED_SHADOW_EVAL,
       paid_seat_count: 0,
       base_seat_commitment_usd: 0,
       overage_acr_usd: 0,
@@ -137,7 +99,7 @@ function aggregateCheckedAccountViews(
         .filter((v) => v.quota?.counts_toward_org_acr)
         .reduce((s, v) => s + Number(v.quota?.seat_price_usd || 0), 0) * 100
     ) / 100;
-  const overageUsd = Math.round(totOver * 0.04 * 100) / 100;
+  const overageUsd = Math.round(views.reduce((s, v) => s + Number(v.overage_acr_usd || 0), 0) * 100) / 100;
   const rank: Record<string, number> = { enterprise: 4, business: 3, pro: 2, free: 1 };
   const topPlan = views
     .map((v) => String(v.quota?.copilot_plan || "free"))
@@ -224,12 +186,166 @@ function aggregateCheckedAccountViews(
   return {
     quota: aggQuota,
     local_client_usage: aggUsage,
-    commercial_shadow_eval: buildClientShadowEval(aggQuota, aggUsage),
+    commercial_shadow_eval: DEPRECATED_SHADOW_EVAL,
     paid_seat_count: paidSeats,
     base_seat_commitment_usd: baseSeatUsd,
     overage_acr_usd: overageUsd,
   };
 }
+
+/**
+ * Compact "估算 vs 实际账单" reconciliation (FG price-sheet estimate vs Azure Cost Management ActualCost).
+ * Lazy-loaded on demand so the ledger page never waits on Cost Management.
+ */
+const FinOpsReconciliationPanel: React.FC = () => {
+  const [open, setOpen] = useState(false);
+  const [days, setDays] = useState(30);
+  const [recon, setRecon] = useState<FinOpsReconciliation | null>(null);
+  const [loadErr, setLoadErr] = useState("");
+
+  const load = async (d: number = days) => {
+    setLoadErr("");
+    try {
+      const res = await apiFetch<FinOpsReconciliation>(`/api/v1/finops/reconciliation?days=${d}`);
+      setRecon(res);
+      setOpen(true);
+    } catch (e) {
+      setLoadErr(e instanceof Error ? e.message : String(e));
+      setOpen(true);
+    }
+  };
+
+  const fmtActual = (v: number | null, cur: string) =>
+    v === null || v === undefined ? "—" : cur && cur.toUpperCase() !== "USD" ? `${v.toFixed(2)} ${cur}` : formatUsd(v);
+  const fmtDelta = (v: number | null) => (v === null || v === undefined ? "—" : `${v > 0 ? "+" : ""}${v.toFixed(1)}%`);
+  const actualTotals = Object.entries(recon?.totals.actual_by_currency || {});
+
+  return (
+    <div className="apple-card p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[#1D1D1F]">
+          <span>估算 vs 实际账单</span>
+          <HelpTip
+            term="估算 vs 实际账单"
+            what="左侧为 Foundry Guard 按价目表对 request_ledger 的估算（不含演练数据）；右侧为 Azure Cost Management ActualCost（按资源、按天）。"
+            basis="Cost Management 数据通常延迟 24–48 小时，最近两天的差异属于正常现象；币种以账单币种原样展示，不做换算。"
+          />
+        </div>
+        <div className="flex items-center gap-2 text-[11px]">
+          <select
+            value={days}
+            onChange={(e) => setDays(Number(e.target.value))}
+            className="rounded-lg border border-black/10 bg-[#F5F5F7] px-2 py-1"
+            aria-label="对账天数"
+          >
+            {[7, 30, 90].map((d) => (
+              <option key={d} value={d}>
+                近 {d} 天
+              </option>
+            ))}
+          </select>
+          <ActionButton
+            size="sm"
+            variant="secondary"
+            icon={<RefreshCw className="h-3 w-3" />}
+            label={recon ? "重新对账" : "加载对账"}
+            busyLabel="查询账单中..."
+            doneLabel="已更新"
+            onClick={() => load(days)}
+          />
+          {open && (
+            <button type="button" onClick={() => setOpen(false)} className="rounded-full px-2 py-0.5 text-[#515154] hover:bg-black/5">
+              收起
+            </button>
+          )}
+        </div>
+      </div>
+
+      {open && (
+        <div className="space-y-2.5 text-[12px]">
+          <div className="text-[11px] text-[#86868B]">
+            {recon?.latency_note || "Cost Management 数据通常延迟 24–48 小时。"}
+            {recon ? ` · ${recon.from} ~ ${recon.to} · 已查询 ${recon.subscriptions_queried} 个订阅` : ""}
+          </div>
+
+          {loadErr && <div className="rounded-xl bg-red-50 px-3 py-2 text-[11px] text-red-800">{loadErr}</div>}
+
+          {recon && recon.errors.length > 0 && (
+            <ul className="space-y-1 rounded-xl bg-amber-50/70 px-3 py-2 text-[11px] text-amber-900">
+              {recon.errors.map((er, i) => (
+                <li key={`${er.subscription_id}-${i}`}>
+                  <span className="font-mono-tabular">{er.subscription_id || "—"}</span>
+                  {er.status ? ` (HTTP ${er.status})` : ""}：{er.message}
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {recon && recon.rows.length > 0 ? (
+            <div className="max-h-80 overflow-auto">
+              <table className="w-full text-left">
+                <thead className="sticky top-0 bg-white">
+                  <tr className="border-b border-black/[0.06] text-[11px] text-[#86868B]">
+                    <th className="py-1.5 pr-3">日期</th>
+                    <th className="px-3 py-1.5">资源</th>
+                    <th className="px-3 py-1.5 text-right">
+                      估算 (USD) <EstimateBadge />
+                    </th>
+                    <th className="px-3 py-1.5 text-right">实际账单</th>
+                    <th className="py-1.5 pl-3 text-right">偏差</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-black/[0.05] tabular-nums">
+                  {recon.rows.map((r) => (
+                    <tr key={`${r.date}-${r.subscription_id}-${r.resource_name}`}>
+                      <td className="py-1.5 pr-3 text-[#515154]">{r.date}</td>
+                      <td className="px-3 py-1.5 font-medium text-[#1D1D1F]">{r.resource_name}</td>
+                      <td className="px-3 py-1.5 text-right">{formatUsd(r.estimated_usd)}</td>
+                      <td className="px-3 py-1.5 text-right">
+                        {fmtActual(r.actual, r.actual_currency)}
+                        {r.currency_mismatch && (
+                          <span
+                            title="账单币种不是 USD，未做换算，偏差仅供参考"
+                            className="ml-1 rounded-full bg-amber-500/15 px-1.5 text-[11px] text-amber-900"
+                          >
+                            币种不同
+                          </span>
+                        )}
+                      </td>
+                      <td
+                        className={`py-1.5 pl-3 text-right ${
+                          r.delta_pct !== null && Math.abs(r.delta_pct) >= 20 ? "text-amber-700 font-semibold" : "text-[#515154]"
+                        }`}
+                      >
+                        {r.currency_mismatch ? "—" : fmtDelta(r.delta_pct)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="border-t border-black/[0.08] font-semibold tabular-nums">
+                    <td className="py-1.5 pr-3" colSpan={2}>
+                      合计
+                    </td>
+                    <td className="px-3 py-1.5 text-right">{formatUsd(recon.totals.estimated_usd)}</td>
+                    <td className="px-3 py-1.5 text-right">
+                      {actualTotals.length > 0 ? actualTotals.map(([cur, v]) => fmtActual(v, cur)).join(" + ") : "—"}
+                    </td>
+                    <td className="py-1.5 pl-3 text-right">{fmtDelta(recon.totals.delta_pct)}</td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          ) : recon ? (
+            <div className="rounded-xl bg-[#F5F5F7]/70 px-3 py-3 text-[11px] text-[#515154]">
+              {recon.available ? "所选时间窗内没有可对账的资源记录。" : "暂无可用的 Cost Management 账单数据（见上方错误说明）。"}
+            </div>
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+};
 
 export const UnifiedLedgerHubView: React.FC<{
   principals: Principal[];
@@ -289,6 +405,9 @@ export const UnifiedLedgerHubView: React.FC<{
   const [ghPlan, setGhPlan] = useState<"business" | "enterprise">("enterprise");
   const [ghSeatsOverride, setGhSeatsOverride] = useState(0);
   const [ghAcrSubId, setGhAcrSubId] = useState("");
+  const [ghBillingOrg, setGhBillingOrg] = useState("");
+  const [ghBillingEnterprise, setGhBillingEnterprise] = useState("");
+  const orgBillingDrawerRef = React.useRef<HTMLDivElement | null>(null);
   const [copilotCmdOs, setCopilotCmdOs] = useState<"posix" | "windows">(() =>
     typeof navigator !== "undefined" && /win/i.test(navigator.userAgent) ? "windows" : "posix"
   );
@@ -336,6 +455,8 @@ export const UnifiedLedgerHubView: React.FC<{
     setGhPlan((cfg.plan_tier as "business" | "enterprise") || "enterprise");
     setGhSeatsOverride(Number(cfg.assigned_seats_override || 0));
     setGhAcrSubId(String(cfg.azure_acr_subscription_id || ""));
+    setGhBillingOrg(String(cfg.billing_org || ""));
+    setGhBillingEnterprise(String(cfg.billing_enterprise || ""));
   }, [buildAnalyticsQuery]);
 
   useEffect(() => {
@@ -418,6 +539,8 @@ export const UnifiedLedgerHubView: React.FC<{
         plan_tier: ghPlan,
         assigned_seats_override: Number(ghSeatsOverride) || 0,
         azure_acr_subscription_id: ghAcrSubId,
+        billing_org: ghBillingOrg.trim(),
+        billing_enterprise: ghBillingEnterprise.trim(),
         monthly_overage_cap_usd: 500.0,
       }),
     }).catch(() => null);
@@ -438,6 +561,8 @@ export const UnifiedLedgerHubView: React.FC<{
         plan_tier: ghPlan,
         assigned_seats_override: Number(ghSeatsOverride) || 0,
         azure_acr_subscription_id: ghAcrSubId,
+        billing_org: ghBillingOrg.trim(),
+        billing_enterprise: ghBillingEnterprise.trim(),
         monthly_overage_cap_usd: 500.0,
       }),
     });
@@ -446,7 +571,7 @@ export const UnifiedLedgerHubView: React.FC<{
     await loadAnalytics();
   };
 
-  // 0ms Apple Optimistic Switch: switches quota, shadow eval, and local 4D table instantaneously from pre-computed memory!
+  // 0ms Apple Optimistic Switch: switches quota and local 4D table instantaneously from pre-computed memory!
   const switchGhAccount = (loginOrAll: string) => {
     setActiveCopilotTab(loginOrAll);
     if (loginOrAll !== "__checked__") {
@@ -461,6 +586,11 @@ export const UnifiedLedgerHubView: React.FC<{
       persistCopilotConfigSilently(ghPreferredUser, next);
       return next;
     });
+  };
+
+  const openOrgBillingConfig = () => {
+    setShowOrgBillingDrawer(true);
+    window.setTimeout(() => orgBillingDrawerRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
   };
 
   const refreshCopilotLive = async () => {
@@ -490,13 +620,14 @@ export const UnifiedLedgerHubView: React.FC<{
           <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
             <div className="apple-card p-4">
               <div className="text-[11px] font-medium text-[#86868B]">
-                轨 1 · Azure Foundry 四维实付
+                轨 1 · Azure Foundry 四维成本
+                <EstimateBadge />
                 <HelpTip
-                  term="Azure Foundry 全链路去重实付"
-                  what="合并云端直连旁路、内置网关 (:8787) 与远端 LiteLLM/NewAPI 流量后的真实账单（已自动剔除跨路径重复计数）。"
+                  term="Azure Foundry 全链路去重成本（估算）"
+                  what="合并云端直连旁路、内置网关 (:8787) 与远端 LiteLLM/NewAPI 流量后按价目表估算的成本（已自动剔除跨路径重复计数）。实际账单请看下方「估算 vs 实际账单」。"
                 />
               </div>
-              <div className="mt-1 flex items-baseline justify-between font-mono-tabular">
+              <div className="mt-1 flex items-baseline justify-between tabular-nums">
                 <span className="text-2xl font-semibold text-[#1D1D1F]">{formatUsd(t.foundry_cost_usd)}</span>
                 <span className="text-[11px] font-medium text-emerald-700">缓存省 {formatUsd(t.foundry_cache_savings_usd)}</span>
               </div>
@@ -516,7 +647,10 @@ export const UnifiedLedgerHubView: React.FC<{
             </div>
 
             <div className="apple-card p-4">
-              <div className="text-[11px] font-medium text-[#86868B]">工作时段 vs 深夜非工作时段消耗</div>
+              <div className="text-[11px] font-medium text-[#86868B]">
+                工作时段 vs 深夜非工作时段消耗
+                <EstimateBadge />
+              </div>
               <div className="mt-1 flex items-baseline justify-between font-mono-tabular">
                 <span className="text-xl font-semibold text-[#1D1D1F]">{formatUsd(t.work_hours_cost_usd)}</span>
                 <span className={`text-[11px] font-medium ${t.off_hours_calls > 0 ? "text-amber-700" : "text-[#86868B]"}`}>
@@ -533,7 +667,7 @@ export const UnifiedLedgerHubView: React.FC<{
             >
               <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[#86868B]">
                 <span className="truncate">轨 2 · GitHub Copilot</span>
-                <span className="shrink-0 whitespace-nowrap rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                <span className="shrink-0 whitespace-nowrap rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
                   {gh.enabled ? "已并总账" : gh.personal_seat_quota ? "实时已探活" : "查看专账"}
                 </span>
               </div>
@@ -562,6 +696,8 @@ export const UnifiedLedgerHubView: React.FC<{
               </div>
             </button>
           </div>
+
+          <FinOpsReconciliationPanel />
 
           {data.simulated_rows_detected > 0 && (
             <div className="rounded-2xl border border-amber-500/20 bg-amber-50/55 px-4 py-2 flex flex-wrap items-center justify-between gap-3 text-[12px]">
@@ -759,26 +895,26 @@ export const UnifiedLedgerHubView: React.FC<{
                       <td className="px-4 py-3">
                         <div className="font-semibold text-[#1D1D1F]">{k.display_name}</div>
                         <div className="font-mono-tabular text-[11px] text-[#515154]">{k.key_label}</div>
-                        <div className="text-[10px] text-[#86868B]">{k.origin_desc}</div>
+                        <div className="text-[11px] text-[#86868B]">{k.origin_desc}</div>
                       </td>
                       <td className="px-3 py-3">
-                        <span className={`inline-block rounded-full px-2 py-0.5 text-[10px] font-medium ${badgeCls}`}>
+                        <span className={`inline-block rounded-full px-2 py-0.5 text-[11px] font-medium ${badgeCls}`}>
                           {k.health_label}
                         </span>
-                        <div className="mt-1 font-mono-tabular text-[10.5px] text-[#515154]">
+                        <div className="mt-1 font-mono-tabular text-[11px] text-[#515154]">
                           {k.last_used_at
                             ? `最近活跃: ${formatBucketClock(k.last_used_at, k.last_used_at.slice(0, 16), true, true)}`
                             : "尚无通过 :8787 网关调用记录"}
                         </div>
                         {k.created_at && (
-                          <div className="font-mono-tabular text-[10px] text-[#86868B]">
+                          <div className="font-mono-tabular text-[11px] text-[#86868B]">
                             创建 {k.created_at.slice(0, 10)} (存活 {k.key_age_days}d · {k.distinct_ips} IP)
                           </div>
                         )}
                       </td>
                       <td className="px-3 py-3 text-right font-mono-tabular">
                         <div className="font-semibold text-[#1D1D1F]">{k.calls}</div>
-                        {k.off_hours_calls > 0 && <div className="text-[10px] text-amber-700">夜间 {k.off_hours_calls}</div>}
+                        {k.off_hours_calls > 0 && <div className="text-[11px] text-amber-700">夜间 {k.off_hours_calls}</div>}
                       </td>
                       <td className="px-3 py-3 text-right font-mono-tabular">{formatNumber(k.uncached_input_tokens)}</td>
                       <td className="px-3 py-3 text-right font-mono-tabular text-indigo-600">{formatNumber(k.cache_read_tokens)}</td>
@@ -787,11 +923,11 @@ export const UnifiedLedgerHubView: React.FC<{
                       <td className="px-4 py-3 text-right font-mono-tabular">
                         <div className="font-semibold text-[#1D1D1F]">{formatUsd(k.cost_usd)}</div>
                         {k.daily_budget_usd > 0 ? (
-                          <div className="text-[10px] text-[#86868B]">
+                          <div className="text-[11px] text-[#86868B]">
                             今日 {formatUsd(k.spent_today_usd)} / ${k.daily_budget_usd}
                           </div>
                         ) : (
-                          <div className="text-[10px] text-emerald-700">省 {formatUsd(k.cache_savings_usd)}</div>
+                          <div className="text-[11px] text-emerald-700">省 {formatUsd(k.cache_savings_usd)}</div>
                         )}
                       </td>
                     </tr>
@@ -835,7 +971,7 @@ export const UnifiedLedgerHubView: React.FC<{
                         <span className="font-semibold text-[#1D1D1F]">{m.model_name}</span>
                         {m.pricing_tier_badge && (
                           <span
-                            className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                            className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
                               (m.long_context_calls || 0) > 0
                                 ? "bg-purple-500/15 text-purple-900"
                                 : m.pricing_tier_badge.includes("近")
@@ -847,28 +983,28 @@ export const UnifiedLedgerHubView: React.FC<{
                           </span>
                         )}
                       </div>
-                      <div className="font-mono-tabular text-[10.5px] text-[#86868B]">{m.resources.join(" · ")}</div>
+                      <div className="font-mono-tabular text-[11px] text-[#86868B]">{m.resources.join(" · ")}</div>
                     </td>
                     <td className="px-3 py-3 text-right font-mono-tabular font-semibold">{m.calls}</td>
                     <td className="px-3 py-3 text-right font-mono-tabular">
                       <div>{formatNumber(m.uncached_input_tokens)}</div>
-                      <div className="text-[10px] text-[#86868B]">@${m.rates.input_per_1m}/M</div>
+                      <div className="text-[11px] text-[#86868B]">@${m.rates.input_per_1m}/M</div>
                     </td>
                     <td className="px-3 py-3 text-right font-mono-tabular">
                       <div className="text-indigo-600">{formatNumber(m.cache_read_tokens)}</div>
-                      <div className="text-[10px] text-[#86868B]">{m.cache_hit_pct}% · @${m.rates.cache_read_per_1m}/M</div>
+                      <div className="text-[11px] text-[#86868B]">{m.cache_hit_pct}% · @${m.rates.cache_read_per_1m}/M</div>
                     </td>
                     <td className="px-3 py-3 text-right font-mono-tabular">
                       <div className="text-amber-700">{formatNumber(m.cache_write_tokens)}</div>
-                      <div className="text-[10px] text-[#86868B]">@${m.rates.cache_write_per_1m}/M</div>
+                      <div className="text-[11px] text-[#86868B]">@${m.rates.cache_write_per_1m}/M</div>
                     </td>
                     <td className="px-3 py-3 text-right font-mono-tabular">
                       <div className="text-[#0071E3]">{formatNumber(m.output_tokens)}</div>
-                      <div className="text-[10px] text-[#86868B]">@${m.rates.output_per_1m}/M</div>
+                      <div className="text-[11px] text-[#86868B]">@${m.rates.output_per_1m}/M</div>
                     </td>
                     <td className="px-4 py-3 text-right font-mono-tabular">
                       <div className="font-semibold text-[#1D1D1F]">{formatUsd(m.cost_usd)}</div>
-                      <div className="text-[10px] text-emerald-700">省 {formatUsd(m.cache_savings_usd)}</div>
+                      <div className="text-[11px] text-emerald-700">省 {formatUsd(m.cache_savings_usd)}</div>
                     </td>
                   </tr>
                 ))}
@@ -903,7 +1039,7 @@ export const UnifiedLedgerHubView: React.FC<{
                     <td className="px-4 py-2.5 font-semibold text-[#1D1D1F]">{ts.period_label}</td>
                     <td className="px-3 py-2.5 font-sans">
                       <span
-                        className={`rounded-full px-2 py-0.5 text-[10px] ${
+                        className={`rounded-full px-2 py-0.5 text-[11px] ${
                           ts.shift_tag.includes("夜间") ? "bg-amber-500/15 text-amber-900" : "bg-[#F5F5F7] text-[#515154]"
                         }`}
                       >
@@ -958,7 +1094,7 @@ export const UnifiedLedgerHubView: React.FC<{
                     <td className="px-3 py-3 text-right font-mono-tabular text-[#0071E3]">{formatNumber(o.output_tokens)}</td>
                     <td className="px-4 py-3 text-right font-mono-tabular">
                       <div className="font-semibold text-[#1D1D1F]">{formatUsd(o.cost_usd)}</div>
-                      <div className="text-[10px] text-emerald-700">省 {formatUsd(o.cache_savings_usd)}</div>
+                      <div className="text-[11px] text-emerald-700">省 {formatUsd(o.cache_savings_usd)}</div>
                     </td>
                   </tr>
                 ))}
@@ -980,7 +1116,7 @@ export const UnifiedLedgerHubView: React.FC<{
                 />
               </h3>
             </div>
-            <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
+            <div className="flex flex-wrap items-center gap-2 text-[12px]">
               <select
                 value={filterChannel}
                 onChange={(e) => {
@@ -1042,7 +1178,7 @@ export const UnifiedLedgerHubView: React.FC<{
                       <td className="px-3 py-2.5">
                         <div className="flex items-center gap-1.5">
                           <span
-                            className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                            className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
                               item.channel === "azure_monitor_direct"
                                 ? "bg-emerald-500/12 text-emerald-800"
                                 : item.channel === "builtin_gateway"
@@ -1064,10 +1200,10 @@ export const UnifiedLedgerHubView: React.FC<{
                           </span>
                           <span className="font-medium text-[#1D1D1F]">{item.actor_label}</span>
                           {item.is_simulated && (
-                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] text-amber-900">演练</span>
+                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-900">演练</span>
                           )}
                         </div>
-                        <div className="text-[10.5px] text-[#86868B] font-mono-tabular">
+                        <div className="text-[11px] text-[#86868B] font-mono-tabular">
                           {item.geo_location} · {item.client_ip}
                         </div>
                       </td>
@@ -1075,16 +1211,16 @@ export const UnifiedLedgerHubView: React.FC<{
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-semibold text-[#1D1D1F]">{item.deployment_name}</span>
                           {item.is_long_context ? (
-                            <span className="rounded bg-purple-500/15 px-1.5 py-0.5 font-sans text-[10px] font-medium text-purple-900">
+                            <span className="rounded bg-purple-500/15 px-1.5 py-0.5 font-sans text-[11px] font-medium text-purple-900">
                               ⚡ {item.pricing_tier_label || "长程高阶档"}
                             </span>
                           ) : item.pricing_tier_label ? (
-                            <span className="rounded bg-[#F5F5F7] px-1.5 py-0.5 font-sans text-[10px] text-[#515154]">
+                            <span className="rounded bg-[#F5F5F7] px-1.5 py-0.5 font-sans text-[11px] text-[#515154]">
                               {item.pricing_tier_label}
                             </span>
                           ) : null}
                         </div>
-                        <div className="text-[10px] text-[#86868B]">
+                        <div className="text-[11px] text-[#86868B]">
                           {item.resource_name} ({item.region}) {item.calls > 1 ? `· ${item.calls} calls` : ""}
                         </div>
                       </td>
@@ -1095,7 +1231,7 @@ export const UnifiedLedgerHubView: React.FC<{
                       <td className="px-4 py-2.5 text-right font-mono-tabular">
                         <div className="font-semibold text-[#1D1D1F]">{formatUsd(item.cost_usd)}</div>
                         {item.cache_savings_usd > 0 && (
-                          <div className="text-[10px] text-emerald-700">省 {formatUsd(item.cache_savings_usd)}</div>
+                          <div className="text-[11px] text-emerald-700">省 {formatUsd(item.cache_savings_usd)}</div>
                         )}
                       </td>
                     </tr>
@@ -1158,7 +1294,7 @@ export const UnifiedLedgerHubView: React.FC<{
 
         const pq = activeView?.quota ?? gh.personal_seat_quota;
         const localU = activeView?.local_client_usage ?? gh.local_client_usage;
-        const shadow = activeView?.commercial_shadow_eval ?? gh.commercial_shadow_eval;
+        const dual = gh.dual_price_comparison;
 
         const checkedPaidSeats =
           gh.seats.length > 0
@@ -1173,7 +1309,6 @@ export const UnifiedLedgerHubView: React.FC<{
             ? gh.overage_acr_usd
             : Number(liveCheckedAgg?.overage_acr_usd ?? 0);
         const totalCopilotAcrUsd = Math.round((baseSeatMonthlyUsd + overageAcrUsd) * 100) / 100;
-        const aggQuota = liveCheckedAgg?.quota;
 
         const planLabel = (rawPlan: string) => {
           const p = (rawPlan || "").toLowerCase();
@@ -1185,76 +1320,50 @@ export const UnifiedLedgerHubView: React.FC<{
 
         return (
           <div className="space-y-4">
-            {/* Pure Copilot Seat + Over-Quota ACR 4-Card Summary (Strictly decoupled from Azure Foundry API spend!) */}
-            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
-              <div className="apple-card p-4">
-                <div className="text-[11px] font-medium text-[#86868B]">
-                  已选组织席位月费基线
-                  <HelpTip
-                    term="Copilot 席位费 vs Foundry API 费用"
-                    what="Copilot & ACR 专账仅核算 GitHub Copilot 席位月费 ($19 Business / $39 Enterprise) 与耗尽包内配额后的超额 PRU ($0.04/次)，不包含 Azure Foundry 模型 API 调用费用。"
-                  />
-                </div>
-                <div className="mt-1 flex items-baseline justify-between font-mono-tabular">
-                  <span className="text-2xl font-semibold text-[#1D1D1F]">{formatUsd(baseSeatMonthlyUsd)}</span>
-                  <span className="text-[11px] font-medium text-indigo-700">{checkedPaidSeats} 付费席位/月</span>
-                </div>
-                <div className="mt-1 text-[11px] text-[#515154]">
-                  已勾选 {checkedLogins.length} 个账号（个人 Free 席位记 $0）
-                </div>
-              </div>
-
-              <div className="apple-card p-4">
-                <div className="text-[11px] font-medium text-[#86868B]">已选账号包内额度水位</div>
-                <div className="mt-1 flex items-baseline justify-between font-mono-tabular">
-                  <span className="text-2xl font-semibold text-[#1D1D1F]">
-                    {aggQuota && aggQuota.entitlement > 0 ? `${aggQuota.used_pct}%` : "0%"}
-                  </span>
-                  <span className="text-[11px] text-[#515154]">
-                    {formatNumber(aggQuota?.credits_used || 0)} / {formatNumber(aggQuota?.entitlement || 0)}
-                  </span>
-                </div>
-                <div className="mt-1 text-[11px] text-[#515154]">
-                  包内配额未耗尽前，超额 ACR 为 $0.00
-                </div>
-              </div>
-
-              <div className="apple-card p-4">
-                <div className="text-[11px] font-medium text-[#86868B]">
-                  超额溢出转 Azure ACR
-                  <HelpTip
-                    term="超额高级请求 ($0.04 / PRU)"
-                    what="当组织席位当月超过包内额度（Business >300 PRU、Enterprise >1,000 PRU）且开启超额许可时，溢出部分按 $0.04/PRU 计入绑定的微软云订阅 ACR。"
-                  />
-                </div>
-                <div className="mt-1 flex items-baseline justify-between font-mono-tabular">
-                  <span className={`text-2xl font-semibold ${overageAcrUsd > 0 ? "text-amber-700" : "text-emerald-700"}`}>
-                    {formatUsd(overageAcrUsd)}
-                  </span>
-                  <span className="text-[11px] text-[#515154]">{aggQuota?.overage_count || 0} 超额 PRU</span>
-                </div>
-                <div className="mt-1 text-[11px] text-[#515154]">单价 $0.04 / 超额 PRU</div>
-              </div>
-
+            {/* Copilot seat + overage summary (one value per KPI; strictly decoupled from Azure Foundry API spend) */}
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
               <button
                 type="button"
                 onClick={() => setShowTierGuide((v) => !v)}
                 className="apple-card p-4 text-left hover:border-indigo-500/40 transition"
               >
                 <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[#86868B]">
-                  <span>当月 Copilot 总 ACR 影响</span>
-                  <span className="shrink-0 whitespace-nowrap rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                  <span>
+                    当月 Copilot 总影响（席位 + 超额）
+                    <HelpTip
+                      term="Copilot 席位费 vs Foundry API 费用"
+                      what="自 2026-06-01 起 GitHub Copilot 改为按 token 计费的 AI Credits（1 credit = $0.01）。Business $19 / Enterprise $39 席位含等值 credits 并在组织内共享，超出部分按模型 token 单价计费。本卡不包含 Azure Foundry 模型 API 费用。"
+                    />
+                  </span>
+                  <span className="shrink-0 whitespace-nowrap rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
                     {showTierGuide ? "收起规则 ▴" : "各版本纳管说明 ▾"}
                   </span>
                 </div>
-                <div className="mt-1 flex items-baseline justify-between font-mono-tabular">
+                <div className="mt-1 flex items-baseline justify-between tabular-nums">
                   <span className="text-2xl font-semibold text-[#1D1D1F]">{formatUsd(totalCopilotAcrUsd)}</span>
-                  {gh.reclaimable_monthly_usd > 0 && (
-                    <span className="text-[11px] text-amber-700">可回收 {formatUsd(gh.reclaimable_monthly_usd)}</span>
-                  )}
+                  <span className="text-[11px] font-medium text-indigo-700">{checkedPaidSeats} 付费席位/月</span>
                 </div>
-                <div className="mt-1 text-[11px] text-[#515154]">席位基线 + 超额 ACR · 点击查看 Free/Biz/Ent 规则</div>
+                <div className="mt-1 text-[11px] text-[#515154]">
+                  已勾选 {checkedLogins.length} 个账号（个人 Free 席位记 $0）
+                  {gh.reclaimable_monthly_usd > 0 ? ` · 可回收 ${formatUsd(gh.reclaimable_monthly_usd)}` : ""}
+                </div>
               </button>
+
+              <div className="apple-card p-4">
+                <div className="text-[11px] font-medium text-[#86868B]">
+                  其中超额部分
+                  <HelpTip
+                    term="超额如何计费"
+                    what="组织共享的 AI Credits 用尽且允许超额时，溢出部分按各模型 token 单价计费，可计入绑定的 Azure 订阅。"
+                  />
+                </div>
+                <div className="mt-1 flex items-baseline justify-between tabular-nums">
+                  <span className={`text-2xl font-semibold ${overageAcrUsd > 0 ? "text-amber-700" : "text-emerald-700"}`}>
+                    {formatUsd(overageAcrUsd)}
+                  </span>
+                </div>
+                <div className="mt-1 text-[11px] text-[#515154]">共享额度未用尽前为 $0.00</div>
+              </div>
             </div>
 
             {/* Collapsible Tier Governance Matrix (Explains Basic/Free, Pro, Business, Enterprise & Org Inclusion) */}
@@ -1297,7 +1406,7 @@ export const UnifiedLedgerHubView: React.FC<{
                   </span>
                   <HelpTip
                     term="0ms 秒切账号 vs 复选框并账"
-                    what="点击任一账号名称可 0ms 即时切换下方三大面板（实时水位、商业折算、本机 4D 明细）；勾选左侧复选框决定哪些账号纳入「全部已选」与顶部企业 ACR 统计。"
+                    what="点击任一账号名称可 0ms 即时切换下方面板（额度水位、本机 4D 明细）；勾选左侧复选框决定哪些账号纳入「全部已选」与顶部企业 ACR 统计。"
                     basis={gh.boundary_explanation}
                   />
                 </div>
@@ -1315,7 +1424,7 @@ export const UnifiedLedgerHubView: React.FC<{
                   <button
                     type="button"
                     onClick={() => setShowOrgBillingDrawer((v) => !v)}
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] font-medium transition ${
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[12px] font-medium transition ${
                       showOrgBillingDrawer || gh.enabled
                         ? "border-indigo-500/35 bg-indigo-50/70 text-indigo-900"
                         : "border-black/12 bg-white text-[#515154] hover:text-[#1D1D1F]"
@@ -1333,7 +1442,7 @@ export const UnifiedLedgerHubView: React.FC<{
                     <button
                       type="button"
                       onClick={() => switchGhAccount("__checked__")}
-                      className={`shrink-0 whitespace-nowrap rounded-full border px-3 py-1 text-[11.5px] font-mono-tabular transition ${
+                      className={`shrink-0 whitespace-nowrap rounded-full border px-3 py-1 text-[12px] font-mono-tabular transition ${
                         resolvedTab === "__checked__"
                           ? "border-[#1D1D1F] bg-[#1D1D1F] text-white font-semibold shadow-2xs"
                           : "border-black/10 bg-[#F5F5F7] text-[#515154] hover:text-[#1D1D1F]"
@@ -1350,7 +1459,7 @@ export const UnifiedLedgerHubView: React.FC<{
                     return (
                       <div
                         key={ac.login}
-                        className={`inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-full border pl-2.5 pr-3 py-1 text-[11.5px] font-mono-tabular transition ${
+                        className={`inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-full border pl-2.5 pr-3 py-1 text-[12px] font-mono-tabular transition ${
                           isViewing
                             ? "border-[#1D1D1F] bg-[#1D1D1F] text-white font-semibold shadow-2xs"
                             : "border-black/10 bg-[#F5F5F7]/85 text-[#1D1D1F] hover:border-black/25"
@@ -1371,7 +1480,7 @@ export const UnifiedLedgerHubView: React.FC<{
                         >
                           <span>{ac.login}</span>
                           <span
-                            className={`rounded-full px-1.5 py-0.2 text-[10px] font-sans font-semibold ${
+                            className={`rounded-full px-1.5 py-0.2 text-[11px] font-sans font-semibold ${
                               isViewing
                                 ? "bg-white/20 text-white"
                                 : pBadge === "Enterprise" || pBadge === "Business"
@@ -1391,9 +1500,9 @@ export const UnifiedLedgerHubView: React.FC<{
 
             {/* Collapsible Org-Admin Billing & ACR Drawer (Hidden by default so zero-config view stays clean!) */}
             {showOrgBillingDrawer && (
-              <div className="apple-card p-5 border border-indigo-500/20 space-y-4">
+              <div ref={orgBillingDrawerRef} className="apple-card p-5 border border-indigo-500/20 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-[13.5px] font-semibold text-[#1D1D1F]">
+                  <div className="text-[14px] font-semibold text-[#1D1D1F]">
                     企业组织级席位清盘与 Azure ACR 并账配置（选填 · 供企业 IT / 账单管理员使用）
                   </div>
                   <label className="inline-flex items-center gap-1.5 text-[12px] font-medium cursor-pointer">
@@ -1421,8 +1530,8 @@ export const UnifiedLedgerHubView: React.FC<{
                       onChange={(e) => setGhPlan(e.target.value as "business" | "enterprise")}
                       className="w-full rounded-xl border border-black/10 bg-[#F5F5F7] px-3 py-2"
                     >
-                      <option value="enterprise">Enterprise ($39 · 1000 PRU)</option>
-                      <option value="business">Business ($19 · 300 PRU)</option>
+                      <option value="enterprise">Enterprise ($39 / 席·月)</option>
+                      <option value="business">Business ($19 / 席·月)</option>
                     </select>
                   </div>
                   <div>
@@ -1441,6 +1550,33 @@ export const UnifiedLedgerHubView: React.FC<{
                       min={0}
                       value={ghSeatsOverride}
                       onChange={(e) => setGhSeatsOverride(Number(e.target.value))}
+                      className="w-full rounded-xl border border-black/10 bg-[#F5F5F7] px-3 py-2 font-mono-tabular"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 text-[12px]">
+                  <div>
+                    <label className="block text-[11px] text-[#86868B] mb-1">
+                      账单组织 (billing_org)
+                      <HelpTip
+                        term="组织账单数据源"
+                        what="用于读取 GitHub 官方账单接口 /organizations/{org}/settings/billing/ai_credit/usage，获取按模型的实付金额与 token 量；需要组织账单管理员权限。"
+                      />
+                    </label>
+                    <input
+                      value={ghBillingOrg}
+                      onChange={(e) => setGhBillingOrg(e.target.value)}
+                      placeholder="如 contoso"
+                      className="w-full rounded-xl border border-black/10 bg-[#F5F5F7] px-3 py-2 font-mono-tabular"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-[#86868B] mb-1">账单企业 (billing_enterprise，选填)</label>
+                    <input
+                      value={ghBillingEnterprise}
+                      onChange={(e) => setGhBillingEnterprise(e.target.value)}
+                      placeholder="如 contoso-enterprise"
                       className="w-full rounded-xl border border-black/10 bg-[#F5F5F7] px-3 py-2 font-mono-tabular"
                     />
                   </div>
@@ -1485,7 +1621,7 @@ export const UnifiedLedgerHubView: React.FC<{
                         <select
                           value={ghAcrSubId}
                           onChange={(e) => setGhAcrSubId(e.target.value)}
-                          className="w-full rounded-xl border border-black/10 bg-[#F5F5F7] px-3 py-2 text-[11.5px]"
+                          className="w-full rounded-xl border border-black/10 bg-[#F5F5F7] px-3 py-2 text-[12px]"
                         >
                           <option value="">不关联 Cost Management</option>
                           {availableSubscriptions.map((s) => (
@@ -1508,7 +1644,7 @@ export const UnifiedLedgerHubView: React.FC<{
                 </div>
 
                 {ghAuthMode === "pat_token" && (
-                  <div className="rounded-2xl bg-[#F5F5F7] p-3.5 space-y-2 text-[11.5px]">
+                  <div className="rounded-2xl bg-[#F5F5F7] p-3.5 space-y-2 text-[12px]">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-medium text-[#1D1D1F]">
                         跨系统快速获取或同步当前开发机的 GitHub Copilot 凭证（自动识别 gh 登录态与 IDE 配置）
@@ -1595,7 +1731,7 @@ export const UnifiedLedgerHubView: React.FC<{
                               setPendingCopilotCopy(null);
                               setCopilotHelperNotice(`✓ 已写入剪贴板：${pendingCopilotCopy.label}`);
                             }}
-                            className="rounded-full bg-[#1D1D1F] px-2.5 py-0.5 text-[10.5px] text-white"
+                            className="rounded-full bg-[#1D1D1F] px-2.5 py-0.5 text-[11px] text-white"
                           >
                             确认写入剪贴板
                           </button>
@@ -1609,14 +1745,20 @@ export const UnifiedLedgerHubView: React.FC<{
 
             {/* HERO ROW: Left = Real-Time Seat & Mega-Credit Gauge | Right = External Commercial Customer Shadow Evaluator */}
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-              <div className="apple-card p-5 lg:col-span-6 flex flex-col justify-between space-y-4">
+              <div className="apple-card p-5 lg:col-span-5 flex flex-col justify-between space-y-4">
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <div className="flex items-center gap-1.5 text-[14px] font-semibold text-[#1D1D1F]">
                       <Sparkles className="h-4 w-4 text-indigo-600" />
-                      <span>当前账号实时 AI Credit 水位</span>
+                      <span>当前账号 AI Credit 水位</span>
+                      <span
+                        title="数据来自 GitHub 非公开接口 copilot_internal/user，仅供参考，不作为账单依据"
+                        className="rounded-full bg-amber-500/12 px-1.5 py-0.5 text-[11px] font-medium text-amber-800"
+                      >
+                        非官方
+                      </span>
                     </div>
-                    <div className="mt-0.5 text-[11.5px] text-[#86868B] font-mono-tabular">
+                    <div className="mt-0.5 text-[12px] text-[#86868B] font-mono-tabular">
                       {pq
                         ? `${pq.login} · ${pq.copilot_plan.toUpperCase()}${pq.organizations.length > 0 ? ` (${pq.organizations.join(", ")})` : ""}`
                         : gh.api_status_note || "未检测到活跃 Copilot 席位"}
@@ -1626,7 +1768,7 @@ export const UnifiedLedgerHubView: React.FC<{
                     )}
                   </div>
                   {pq?.is_internal_mega_pool && (
-                    <span className="shrink-0 whitespace-nowrap rounded-full bg-indigo-500/12 px-2.5 py-0.5 text-[10.5px] font-semibold text-indigo-800">
+                    <span className="shrink-0 whitespace-nowrap rounded-full bg-indigo-500/12 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-800">
                       内部超大额度池 (1M)
                     </span>
                   )}
@@ -1651,19 +1793,17 @@ export const UnifiedLedgerHubView: React.FC<{
                       />
                     </div>
 
-                    <div className="grid grid-cols-3 gap-2.5 pt-1 text-[11.5px] font-mono-tabular">
+                    <div className="grid grid-cols-3 gap-2.5 pt-1 text-[12px] font-mono-tabular">
                       <div className="rounded-xl bg-[#F5F5F7]/80 px-3 py-2">
-                        <div className="font-sans text-[10.5px] text-[#86868B]">当前剩余额度</div>
+                        <div className="font-sans text-[11px] text-[#86868B]">当前剩余额度</div>
                         <div className="mt-0.5 font-semibold text-[#1D1D1F]">{pq.remaining.toLocaleString()}</div>
                       </div>
                       <div className="rounded-xl bg-[#F5F5F7]/80 px-3 py-2">
-                        <div className="font-sans text-[10.5px] text-[#86868B]">实际超额转 ACR</div>
-                        <div className="mt-0.5 font-semibold text-emerald-700">
-                          {pq.overage_count} ({formatUsd(pq.overage_count * 0.04)})
-                        </div>
+                        <div className="font-sans text-[11px] text-[#86868B]">超额次数</div>
+                        <div className="mt-0.5 font-semibold text-emerald-700">{pq.overage_count}</div>
                       </div>
                       <div className="rounded-xl bg-[#F5F5F7]/80 px-3 py-2">
-                        <div className="font-sans text-[10.5px] text-[#86868B]">下次重置日期</div>
+                        <div className="font-sans text-[11px] text-[#86868B]">下次重置日期</div>
                         <div className="mt-0.5 font-semibold text-[#1D1D1F]">{pq.quota_reset_date || "每月 1 日"}</div>
                       </div>
                     </div>
@@ -1684,61 +1824,102 @@ export const UnifiedLedgerHubView: React.FC<{
                 )}
               </div>
 
-              {/* Right Hero Card: Commercial Customer Shadow FinOps Evaluator */}
-              <div className="apple-card p-5 lg:col-span-6 flex flex-col justify-between space-y-3.5">
-                <div className="flex items-center justify-between gap-2">
+              {/* Right Hero Card: same-token dual pricing (GitHub billing actuals vs Foundry price-sheet estimate) */}
+              <div className="apple-card p-5 lg:col-span-7 flex flex-col space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-[14px] font-semibold text-[#1D1D1F]">
                     <Calculator className="h-4 w-4 text-[#0071E3]" />
-                    <span>外部商业客户同等用量折算评估</span>
+                    <span>同 token 双价目对比</span>
                     <HelpTip
-                      term="为什么需要外部商业客户影子折算？"
-                      what="微软内部等超大额度池（如 1,000,000 Token-Based Credits）日常不会触发超额账单；但外部商业客户购买的是 Enterprise ($39 · 含 1,000 PRU) 或 Business ($19 · 含 300 PRU)，超出部分按 $0.04/PRU 计入 Azure ACR。"
-                      basis="根据本机实测请求乘数 (request_multiplier) 与四维缓存 Token，自动对标三种客户采购方式。"
+                      term="同 token 双价目对比"
+                      what="左列为 GitHub 官方账单接口返回的按模型实付金额（actual）；右列为相同 token 量按 Foundry 价目表计算的等价成本（估算）。没有 Foundry 对应价目的模型标注「无对应价目」。"
+                      basis="不做任何额度换算；无 token 数据时不显示任何回退数字。"
                     />
                   </div>
-                  {shadow && (
-                    <span className="font-mono-tabular text-[11px] text-[#86868B]">
-                      等效 {shadow.observed_classic_pru.toLocaleString()} 标准 PRU
+                  {dual?.available && dual.period && (
+                    <span className="tabular-nums text-[11px] text-[#86868B]">
+                      {dual.scope.type} · {dual.scope.slug} · {dual.period.year}-{String(dual.period.month).padStart(2, "0")}
                     </span>
                   )}
                 </div>
 
-                {shadow ? (
-                  <>
-                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3 text-[12px] font-mono-tabular">
-                      <div className="rounded-xl border border-black/[0.06] bg-[#F5F5F7]/65 p-3">
-                        <div className="font-sans text-[10.5px] text-[#86868B]">外部 Enterprise 单席位</div>
-                        <div className="mt-1 text-[17px] font-semibold text-[#1D1D1F]">
-                          {formatUsd(shadow.external_enterprise_1seat_usd)}
-                        </div>
-                        <div className="mt-0.5 font-sans text-[10px] text-[#515154]">
-                          $39 基线 + 超额 {formatUsd(shadow.external_enterprise_overage_usd)}
-                        </div>
-                      </div>
-
-                      <div className="rounded-xl border border-black/[0.06] bg-[#F5F5F7]/65 p-3">
-                        <div className="font-sans text-[10.5px] text-[#86868B]">外部 Business 单席位</div>
-                        <div className="mt-1 text-[17px] font-semibold text-[#1D1D1F]">
-                          {formatUsd(shadow.external_business_1seat_usd)}
-                        </div>
-                        <div className="mt-0.5 font-sans text-[10px] text-[#515154]">$19 基线 (含 300 PRU)</div>
-                      </div>
-
-                      <div className="rounded-xl border border-[#0071E3]/20 bg-[#0071E3]/[0.04] p-3">
-                        <div className="font-sans text-[10.5px] text-[#0071E3] font-medium">同负载走自家 Foundry</div>
-                        <div className="mt-1 text-[17px] font-semibold text-[#0071E3]">
-                          {formatUsd(shadow.self_hosted_foundry_cached_usd)}
-                        </div>
-                        <div className="mt-0.5 font-sans text-[10px] text-[#515154]">含四维缓存与长程阶梯价</div>
-                      </div>
+                {dual?.available && dual.rows.length > 0 ? (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-[12px]">
+                      <thead>
+                        <tr className="border-b border-black/[0.06] text-[11px] text-[#86868B]">
+                          <th className="py-2 pr-3">模型</th>
+                          <th className="px-3 py-2 text-right">Tokens</th>
+                          <th className="px-3 py-2 text-right">GitHub 实付 (actual)</th>
+                          <th className="py-2 pl-3 text-right">
+                            Foundry 等价 <EstimateBadge />
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-black/[0.05] tabular-nums">
+                        {dual.rows.map((r) => (
+                          <tr key={`${r.model}-${r.sku}`}>
+                            <td className="py-2 pr-3">
+                              <div className="font-semibold text-[#1D1D1F]">{r.model}</div>
+                              {(r.product || r.sku) && (
+                                <div className="text-[11px] text-[#86868B]">{[r.product, r.sku].filter(Boolean).join(" · ")}</div>
+                              )}
+                            </td>
+                            <td
+                              className="px-3 py-2 text-right"
+                              title={`输入 ${r.tokens.input.toLocaleString()} · 输出 ${r.tokens.output.toLocaleString()} · 缓存读 ${r.tokens.cache_read.toLocaleString()} · 缓存写 ${r.tokens.cache_write.toLocaleString()}`}
+                            >
+                              {formatNumber(r.tokens.total)}
+                            </td>
+                            <td className="px-3 py-2 text-right font-semibold text-[#1D1D1F]">{formatUsd(r.github_net_usd)}</td>
+                            <td className="py-2 pl-3 text-right">
+                              {r.foundry_status === "ok" && r.foundry_equivalent_usd !== null ? (
+                                <span className="text-[#0071E3]" title={`价目来源：${r.foundry_rate_source}`}>
+                                  {formatUsd(r.foundry_equivalent_usd)}
+                                </span>
+                              ) : (
+                                <span className="text-[11px] text-[#86868B]">无对应价目</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                      <tfoot>
+                        <tr className="border-t border-black/[0.08] text-[12px] font-semibold tabular-nums">
+                          <td className="py-2 pr-3">合计</td>
+                          <td className="px-3 py-2" />
+                          <td className="px-3 py-2 text-right">{formatUsd(dual.totals.github_net_usd)}</td>
+                          <td className="py-2 pl-3 text-right text-[#0071E3]">
+                            {formatUsd(dual.totals.foundry_equivalent_usd)}
+                            {dual.totals.models_without_equivalent > 0 && (
+                              <div className="text-[11px] font-normal text-[#86868B]">
+                                {dual.totals.models_without_equivalent} 个模型无对应价目，未计入
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="flex flex-1 flex-col items-start justify-center gap-2.5 rounded-2xl bg-[#F5F5F7]/70 p-4 text-[12px] text-[#515154]">
+                    <div className="font-semibold text-[#1D1D1F]">暂无可对比的官方账单 token 数据</div>
+                    <div>
+                      {dual?.reason ||
+                        "需要配置 GitHub 组织或企业账单（billing_org / billing_enterprise），并具备账单读取权限后，才能按模型展示实付金额。"}
                     </div>
+                    <button
+                      type="button"
+                      onClick={openOrgBillingConfig}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-[#1D1D1F] px-3 py-1 text-[12px] font-medium text-white"
+                    >
+                      <Settings2 className="h-3.5 w-3.5" />
+                      配置组织账单
+                    </button>
+                  </div>
+                )}
 
-                    <div className="rounded-xl bg-[#F5F5F7]/80 px-3.5 py-2 text-[11px] text-[#515154]">
-                      <strong className="text-[#1D1D1F]">选型建议：</strong>
-                      {shadow.verdict}
-                    </div>
-                  </>
-                ) : null}
+                {dual?.legacy_note && <div className="text-[11px] text-[#86868B]">{dual.legacy_note}</div>}
               </div>
             </div>
 
@@ -1758,7 +1939,7 @@ export const UnifiedLedgerHubView: React.FC<{
                 </div>
 
                 {gh.seats.length > 0 && (
-                  <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[11.5px]">
+                  <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[12px]">
                     <button
                       type="button"
                       onClick={() => setCopilotTableTab("local_models")}
@@ -1793,7 +1974,7 @@ export const UnifiedLedgerHubView: React.FC<{
                           <th className="px-3 py-2.5 text-right">Cache Read (命中率)</th>
                           <th className="px-3 py-2.5 text-right">Cache Write</th>
                           <th className="px-3 py-2.5 text-right">Output 输出</th>
-                          <th className="px-4 py-2.5 text-right">消耗 AI Credits / 等效 Foundry</th>
+                          <th className="px-4 py-2.5 text-right">AI Credits（本机） / Foundry 等价</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-black/[0.05] font-mono-tabular">
@@ -1801,7 +1982,7 @@ export const UnifiedLedgerHubView: React.FC<{
                           <tr key={`${row.model}-${row.reasoning_effort}`} className="hover:bg-[#F5F5F7]/60">
                             <td className="px-4 py-2.5 font-sans">
                               <span className="font-semibold text-[#1D1D1F]">{row.model}</span>
-                              <span className="ml-1.5 rounded bg-[#F5F5F7] px-1.5 py-0.5 font-mono-tabular text-[10px] text-[#515154]">
+                              <span className="ml-1.5 rounded bg-[#F5F5F7] px-1.5 py-0.5 font-mono-tabular text-[11px] text-[#515154]">
                                 {row.reasoning_effort}
                               </span>
                             </td>
@@ -1809,14 +1990,14 @@ export const UnifiedLedgerHubView: React.FC<{
                             <td className="px-3 py-2.5 text-right">{formatNumber(row.uncached_input_tokens)}</td>
                             <td className="px-3 py-2.5 text-right text-indigo-600">
                               {formatNumber(row.cache_read_tokens)}{" "}
-                              <span className="text-[10px] text-[#86868B]">({row.cache_hit_pct}%)</span>
+                              <span className="text-[11px] text-[#86868B]">({row.cache_hit_pct}%)</span>
                             </td>
                             <td className="px-3 py-2.5 text-right text-amber-700">{formatNumber(row.cache_write_tokens)}</td>
                             <td className="px-3 py-2.5 text-right text-[#0071E3]">{formatNumber(row.output_tokens)}</td>
                             <td className="px-4 py-2.5 text-right">
                               <div className="font-semibold text-[#1D1D1F]">{row.ai_credits.toLocaleString()} Credits</div>
-                              <div className="text-[10px] text-[#86868B]">
-                                {row.classic_pru} PRU · 直连约 {formatUsd(row.equivalent_foundry_usd)}
+                              <div className="text-[11px] text-[#86868B]">
+                                Foundry 等价约 {formatUsd(row.equivalent_foundry_usd)} <EstimateBadge />
                               </div>
                             </td>
                           </tr>
@@ -1847,18 +2028,18 @@ export const UnifiedLedgerHubView: React.FC<{
                         <tr key={st.login}>
                           <td className="px-4 py-2.5">
                             <div className="font-semibold text-[#1D1D1F]">{st.login}</div>
-                            <div className="text-[10.5px] text-[#86868B]">{st.editor}</div>
+                            <div className="text-[11px] text-[#86868B]">{st.editor}</div>
                           </td>
                           <td className="px-3 py-2.5 font-mono-tabular uppercase text-[11px]">{st.plan}</td>
                           <td className="px-3 py-2.5 text-right font-mono-tabular">
-                            {st.used_pru} / {st.included_pru}
+                            {st.used_pru > 0 || st.included_pru > 0 ? `${st.used_pru} / ${st.included_pru}` : "—"}
                           </td>
                           <td className="px-3 py-2.5 text-right font-mono-tabular font-semibold">
                             {formatUsd(st.overage_acr_usd)}
                           </td>
                           <td className="px-4 py-2.5 text-right">
                             <span
-                              className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                              className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
                                 st.idle_days >= 30
                                   ? "bg-amber-500/15 text-amber-900"
                                   : st.overage_pru > 0
@@ -1866,7 +2047,7 @@ export const UnifiedLedgerHubView: React.FC<{
                                   : "bg-emerald-500/12 text-emerald-800"
                               }`}
                             >
-                              {st.idle_days >= 30 ? `闲置 ${st.idle_days}d 建议回收` : st.overage_pru > 0 ? "Credit 已超额转 ACR" : "正常额度内"}
+                              {st.idle_days >= 30 ? `闲置 ${st.idle_days}d 建议回收` : st.overage_pru > 0 ? "已超额" : "正常额度内"}
                             </span>
                           </td>
                         </tr>
@@ -1898,7 +2079,7 @@ export const UnifiedLedgerHubView: React.FC<{
               <div className="text-[11px] font-semibold uppercase tracking-wide text-[#86868B]">
                 全链路四跳追踪显化 (End-to-End Hop Trace)
               </div>
-              <div className="space-y-1.5 text-[11.5px]">
+              <div className="space-y-1.5 text-[12px]">
                 <div className="flex items-center justify-between rounded-xl bg-white px-3 py-2 border border-black/[0.05]">
                   <span className="text-[#86868B]">① 调用身份</span>
                   <span className="font-mono-tabular font-semibold text-[#1D1D1F] text-right">

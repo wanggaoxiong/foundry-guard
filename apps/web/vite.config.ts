@@ -22,7 +22,7 @@ function foundryBuildMetaPlugin(): Plugin {
       const pkgRaw = JSON.parse(readFileSync(resolve(__dirname, "package.json"), "utf-8")) as { version?: string };
       const fullSha = resolveBuildGitSha();
       const payload = {
-        version: pkgRaw.version || "6.5.0",
+        version: pkgRaw.version || "6.6.0",
         git_sha: fullSha,
         short_sha: fullSha ? fullSha.slice(0, 7) : "",
         built_at: process.env.FG_BUILD_TIME || new Date().toISOString(),

@@ -18,7 +18,8 @@ import {
   Zap,
 } from "lucide-react";
 import { API_BASE, apiFetch, copyTextSafely, formatNumber, formatUsd } from "../lib/api";
-import { ActionButton, HelpTip, MaskedSecretInput, ModuleGuideBanner } from "./ActionPrimitives";
+import { ActionButton, EstimateBadge, HelpTip, MaskedSecretInput, ModuleGuideBanner } from "./ActionPrimitives";
+import type { MeRotateKeyResponse, OnboardingRedeemResponse } from "../types/api";
 
 const ME_SESSION_STORAGE_KEY = "fg_me_session_v1";
 
@@ -241,6 +242,18 @@ function writeStoredMeSession(tok: string): void {
   }
 }
 
+const ACCESS_IDENTITY_MISMATCH_MSG = "身份校验未通过：请使用受邀邮箱登录 Cloudflare Access 后重试。";
+
+/** Maps server error bodies (incl. `code: access_identity_mismatch`) to a user-facing message. */
+function describeApiError(status: number, jb: { detail?: unknown; code?: string }, fallback: string): string {
+  const detailObj = jb.detail && typeof jb.detail === "object" ? (jb.detail as { code?: string; detail?: string }) : null;
+  const code = jb.code || detailObj?.code || "";
+  if (code === "access_identity_mismatch") return ACCESS_IDENTITY_MISMATCH_MSG;
+  if (typeof jb.detail === "string" && jb.detail) return jb.detail;
+  if (detailObj?.detail) return String(detailObj.detail);
+  return `${fallback} (HTTP ${status})`;
+}
+
 async function meFetch<T>(path: string, meToken: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers || {});
   if (!headers.has("Content-Type") && init?.body) {
@@ -251,14 +264,8 @@ async function meFetch<T>(path: string, meToken: string, init?: RequestInit): Pr
   }
   const resp = await fetch(`${API_BASE}${path}`, { ...init, headers });
   if (!resp.ok) {
-    let detail = `HTTP ${resp.status}`;
-    try {
-      const jb = (await resp.json()) as { detail?: string };
-      if (jb.detail) detail = jb.detail;
-    } catch {
-      // ignore
-    }
-    throw new Error(detail);
+    const jb = (await resp.json().catch(() => ({}))) as { detail?: unknown; code?: string };
+    throw new Error(describeApiError(resp.status, jb, "请求失败"));
   }
   return (await resp.json()) as T;
 }
@@ -285,8 +292,6 @@ export const EmployeeSelfServicePortal: React.FC<{
     if (adminPreviewPrincipalId || initialJoinToken) return "";
     return readStoredMeSession();
   });
-  // Strictly held in React memory ONLY — never rendered to DOM or written to localStorage!
-  const [oneTimeBackupKey, setOneTimeBackupKey] = useState<string>("");
   const [manualKeyInput, setManualKeyInput] = useState("");
   const [joinManifest, setJoinManifest] = useState<{
     email: string;
@@ -299,10 +304,15 @@ export const EmployeeSelfServicePortal: React.FC<{
   } | null>(null);
   const [selectedJoinHarnesses, setSelectedJoinHarnesses] = useState<string[]>([]);
   const [consentChecked, setConsentChecked] = useState(true);
+  // Raw Virtual Keys are never returned to the browser: the key reaches the device only via the bound bootstrap → lease flow.
   const [redeemResult, setRedeemResult] = useState<{
+    kind: "join" | "rotate" | "regen";
     virtual_key_masked: string;
     bootstrap_command_macos_linux: string;
     bootstrap_command_windows_ps1: string;
+    expires_at?: string;
+    personal_portal_url?: string;
+    prev_key_expires_at?: string;
   } | null>(null);
   const [meData, setMeData] = useState<MeDashboardData | null>(null);
   const [meTab, setMeTab] = useState<"5w1h" | "doctor">("5w1h");
@@ -495,34 +505,31 @@ export const EmployeeSelfServicePortal: React.FC<{
       }),
     });
     if (!resp.ok) {
-      const jb = (await resp.json().catch(() => ({}))) as { detail?: string };
-      throw new Error(jb.detail || `激活失败 (HTTP ${resp.status})`);
+      const jb = (await resp.json().catch(() => ({}))) as { detail?: unknown; code?: string };
+      const msg = describeApiError(resp.status, jb, "激活失败");
+      setErrMsg(msg);
+      throw new Error(msg);
     }
-    const body = (await resp.json()) as {
-      virtual_key_masked: string;
-      me_session_token_once: string;
-      me_portal_session_token?: string;
-      bootstrap_command_macos_linux: string;
-      bootstrap_command_windows_ps1: string;
-    };
+    const body = (await resp.json()) as OnboardingRedeemResponse;
     setRedeemResult({
+      kind: "join",
       virtual_key_masked: body.virtual_key_masked,
       bootstrap_command_macos_linux: body.bootstrap_command_macos_linux,
       bootstrap_command_windows_ps1: body.bootstrap_command_windows_ps1,
+      expires_at: body.redeem_code_expires_at,
+      personal_portal_url: body.personal_portal_url,
     });
-    setOneTimeBackupKey(body.me_session_token_once);
-    const portalTok = body.me_portal_session_token || body.me_session_token_once;
     if (body.me_portal_session_token) {
       writeStoredMeSession(body.me_portal_session_token);
+      setMeToken(body.me_portal_session_token);
     }
-    setMeToken(portalTok);
     try {
       window.history.replaceState(null, "", "/?portal=me");
     } catch {
       // ignore in headless tests
     }
     setNotice(
-      `✓ 已激活专属免密模型池（${body.virtual_key_masked}）并建立本浏览器 30 天免密看板会话，刷新页面不会丢失！`
+      `✓ 已激活（${body.virtual_key_masked}）。密钥不会显示在网页上，请在你的终端运行下方命令，密钥将直接下发到本机。`
     );
   };
 
@@ -557,6 +564,7 @@ export const EmployeeSelfServicePortal: React.FC<{
         virtual_key_masked: string;
         bootstrap_command_macos_linux: string;
         bootstrap_command_windows_ps1: string;
+        expires_at?: string;
       }>("/api/v1/me/regenerate-bootstrap", meToken, {
         method: "POST",
         body: JSON.stringify({
@@ -565,9 +573,11 @@ export const EmployeeSelfServicePortal: React.FC<{
         }),
       });
       setRedeemResult({
+        kind: "regen",
         virtual_key_masked: res.virtual_key_masked,
         bootstrap_command_macos_linux: res.bootstrap_command_macos_linux,
         bootstrap_command_windows_ps1: res.bootstrap_command_windows_ps1,
+        expires_at: res.expires_at,
       });
       await copyBlindly(
         res.bootstrap_command_macos_linux,
@@ -641,9 +651,9 @@ export const EmployeeSelfServicePortal: React.FC<{
                   writeStoredMeSession("");
                   setMeToken("");
                   setMeData(null);
-                  setOneTimeBackupKey("");
+                  setRedeemResult(null);
                 }}
-                className="rounded-full bg-[#F5F5F7] px-3 py-1 text-[11.5px] text-[#515154] hover:bg-black/10"
+                className="rounded-full bg-[#F5F5F7] px-3 py-1 text-[12px] text-[#515154] hover:bg-black/10"
               >
                 退出此浏览器会话
               </button>
@@ -714,7 +724,7 @@ export const EmployeeSelfServicePortal: React.FC<{
             </div>
 
             <div>
-              <div className="text-[11.5px] font-medium text-[#515154] mb-1.5">
+              <div className="text-[12px] font-medium text-[#515154] mb-1.5">
                 勾选需要在本机用户态免 sudo 自动安装并无损同步 Foundry 模型的工具：
               </div>
               <div className="flex flex-wrap gap-2">
@@ -768,87 +778,82 @@ export const EmployeeSelfServicePortal: React.FC<{
           </div>
         )}
 
-        {/* Two-Phase Device-Bound Bootstrap Script Card (Zero Raw Key Rendered!) */}
+        {/* Two-Phase Device-Bound Bootstrap Card: no raw key is ever shown; the key is leased to the device by the command */}
         {redeemResult && (
-          <div className="apple-card p-4 border border-emerald-500/25 bg-emerald-50/45 space-y-2.5 text-[12px]">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="space-y-0.5">
-                <div className="font-semibold text-emerald-950">
-                  ✓ 专属凭证 ({redeemResult.virtual_key_masked}) 已就绪！复制下方命令到电脑终端执行（用户态 ~/.local 免 sudo · 30 分钟内同机失败可重试）：
-                </div>
-                <div className="text-[11px] text-emerald-900/80">
-                  先自动快照备份原配置 (<code className="font-mono-tabular">~/.foundry-guard/backups/</code>) 再无损合入、已装工具自动跳过；随时可一键回滚。
-                </div>
+          <div className="apple-card p-4 border border-emerald-500/25 bg-emerald-50/45 space-y-3 text-[12px]">
+            <div className="space-y-0.5">
+              <div className="font-semibold text-emerald-950">
+                {redeemResult.kind === "rotate"
+                  ? `✓ 已轮换（新密钥 ${redeemResult.virtual_key_masked}）：旧密钥 24h 后失效；在终端运行以下命令把新密钥下发到本机`
+                  : `✓ 已就绪（${redeemResult.virtual_key_masked}）：在你的终端运行以下命令`}
               </div>
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    void copyBlindly(
-                      redeemResult.bootstrap_command_macos_linux,
-                      "✓ 已复制 macOS / Linux 免 sudo 一站式命令（自动备份原配置 · 已装跳过 · 同机重试不作废）",
-                      "macOS/Linux 安装命令"
-                    )
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[#1D1D1F] px-3 py-1.5 text-[11.5px] font-medium text-white"
-                >
-                  <Terminal className="h-3.5 w-3.5" /> 盲复制 macOS / Linux 命令
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void copyBlindly(
-                      redeemResult.bootstrap_command_windows_ps1,
-                      "✓ 已复制 Windows PowerShell 一站式命令",
-                      "Windows 命令"
-                    )
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-full border border-black/15 bg-white px-3 py-1.5 text-[11.5px] font-medium text-[#1D1D1F]"
-                >
-                  <Copy className="h-3.5 w-3.5" /> 复制 Windows 命令
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void copyBlindly(
-                      '"$HOME/.local/bin/fg-ctl" activate',
-                      "✓ 已复制 Codex 默认通道激活命令 (~/.local/bin/fg-ctl activate)，执行后重启 Codex App 并新建聊天即可选择受管模型",
-                      "激活 Codex 默认通道"
-                    )
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-full border border-[#0071E3]/25 bg-white px-3 py-1.5 text-[11.5px] font-medium text-[#0071E3]"
-                >
-                  <Zap className="h-3.5 w-3.5" /> 复制激活 Codex 默认
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void copyBlindly(
-                      '"$HOME/.local/bin/fg-ctl" rollback',
-                      "✓ 已复制本机全依赖回滚命令 (~/.local/bin/fg-ctl rollback)",
-                      "一键回滚命令"
-                    )
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-full border border-black/15 bg-white px-3 py-1.5 text-[11.5px] font-medium text-[#515154] hover:text-[#1D1D1F]"
-                >
-                  <RotateCw className="h-3.5 w-3.5" /> 复制回滚命令
-                </button>
-                {oneTimeBackupKey && (
+              <div className="text-[11px] text-emerald-900/80">
+                密钥不会显示在网页上，由命令绑定本机后直接写入 <code className="font-mono-tabular">~/.foundry-guard/credentials.env</code>
+                （0600）。命令仅首次运行的那台电脑可用
+                {redeemResult.expires_at ? `，有效期至 ${redeemResult.expires_at}` : "，30 分钟内有效"}
+                {redeemResult.prev_key_expires_at ? `；旧密钥失效时间 ${redeemResult.prev_key_expires_at}` : ""}。
+                运行前会自动备份原配置，随时可回滚。
+              </div>
+            </div>
+
+            {(
+              [
+                ["macOS / Linux", redeemResult.bootstrap_command_macos_linux, "macOS/Linux 安装命令"],
+                ["Windows PowerShell", redeemResult.bootstrap_command_windows_ps1, "Windows 命令"],
+              ] as const
+            ).map(([osLabel, cmd, copyLabel]) => (
+              <div key={osLabel} className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-[#515154]">{osLabel}</span>
                   <button
                     type="button"
-                    onClick={() =>
-                      void copyBlindly(
-                        oneTimeBackupKey,
-                        `✓ 已盲复制个人备用子密钥 (${redeemResult.virtual_key_masked})，可用于其他浏览器登录 /?portal=me`,
-                        "个人备用子密钥"
-                      )
-                    }
-                    className="inline-flex items-center gap-1.5 rounded-full border border-[#0071E3]/30 bg-white px-3 py-1.5 text-[11.5px] font-medium text-[#0071E3]"
+                    onClick={() => void copyBlindly(cmd, `✓ 已复制 ${osLabel} 命令，请粘贴到终端运行`, copyLabel)}
+                    className="inline-flex items-center gap-1 rounded-full bg-[#1D1D1F] px-2.5 py-0.5 text-[11px] font-medium text-white"
                   >
-                    <KeyRound className="h-3.5 w-3.5" /> 盲复制个人备用子密钥
+                    <Terminal className="h-3 w-3" /> 复制
                   </button>
-                )}
+                </div>
+                <code className="block select-all overflow-x-auto whitespace-pre rounded-xl bg-white px-3 py-2 font-mono-tabular text-[11px] text-[#1D1D1F] border border-black/[0.06]">
+                  {cmd}
+                </code>
               </div>
+            ))}
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() =>
+                  void copyBlindly(
+                    '"$HOME/.local/bin/fg-ctl" activate',
+                    "✓ 已复制 Codex 默认通道激活命令 (~/.local/bin/fg-ctl activate)，执行后重启 Codex App 并新建聊天即可选择受管模型",
+                    "激活 Codex 默认通道"
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-full border border-[#0071E3]/25 bg-white px-3 py-1.5 text-[12px] font-medium text-[#0071E3]"
+              >
+                <Zap className="h-3.5 w-3.5" /> 复制激活 Codex 默认
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void copyBlindly(
+                    '"$HOME/.local/bin/fg-ctl" rollback',
+                    "✓ 已复制本机全依赖回滚命令 (~/.local/bin/fg-ctl rollback)",
+                    "一键回滚命令"
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-full border border-black/15 bg-white px-3 py-1.5 text-[12px] font-medium text-[#515154] hover:text-[#1D1D1F]"
+              >
+                <RotateCw className="h-3.5 w-3.5" /> 复制回滚命令
+              </button>
+              {redeemResult.personal_portal_url && (
+                <a
+                  href={redeemResult.personal_portal_url}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-black/15 bg-white px-3 py-1.5 text-[12px] font-medium text-[#1D1D1F]"
+                >
+                  <Link2 className="h-3.5 w-3.5" /> 个人看板
+                </a>
+              )}
             </div>
           </div>
         )}
@@ -863,7 +868,7 @@ export const EmployeeSelfServicePortal: React.FC<{
             className="apple-card p-6 max-w-md mx-auto space-y-3"
           >
             <div className="text-[14px] font-semibold text-[#1D1D1F]">登录我的个人 5W1H 自助工作台</div>
-            <p className="text-[11.5px] text-[#515154]">
+            <p className="text-[12px] text-[#515154]">
               已配置终端的同事可直接在命令行执行 <code className="font-mono-tabular">~/.local/bin/fg-ctl me</code> 查看凭证路径，或输入您的受控子密钥兑换本浏览器 30 天免密会话：
             </p>
             <MaskedSecretInput
@@ -871,12 +876,12 @@ export const EmployeeSelfServicePortal: React.FC<{
               onChange={setManualKeyInput}
               placeholder="fg-vk-..."
               ariaLabel="个人受控子密钥"
-              className="rounded-xl border border-black/15 bg-[#F5F5F7] px-3 py-2 text-[16px] sm:text-[12.5px]"
+              className="rounded-xl border border-black/15 bg-[#F5F5F7] px-3 py-2 text-[16px] sm:text-[13px]"
             />
             <button
               type="submit"
               disabled={!manualKeyInput.trim()}
-              className="w-full rounded-full bg-[#1D1D1F] py-2 text-[12.5px] font-medium text-white disabled:opacity-40"
+              className="w-full rounded-full bg-[#1D1D1F] py-2 text-[13px] font-medium text-white disabled:opacity-40"
             >
               验证并建立 30 天免密会话
             </button>
@@ -891,7 +896,7 @@ export const EmployeeSelfServicePortal: React.FC<{
                 <div className="flex items-center justify-between text-[11px] text-[#86868B]">
                   <span>Who · 今日剩余额度</span>
                   {meData.who.policy_template_name && (
-                    <span className="rounded-full bg-[#F5F5F7] px-2 py-0.5 text-[10px] text-[#515154]">
+                    <span className="rounded-full bg-[#F5F5F7] px-2 py-0.5 text-[11px] text-[#515154]">
                       {meData.who.policy_template_name.split(" ")[0]}
                     </span>
                   )}
@@ -909,7 +914,7 @@ export const EmployeeSelfServicePortal: React.FC<{
                       <button
                         type="button"
                         onClick={() => setShowBurstForm((v) => !v)}
-                        className="rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[10.5px] font-semibold text-[#0071E3] hover:bg-[#0071E3]/20"
+                        className="rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[11px] font-semibold text-[#0071E3] hover:bg-[#0071E3]/20"
                       >
                         申请提额
                       </button>
@@ -922,18 +927,24 @@ export const EmployeeSelfServicePortal: React.FC<{
                         doneLabel="已轮换"
                         onClick={async () => {
                           try {
-                            const rot = await meFetch<{ virtual_key_once: string; virtual_key_masked: string }>(
-                              "/api/v1/me/rotate-key",
-                              meToken,
-                              { method: "POST" }
-                            );
-                            setOneTimeBackupKey(rot.virtual_key_once);
-                            await copyBlindly(
-                              rot.virtual_key_once,
-                              `✓ 已平滑轮换新密钥 (${rot.virtual_key_masked}) 并写入剪贴板（旧密钥保留 24h 缓冲）`,
-                              "新轮换子密钥"
-                            );
-                            await loadMeDashboard(meToken);
+                            const rot = await meFetch<MeRotateKeyResponse>("/api/v1/me/rotate-key", meToken, {
+                              method: "POST",
+                            });
+                            setRedeemResult({
+                              kind: "rotate",
+                              virtual_key_masked: rot.virtual_key_masked,
+                              bootstrap_command_macos_linux: rot.bootstrap_command_macos_linux,
+                              bootstrap_command_windows_ps1: rot.bootstrap_command_windows_ps1,
+                              expires_at: rot.expires_at,
+                              prev_key_expires_at: rot.prev_key_expires_at,
+                            });
+                            const nextTok = rot.me_portal_session_token || meToken;
+                            if (rot.me_portal_session_token) {
+                              writeStoredMeSession(rot.me_portal_session_token);
+                              setMeToken(rot.me_portal_session_token);
+                            }
+                            setNotice(`✓ 已轮换（${rot.virtual_key_masked}）：旧密钥 24h 后失效，请在终端运行下方命令把新密钥下发到本机。`);
+                            await loadMeDashboard(nextTok);
                           } catch (e) {
                             setErrMsg((e as Error).message);
                           }
@@ -956,8 +967,11 @@ export const EmployeeSelfServicePortal: React.FC<{
               </div>
 
               <div className="apple-card p-4">
-                <div className="text-[11px] text-[#86868B]">How Much · 7天折算消耗与缓存节省</div>
-                <div className="mt-1 flex items-baseline justify-between font-mono-tabular">
+                <div className="text-[11px] text-[#86868B]">
+                  How Much · 7天折算消耗与缓存节省
+                  <EstimateBadge />
+                </div>
+                <div className="mt-1 flex items-baseline justify-between tabular-nums">
                   <span className="text-2xl font-semibold text-[#1D1D1F]">{formatUsd(meData.how_much_and_many.total_cost_usd)}</span>
                   <span className="text-[11px] text-emerald-700">省 {formatUsd(meData.how_much_and_many.cache_savings_usd)}</span>
                 </div>
@@ -976,7 +990,7 @@ export const EmployeeSelfServicePortal: React.FC<{
                       </span>
                     ))
                   ) : (
-                    <span className="text-[11.5px] text-[#86868B]">待首次发起模型调用</span>
+                    <span className="text-[12px] text-[#86868B]">待首次发起模型调用</span>
                   )}
                 </div>
                 <div className="mt-1.5 text-[11px] text-[#515154] flex items-center justify-between">
@@ -1045,7 +1059,7 @@ export const EmployeeSelfServicePortal: React.FC<{
                   <button
                     type="button"
                     onClick={() => setShowBurstForm(false)}
-                    className="rounded-full px-2.5 py-1 text-[11.5px] text-[#515154]"
+                    className="rounded-full px-2.5 py-1 text-[12px] text-[#515154]"
                   >
                     收起
                   </button>
@@ -1088,11 +1102,11 @@ export const EmployeeSelfServicePortal: React.FC<{
                               {dev.hostname || dev.device_id}
                             </span>
                             <span className="text-[11px] text-[#86868B]">({dev.os_family || "macos"})</span>
-                            <span className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold ${modePill.cls}`}>
+                            <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${modePill.cls}`}>
                               {modePill.txt}
                             </span>
                             {dev.agent_heartbeat_at && (
-                              <span className="text-[10.5px] text-[#86868B] font-mono-tabular">
+                              <span className="text-[11px] text-[#86868B] font-mono-tabular">
                                 心跳 {dev.agent_heartbeat_at.slice(11, 19)} UTC
                               </span>
                             )}
@@ -1253,7 +1267,7 @@ export const EmployeeSelfServicePortal: React.FC<{
                           "fg-ctl rollback"
                         )
                       }
-                      className="inline-flex items-center gap-1 rounded-full border border-black/10 bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#515154] hover:bg-[#F5F5F7] hover:text-[#1D1D1F]"
+                      className="inline-flex items-center gap-1 rounded-full border border-black/10 bg-white px-2.5 py-1 text-[12px] font-medium text-[#515154] hover:bg-[#F5F5F7] hover:text-[#1D1D1F]"
                     >
                       <RotateCw className="h-3 w-3" /> 复制回滚命令
                     </button>
@@ -1340,7 +1354,7 @@ export const EmployeeSelfServicePortal: React.FC<{
                     <h3 className="text-[14px] font-semibold text-[#1D1D1F]">
                       两段式个人电脑 AI 安全体检（已自动过滤 Embedding / 语音 / 生图模型）
                     </h3>
-                    <p className="text-[11.5px] text-[#515154]">
+                    <p className="text-[12px] text-[#515154]">
                       第一步本地 $0 扫描硬编码密钥权限与局域网裸奔端口并脱敏掩码；员工也可在本机终端运行{" "}
                       <code className="font-mono-tabular">~/.local/bin/fg-ctl doctor</code> 上报真实客户机脱敏健康分。
                     </p>
@@ -1359,7 +1373,7 @@ export const EmployeeSelfServicePortal: React.FC<{
                         value={checkupModel}
                         onChange={(e) => setCheckupModel(e.target.value)}
                         aria-label="选择诊断对话模型"
-                        className="rounded-full border border-black/10 bg-[#F5F5F7] px-3 py-1.5 text-[16px] sm:text-[11.5px] font-mono-tabular"
+                        className="rounded-full border border-black/10 bg-[#F5F5F7] px-3 py-1.5 text-[16px] sm:text-[12px] font-mono-tabular"
                       >
                         {chatCapableModels.map((m) => (
                           <option key={m} value={m}>
@@ -1495,7 +1509,7 @@ export const EcosystemHarnessesHubView: React.FC = () => {
     client_migrate_cmd: string;
     server_export_bundle_cmd: string;
   } | null>(null);
-  const [domainInput, setDomainInput] = useState("https://fg.listingworker.com");
+  const [domainInput, setDomainInput] = useState("");
   const [cfTunnelChecked, setCfTunnelChecked] = useState(true);
   const [guardrailVerifyRes, setGuardrailVerifyRes] = useState<{
     all_passed: boolean;
@@ -1646,7 +1660,7 @@ export const EcosystemHarnessesHubView: React.FC = () => {
             >
               <Link2 className="h-3.5 w-3.5 shrink-0" /> 员工 JML 花名册 & 微信入网 ({jmlData?.counts.total || 0})
               {(jmlData?.counts.pending_bursts || 0) > 0 && (
-                <span className="rounded-full bg-amber-500 px-1.5 py-0.2 text-[10px] font-bold text-white">
+                <span className="rounded-full bg-amber-500 px-1.5 py-0.2 text-[11px] font-bold text-white">
                   {jmlData?.counts.pending_bursts}
                 </span>
               )}
@@ -1702,11 +1716,11 @@ export const EcosystemHarnessesHubView: React.FC = () => {
         <div className="apple-card p-4 sm:p-5 space-y-4 text-[12px]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <div className="text-[13.5px] font-semibold text-[#1D1D1F]">
+              <div className="text-[14px] font-semibold text-[#1D1D1F]">
                 固定 HTTPS 网关域名 (Cloudflare Tunnel) · 客户端无感迁站与四重负向护栏实测
               </div>
               <div className="text-[11px] text-[#515154]">
-                绑定自有域名（如 <code className="font-mono-tabular">https://fg.listingworker.com</code>）指向本机{" "}
+                绑定自有域名（如 <code className="font-mono-tabular">https://fg.example.com</code>）指向本机{" "}
                 <code className="font-mono-tabular">127.0.0.1:8787</code>：可彻底关闭公网 8787 裸端口，日后换服务器无需逐台改员工 Codex 配置。
               </div>
             </div>
@@ -1726,7 +1740,7 @@ export const EcosystemHarnessesHubView: React.FC = () => {
                 <input
                   value={domainInput}
                   onChange={(e) => setDomainInput(e.target.value)}
-                  placeholder="https://fg.listingworker.com"
+                  placeholder="https://fg.example.com"
                   className="flex-1 min-w-[200px] rounded-xl border border-black/10 bg-white px-3 py-1.5 text-[16px] sm:text-[12px] font-mono-tabular"
                 />
                 <ActionButton
@@ -1768,7 +1782,7 @@ export const EcosystemHarnessesHubView: React.FC = () => {
                   onClick={() =>
                     void copyBlindly(
                       domainCfg?.cloudflare_tunnel_setup_cmd ||
-                        `CF_TUNNEL_TOKEN='<PASTE_CF_TUNNEL_TOKEN>' ./deploy/setup-cloudflare-tunnel.sh --domain ${domainInput.trim() || "https://fg.listingworker.com"} --port 8787 --lockdown-public-port`,
+                        `CF_TUNNEL_TOKEN='<PASTE_CF_TUNNEL_TOKEN>' ./deploy/setup-cloudflare-tunnel.sh --domain ${domainInput.trim() || "https://fg.example.com"} --port 8787 --lockdown-public-port`,
                       "✓ 已复制 Ubuntu/macOS Cloudflare Tunnel 一键部署与收口公网 8787 命令",
                       "Cloudflare Tunnel 部署命令"
                     )
@@ -1781,7 +1795,7 @@ export const EcosystemHarnessesHubView: React.FC = () => {
                   type="button"
                   onClick={() =>
                     void copyBlindly(
-                      `"$HOME/.local/bin/fg-ctl" migrate ${domainInput.trim() || "https://fg.listingworker.com"}`,
+                      `"$HOME/.local/bin/fg-ctl" migrate ${domainInput.trim() || "https://fg.example.com"}`,
                       "✓ 已复制存量员工电脑 IP -> HTTPS 域名原子迁移命令 (验签+全备份+实测回读+失败自动回滚)",
                       "客户端域名迁移命令"
                     )
@@ -1924,7 +1938,7 @@ export const EcosystemHarnessesHubView: React.FC = () => {
                     e.target.value as "fg_bridge_subkey" | "entra_dynamic_helper" | "key_vault_rotated"
                   )
                 }
-                className="rounded-full border border-black/10 bg-[#F5F5F7] px-3 py-1.5 text-[16px] sm:text-[11.5px]"
+                className="rounded-full border border-black/10 bg-[#F5F5F7] px-3 py-1.5 text-[16px] sm:text-[12px]"
               >
                 <option value="fg_bridge_subkey">安全模式：受控网关免密子密钥 (推荐 · 支持轮换)</option>
                 <option value="entra_dynamic_helper">安全模式：Entra RBAC 动态 apiKeyHelper 脚本</option>
@@ -2000,14 +2014,14 @@ export const EcosystemHarnessesHubView: React.FC = () => {
                         }
                         className="h-4 w-4 accent-[#0071E3]"
                       />
-                      <span className="text-[13.5px] font-semibold text-[#1D1D1F]">{h.name}</span>
+                      <span className="text-[14px] font-semibold text-[#1D1D1F]">{h.name}</span>
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
-                      <span className="rounded-full bg-black/[0.05] px-2 py-0.5 text-[10px] font-mono-tabular text-[#515154]">
+                      <span className="rounded-full bg-black/[0.05] px-2 py-0.5 text-[11px] font-mono-tabular text-[#515154]">
                         {isGui ? "GUI/IDE" : "CLI"}
                       </span>
                       <span
-                        className={`whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                        className={`whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-semibold ${
                           h.installed_on_host
                             ? "bg-emerald-500/12 text-emerald-800"
                             : "bg-[#F5F5F7] text-[#515154]"
@@ -2018,7 +2032,7 @@ export const EcosystemHarnessesHubView: React.FC = () => {
                     </div>
                   </div>
                   <div className="text-[11px] text-[#515154]">{h.protocol}</div>
-                  <div className="flex items-center justify-between text-[10.5px] font-mono-tabular text-[#86868B]">
+                  <div className="flex items-center justify-between text-[11px] font-mono-tabular text-[#86868B]">
                     <span>~/{h.config_rel_path}</span>
                     {h.sandbox_synced && <span className="text-[#0071E3] font-sans font-medium">已生成受控配置</span>}
                   </div>
@@ -2028,7 +2042,7 @@ export const EcosystemHarnessesHubView: React.FC = () => {
           </div>
 
           {installScriptPreview && (
-            <div className="rounded-2xl bg-[#1D1D1F] p-4 text-white space-y-2 text-[11.5px]">
+            <div className="rounded-2xl bg-[#1D1D1F] p-4 text-white space-y-2 text-[12px]">
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-emerald-400">
                   零 Root 用户态安装脚本预览（自动检测 ~/.local，彻底杜绝 /usr/lib/node_modules EACCES）
@@ -2058,7 +2072,7 @@ export const EcosystemHarnessesHubView: React.FC = () => {
 
           {syncReceipts.length > 0 && (
             <div className="apple-card p-4 space-y-3">
-              <div className="flex items-center justify-between text-[12.5px] font-semibold text-[#1D1D1F]">
+              <div className="flex items-center justify-between text-[13px] font-semibold text-[#1D1D1F]">
                 <span>无损增量配置预演与加密保险箱回执（零明文密钥）</span>
                 <button
                   type="button"
@@ -2075,7 +2089,7 @@ export const EcosystemHarnessesHubView: React.FC = () => {
                       <span>{sr.harness_name}</span>
                       <span className="font-mono-tabular text-white/70">{sr.target_home_path}</span>
                     </div>
-                    <pre className="max-h-40 overflow-auto text-[10.5px] font-mono-tabular text-white/90">
+                    <pre className="max-h-40 overflow-auto text-[11px] font-mono-tabular text-white/90">
                       {sr.config_preview_masked}
                     </pre>
                   </div>
@@ -2089,7 +2103,7 @@ export const EcosystemHarnessesHubView: React.FC = () => {
           {/* HITL Pending Burst Grant Approval Bar */}
           {(jmlData?.pending_burst_grants.length || 0) > 0 && (
             <div className="apple-card p-4 border border-amber-500/35 bg-amber-50/60 space-y-2.5">
-              <div className="text-[12.5px] font-semibold text-amber-950 flex items-center gap-1.5">
+              <div className="text-[13px] font-semibold text-amber-950 flex items-center gap-1.5">
                 <Zap className="h-4 w-4 text-amber-600" />
                 待审批员工临时提额申请 (HITL Approve · 批准后自动叠加并在到期后回落)
               </div>
@@ -2282,7 +2296,7 @@ export const EcosystemHarnessesHubView: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-              <div className="text-[11.5px] text-[#515154]">
+              <div className="text-[12px] text-[#515154]">
                 随链接预配工具：<strong className="font-mono-tabular">{selectedHarnesses.join(", ")}</strong>
                 {empExpireDays > 0 && (
                   <span className="ml-2 text-amber-700 font-medium">· 账号自动到期 TTL：{empExpireDays} 天</span>
@@ -2320,7 +2334,7 @@ export const EcosystemHarnessesHubView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setEditingMember(null)}
-                  className="text-[11.5px] text-[#515154]"
+                  className="text-[12px] text-[#515154]"
                 >
                   关闭 ×
                 </button>
@@ -2421,7 +2435,7 @@ export const EcosystemHarnessesHubView: React.FC = () => {
             <div className="apple-card p-5 border border-red-500/35 bg-red-50/40 space-y-3 text-[12px]">
               <div className="flex items-start justify-between gap-2">
                 <div className="space-y-1">
-                  <div className="text-[13.5px] font-semibold text-red-900 flex items-center gap-1.5">
+                  <div className="text-[14px] font-semibold text-red-900 flex items-center gap-1.5">
                     <ShieldAlert className="h-4 w-4 text-red-600" />
                     确认对 {confirmOffboardRow.display_name} ({confirmOffboardRow.email}) 执行「六面原子离职清退」？
                   </div>
@@ -2467,10 +2481,10 @@ export const EcosystemHarnessesHubView: React.FC = () => {
           {/* Unified Single-Source-of-Truth JML Roster Table */}
           <div className="apple-card overflow-visible">
             <div className="border-b border-black/[0.05] px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
-              <div className="text-[13.5px] font-semibold text-[#1D1D1F]">
+              <div className="text-[14px] font-semibold text-[#1D1D1F]">
                 企业成员全生命周期 JML 花名册（Joiner 入网 · Mover 调岗提额 · Leaver 六面清退）
               </div>
-              <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+              <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
                 {(
                   [
                     ["all", `全部 (${jmlData?.counts.total || 0})`],
@@ -2542,7 +2556,7 @@ export const EcosystemHarnessesHubView: React.FC = () => {
                           </td>
 
                           <td className="px-3 py-3">
-                            <span className={`inline-flex rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold ${stageBadge.cls}`}>
+                            <span className={`inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${stageBadge.cls}`}>
                               {stageBadge.txt}
                             </span>
                             <div className="mt-1 text-[11px] text-[#86868B] font-mono-tabular">
@@ -2569,7 +2583,7 @@ export const EcosystemHarnessesHubView: React.FC = () => {
                             <div className="font-semibold text-[#1D1D1F]">
                               {formatUsd(r.today_spend_usd)} / {formatUsd(r.effective_daily_budget_usd)}
                             </div>
-                            <div className="text-[10.5px] text-[#86868B]">
+                            <div className="text-[11px] text-[#86868B]">
                               {r.active_burst_usd > 0
                                 ? `含临时提额 +$${r.active_burst_usd}`
                                 : r.economy_fallback_model
@@ -2623,7 +2637,7 @@ export const EcosystemHarnessesHubView: React.FC = () => {
                                     setPreviewPrincipalId(r.principal_id);
                                     setPreviewMode("admin_me");
                                   }}
-                                  className="inline-flex items-center gap-1 rounded-full border border-black/12 bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#1D1D1F] hover:bg-[#F5F5F7]"
+                                  className="inline-flex items-center gap-1 rounded-full border border-black/12 bg-white px-2.5 py-1 text-[12px] font-medium text-[#1D1D1F] hover:bg-[#F5F5F7]"
                                 >
                                   <Eye className="h-3 w-3 text-[#0071E3]" /> 巡检 /me
                                 </button>

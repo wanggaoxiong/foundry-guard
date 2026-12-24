@@ -398,7 +398,7 @@ export const BenchmarkArenaView: React.FC<{
                     {m}
                   </span>
                   <span
-                    className={`rounded-full px-1.5 py-0.2 text-[9.5px] font-sans ${
+                    className={`rounded-full px-1.5 py-0.2 text-[11px] font-sans ${
                       active ? "bg-white/15 text-white/90" : "bg-[#0071E3]/10 text-[#0071E3]"
                     }`}
                   >
@@ -411,7 +411,7 @@ export const BenchmarkArenaView: React.FC<{
 
           {showCatalogRefs && catalogReferenceCandidates.length > 0 && (
             <div className="pt-2 border-t border-black/[0.06] space-y-1.5">
-              <div className="text-[10.5px] text-[#86868B]">
+              <div className="text-[11px] text-[#86868B]">
                 ② 平台内置新一代旗舰与本机零成本参考基准（尚未在当前订阅部署，可用于架构选型与单价沙盘横向对比）：
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
@@ -432,7 +432,7 @@ export const BenchmarkArenaView: React.FC<{
                         {active ? "✓ " : "+ "}
                         {m}
                       </span>
-                      <span className={`text-[9.5px] font-sans ${active ? "text-white/85" : "text-[#86868B]"}`}>
+                      <span className={`text-[11px] font-sans ${active ? "text-white/85" : "text-[#86868B]"}`}>
                         {m.startsWith("local:") ? "本机折算基准" : "目录参考"}
                       </span>
                     </button>
@@ -505,7 +505,7 @@ export const BenchmarkArenaView: React.FC<{
                       <div className="flex flex-wrap items-center gap-1.5">
                         {i === 0 && <Sparkles className="h-3.5 w-3.5 text-[#0071E3]" />}
                         <span>{r.model_name}</span>
-                        <span className="rounded bg-[#F5F5F7] px-1.5 py-0.5 text-[10px] font-mono-tabular text-[#515154]">
+                        <span className="rounded bg-[#F5F5F7] px-1.5 py-0.5 text-[11px] font-mono-tabular text-[#515154]">
                           {r.resource_name && r.resource_name !== "catalog-reference" && r.resource_name !== "local-machine"
                             ? `${r.resource_name} (${r.region})`
                             : r.region === "local-device"
@@ -587,7 +587,7 @@ export const BenchmarkArenaView: React.FC<{
             </div>
           </div>
 
-          <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[11.5px]">
+          <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[12px]">
             <button
               type="button"
               onClick={() => setSimModality("text")}
@@ -630,12 +630,12 @@ export const BenchmarkArenaView: React.FC<{
               >
                 <div className="flex items-start justify-between gap-1.5">
                   <span className="text-[12px] font-semibold text-[#1D1D1F] leading-snug">{sp.label}</span>
-                  <span className="shrink-0 whitespace-nowrap rounded-full bg-[#F5F5F7] px-2 py-0.5 text-[10px] font-mono-tabular text-[#515154]">
+                  <span className="shrink-0 whitespace-nowrap rounded-full bg-[#F5F5F7] px-2 py-0.5 text-[11px] font-mono-tabular text-[#515154]">
                     {pct}% 缓存
                   </span>
                 </div>
-                <div className="mt-1 text-[10.5px] text-[#86868B] line-clamp-2">{sp.subtitle}</div>
-                <div className="mt-1.5 text-[10px] font-mono-tabular text-[#515154] whitespace-nowrap truncate">
+                <div className="mt-1 text-[11px] text-[#86868B] line-clamp-2">{sp.subtitle}</div>
+                <div className="mt-1.5 text-[11px] font-mono-tabular text-[#515154] whitespace-nowrap truncate">
                   {isVoice
                     ? `${(sp.daily_voice_sessions ?? 800).toLocaleString()} 通/日 · 均 ${sp.avg_session_minutes ?? 3.5} 分钟`
                     : `${sp.daily_requests.toLocaleString()} 次/日 · 入 ${(sp.avg_input_tokens / 1000).toFixed(1).replace(/\.0$/, "")}K / 出 ${sp.avg_output_tokens}`}
@@ -804,20 +804,20 @@ export const BenchmarkArenaView: React.FC<{
                       <span>{row.model_name}</span>
                       {row.tier === "local_edge" ? (
                         row.is_deployed ? (
-                          <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] text-emerald-700">本机运行中</span>
+                          <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[11px] text-emerald-700">本机运行中</span>
                         ) : (
-                          <span className="rounded-full bg-black/[0.06] px-2 py-0.5 text-[10px] text-[#86868B]">本机未运行 · 省费对比参考</span>
+                          <span className="rounded-full bg-black/[0.06] px-2 py-0.5 text-[11px] text-[#86868B]">本机未运行 · 省费对比参考</span>
                         )
                       ) : row.tier === "cascaded_pipeline" ? (
-                        <span className="rounded-full bg-indigo-500/10 px-2 py-0.5 text-[10px] text-indigo-700">级联替代参考</span>
+                        <span className="rounded-full bg-indigo-500/10 px-2 py-0.5 text-[11px] text-indigo-700">级联替代参考</span>
                       ) : row.is_deployed ? (
-                        <span className="rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[10px] text-[#0071E3]">当前订阅已部署</span>
+                        <span className="rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[11px] text-[#0071E3]">当前订阅已部署</span>
                       ) : (
-                        <span className="rounded-full bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-800">目录参考单价</span>
+                        <span className="rounded-full bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-800">目录参考单价</span>
                       )}
                       {row.fit_badge && (
                         <span
-                          className={`rounded-full px-2 py-0.5 text-[10px] ${
+                          className={`rounded-full px-2 py-0.5 text-[11px] ${
                             row.is_long_context ? "bg-amber-500/15 text-amber-900 font-semibold" : "bg-[#F5F5F7] text-[#515154]"
                           }`}
                         >

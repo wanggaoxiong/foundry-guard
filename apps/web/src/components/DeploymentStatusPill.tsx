@@ -94,7 +94,23 @@ interface ApplianceKitMeta {
   public_origin: string;
 }
 
-export const DeploymentStatusPill: React.FC = () => {
+/**
+ * `variant="topbar"` (default): the pill is rendered ONLY when the deployment state needs attention
+ * (update available / in progress, rolled back, needs restart, failed landing checks, quarantined images).
+ * `variant="about"`: always-visible, subtle version line (used in Settings → about) that opens the same dialog.
+ */
+export function isDeploymentStatusAbnormal(status: DeploymentStatusPayload | null): boolean {
+  if (!status) return false;
+  const st = status.sync_state;
+  if (st === "behind_upstream" || st === "update_in_progress" || st === "rolled_back_quarantined" || st === "needs_restart_or_build") {
+    return true;
+  }
+  if (status.local_landed && status.local_landed.all_passed === false) return true;
+  if ((status.guardian?.quarantined_count || 0) > 0) return true;
+  return false;
+}
+
+export const DeploymentStatusPill: React.FC<{ variant?: "topbar" | "about" }> = ({ variant = "topbar" }) => {
   const [status, setStatus] = useState<DeploymentStatusPayload | null>(null);
   const [kitMeta, setKitMeta] = useState<ApplianceKitMeta | null>(null);
   const [open, setOpen] = useState(false);
@@ -140,7 +156,7 @@ export const DeploymentStatusPill: React.FC = () => {
     }
   }, [loadStatus, open, status?.guardian.pending_command, status?.sync_state]);
 
-  const ver = status?.local_build.version || "6.5.0";
+  const ver = status?.local_build.version || "6.6.0";
   const st = status?.sync_state || "local_verified_offline";
   const canDistribute = status?.can_distribute_kit !== false;
   const updatePolicy = status?.guardian.update_policy === "pinned" ? "pinned" : "auto";
@@ -211,23 +227,44 @@ export const DeploymentStatusPill: React.FC = () => {
                 dotCls: "bg-amber-500",
                 suffixTxt: st === "rolled_back_quarantined" ? "回滚保护" : "待重启",
               }
+            : status && status.local_landed && status.local_landed.all_passed === false
+            ? {
+                cls: "bg-amber-500/15 text-amber-900 hover:bg-amber-500/25",
+                dotCls: "bg-amber-500",
+                suffixTxt: `核验未通过 ${status.local_landed.passed_count}/${status.local_landed.total_count}`,
+              }
             : {
                 cls: "bg-[#F5F5F7] text-[#515154] hover:text-[#1D1D1F]",
                 dotCls: "bg-emerald-500",
                 suffixTxt: "已落地",
               };
 
+  const showTrigger = variant === "about" || isDeploymentStatusAbnormal(status);
+  const openDialog = () => {
+    setNotice(null);
+    setPendingSyncCopy(null);
+    setOpen(true);
+    void loadStatus(true);
+    void loadKitMeta();
+  };
+
   return (
     <>
+      {variant === "about" ? (
+        <button
+          type="button"
+          onClick={openDialog}
+          title={status?.headline || "查看版本、本地落地核验与客户部署包"}
+          className="inline-flex items-center gap-1.5 text-[11px] text-[#86868B] hover:text-[#1D1D1F] tabular-nums"
+        >
+          <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${pillMeta.dotCls}`} />
+          Foundry Guard v{ver}
+          {status?.local_build.short_sha ? ` · ${status.local_build.short_sha}` : ""} · {pillMeta.suffixTxt}
+        </button>
+      ) : showTrigger ? (
       <button
         type="button"
-        onClick={() => {
-          setNotice(null);
-          setPendingSyncCopy(null);
-          setOpen(true);
-          void loadStatus(true);
-          void loadKitMeta();
-        }}
+        onClick={openDialog}
         title={status?.headline || "查看 CI/CD 自动热更、本地落地核验与客户部署包"}
         className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium font-mono-tabular whitespace-nowrap transition ${pillMeta.cls}`}
       >
@@ -241,6 +278,7 @@ export const DeploymentStatusPill: React.FC = () => {
           <span className="hidden sm:inline"> · {pillMeta.suffixTxt}</span>
         </span>
       </button>
+      ) : null}
 
       {open && (
         <div
@@ -262,7 +300,7 @@ export const DeploymentStatusPill: React.FC = () => {
                     {canDistribute ? "版本核验与客户私有化交付中心" : "系统版本自维护与落地核验"}
                   </h2>
                 </div>
-                <p className="mt-0.5 text-[11.5px] text-[#515154]">
+                <p className="mt-0.5 text-[12px] text-[#515154]">
                   {modalTab === "customer_kit"
                     ? "零源码暴露 · 100% 物理剥离母机数据 · 支持客户 Azure 托管身份免密与自主热更回滚"
                     : status?.headline || "正在核对 GitHub 远端分支与本机四项落地状态..."}
@@ -310,7 +348,7 @@ export const DeploymentStatusPill: React.FC = () => {
             )}
 
             {notice && (
-              <div className="rounded-2xl bg-emerald-500/10 px-3.5 py-2 text-[11.5px] font-medium text-emerald-900 flex flex-wrap items-center justify-between gap-2">
+              <div className="rounded-2xl bg-emerald-500/10 px-3.5 py-2 text-[12px] font-medium text-emerald-900 flex flex-wrap items-center justify-between gap-2">
                 <span>{notice}</span>
                 {pendingSyncCopy && (
                   <button
@@ -333,7 +371,7 @@ export const DeploymentStatusPill: React.FC = () => {
                 {/* Step 0: Customer Default Update Governance Mode */}
                 <div className="rounded-2xl bg-[#F5F5F7] p-3 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11.5px] font-semibold text-[#1D1D1F]">客户侧默认升级策略</span>
+                    <span className="text-[12px] font-semibold text-[#1D1D1F]">客户侧默认升级策略</span>
                     <div className="inline-flex rounded-xl bg-white p-0.5 text-[11px]">
                       <button
                         type="button"
@@ -366,7 +404,7 @@ export const DeploymentStatusPill: React.FC = () => {
                 <div className="rounded-2xl border border-black/[0.06] bg-white p-3.5 space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <div className="font-semibold text-[#1D1D1F]">1 · 交付净室引导包（零源码 · 零母机数据）</div>
-                    <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 whitespace-nowrap">
+                    <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 whitespace-nowrap">
                       ~15KB · SHA-256 校验
                     </span>
                   </div>
@@ -409,7 +447,7 @@ export const DeploymentStatusPill: React.FC = () => {
                     />
                   </div>
                   {maskedLeaseCmd && (
-                    <div className="rounded-xl bg-[#F5F5F7] px-3 py-1.5 font-mono-tabular text-[10.5px] text-[#515154] break-all">
+                    <div className="rounded-xl bg-[#F5F5F7] px-3 py-1.5 font-mono-tabular text-[11px] text-[#515154] break-all">
                       {maskedLeaseCmd}
                     </div>
                   )}
@@ -445,7 +483,7 @@ export const DeploymentStatusPill: React.FC = () => {
                     客户部署在 Azure Ubuntu VM 时，云管理员在 Azure Cloud Shell 执行此脚本即可开启托管身份并授予三项只读/推理最小权限（全程零 API Key 落地；非 Azure 主机登录后选 Entra SP 即可）。
                   </p>
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <code className="rounded-lg bg-[#F5F5F7] px-2.5 py-1 text-[10.5px] font-mono-tabular text-[#515154] truncate max-w-full">
+                    <code className="rounded-lg bg-[#F5F5F7] px-2.5 py-1 text-[11px] font-mono-tabular text-[#515154] truncate max-w-full">
                       ./azure-rbac-bootstrap.sh --subscription &lt;SUB_ID&gt; --vm-rg &lt;RG&gt; --vm-name &lt;VM&gt;
                     </code>
                     <button
@@ -471,11 +509,11 @@ export const DeploymentStatusPill: React.FC = () => {
                 {/* 3-Stage Pipeline Summary */}
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 rounded-2xl bg-[#F5F5F7] p-2.5 font-mono-tabular">
                   <div className="rounded-xl bg-white px-3 py-2">
-                    <div className="font-sans text-[10.5px] text-[#86868B]">1 · GitHub 远端 main</div>
+                    <div className="font-sans text-[11px] text-[#86868B]">1 · GitHub 远端 main</div>
                     <div className="mt-0.5 font-semibold text-[#1D1D1F]">
                       {status?.upstream.reachable ? status.upstream.latest_short_sha || "已连接" : "离线本地核验"}
                     </div>
-                    <div className="mt-0.5 font-sans text-[10.5px] text-[#515154] truncate">
+                    <div className="mt-0.5 font-sans text-[11px] text-[#515154] truncate">
                       {status?.upstream.reachable
                         ? `CI: ${status.upstream.ci_conclusion || status.upstream.ci_status}`
                         : "不影响本机治理运行"}
@@ -483,7 +521,7 @@ export const DeploymentStatusPill: React.FC = () => {
                   </div>
 
                   <div className="rounded-xl bg-white px-3 py-2">
-                    <div className="font-sans text-[10.5px] text-[#86868B]">2 · Watchtower + 侧车</div>
+                    <div className="font-sans text-[11px] text-[#86868B]">2 · Watchtower + 侧车</div>
                     <div className="mt-0.5 font-semibold text-[#1D1D1F]">
                       {status?.guardian.online
                         ? updatePolicy === "pinned"
@@ -491,7 +529,7 @@ export const DeploymentStatusPill: React.FC = () => {
                           : "自动热更守护"
                         : "宿主机模式"}
                     </div>
-                    <div className="mt-0.5 font-sans text-[10.5px] text-[#515154] truncate">
+                    <div className="mt-0.5 font-sans text-[11px] text-[#515154] truncate">
                       {status?.guardian.online
                         ? "白名单隔离 · 禁碰下游网关"
                         : "可一键切至容器热更"}
@@ -499,7 +537,7 @@ export const DeploymentStatusPill: React.FC = () => {
                   </div>
 
                   <div className="rounded-xl bg-white px-3 py-2">
-                    <div className="font-sans text-[10.5px] text-[#86868B]">3 · 本机闭环落地</div>
+                    <div className="font-sans text-[11px] text-[#86868B]">3 · 本机闭环落地</div>
                     <div
                       className={`mt-0.5 font-semibold ${
                         status?.local_landed.all_passed ? "text-emerald-700" : "text-amber-700"
@@ -507,7 +545,7 @@ export const DeploymentStatusPill: React.FC = () => {
                     >
                       {status ? `${status.local_landed.passed_count}/${status.local_landed.total_count} 项已落地` : "--"}
                     </div>
-                    <div className="mt-0.5 text-[10.5px] text-[#515154] truncate">
+                    <div className="mt-0.5 text-[11px] text-[#515154] truncate">
                       v{ver} {status?.local_build.short_sha ? `(${status.local_build.short_sha})` : ""}
                     </div>
                   </div>
@@ -515,7 +553,7 @@ export const DeploymentStatusPill: React.FC = () => {
 
                 {/* Self-Maintenance Update Mode Switcher when Guardian is active */}
                 {status?.guardian.online && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[#F5F5F7] px-3.5 py-2 text-[11.5px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[#F5F5F7] px-3.5 py-2 text-[12px]">
                     <span className="text-[#515154]">
                       升级策略：
                       <strong className="text-[#1D1D1F]">
@@ -599,7 +637,7 @@ export const DeploymentStatusPill: React.FC = () => {
                             "开启容器热更命令"
                           );
                         }}
-                        className="inline-flex items-center gap-1.5 rounded-full border border-black/12 bg-white px-3 py-1.5 text-[11.5px] font-medium text-[#1D1D1F] hover:bg-[#F5F5F7]"
+                        className="inline-flex items-center gap-1.5 rounded-full border border-black/12 bg-white px-3 py-1.5 text-[12px] font-medium text-[#1D1D1F] hover:bg-[#F5F5F7]"
                       >
                         <Copy className="h-3 w-3 text-[#0071E3]" /> 复制开启容器热更
                       </button>

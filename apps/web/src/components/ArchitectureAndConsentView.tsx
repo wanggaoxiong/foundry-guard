@@ -224,7 +224,7 @@ export const ArchitectureAndConsentView: React.FC = () => {
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] font-mono-tabular uppercase tracking-wider text-[#86868B]">{c.layer}</span>
+                    <span className="text-[11px] font-mono-tabular uppercase tracking-wider text-[#86868B]">{c.layer}</span>
                     {statusBadge(c.status)}
                   </div>
                   <div className="text-[13px] font-semibold text-[#1D1D1F]">{c.name}</div>
@@ -279,7 +279,7 @@ export const ArchitectureAndConsentView: React.FC = () => {
                 {copiedCli ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />} 复制脚本
               </button>
             </div>
-            <pre className="rounded-xl bg-[#1D1D1F] p-3 text-[10px] text-white/90 font-mono-tabular overflow-x-auto max-h-36">
+            <pre className="rounded-xl bg-[#1D1D1F] p-3 text-[11px] text-white/90 font-mono-tabular overflow-x-auto max-h-36">
               {cliScript}
             </pre>
           </div>

@@ -168,24 +168,24 @@ export const LiveLedgerView: React.FC<{
                       </td>
                       <td className="px-4 py-3 font-mono-tabular">
                         <span className="font-medium text-[#1D1D1F]">{b.resource_name}</span>
-                        <span className="ml-1.5 rounded bg-[#F5F5F7] px-1.5 py-0.5 text-[10px] text-[#515154]">{b.region}</span>
+                        <span className="ml-1.5 rounded bg-[#F5F5F7] px-1.5 py-0.5 text-[11px] text-[#515154]">{b.region}</span>
                       </td>
                       <td className="px-4 py-3">
                         <div className="font-semibold text-[#1D1D1F]">{b.deployment_name}</div>
-                        <div className="text-[10px] text-[#86868B] font-mono-tabular">{b.model_name}</div>
+                        <div className="text-[11px] text-[#86868B] font-mono-tabular">{b.model_name}</div>
                       </td>
                       <td className="px-4 py-3 text-right font-mono-tabular font-semibold">{b.requests_count}</td>
                       <td className="px-4 py-3 text-right font-mono-tabular">
                         <div>{formatNumber(b.uncached_input_tokens)}</div>
-                        <div className="text-[10px] text-[#86868B]">{formatUsd(b.input_cost_usd)} @ ${b.input_rate_per_1m}/M</div>
+                        <div className="text-[11px] text-[#86868B]">{formatUsd(b.input_cost_usd)} @ ${b.input_rate_per_1m}/M</div>
                       </td>
                       <td className="px-4 py-3 text-right font-mono-tabular">
                         <div className="text-indigo-600">{formatNumber(b.cache_read_tokens)}</div>
-                        <div className="text-[10px] text-[#86868B]">{formatUsd(b.cache_read_cost_usd)} @ ${b.cache_read_rate_per_1m}/M</div>
+                        <div className="text-[11px] text-[#86868B]">{formatUsd(b.cache_read_cost_usd)} @ ${b.cache_read_rate_per_1m}/M</div>
                       </td>
                       <td className="px-4 py-3 text-right font-mono-tabular">
                         <div className="text-[#0071E3]">{formatNumber(b.output_tokens)}</div>
-                        <div className="text-[10px] text-[#86868B]">{formatUsd(b.output_cost_usd)} @ ${b.output_rate_per_1m}/M</div>
+                        <div className="text-[11px] text-[#86868B]">{formatUsd(b.output_cost_usd)} @ ${b.output_rate_per_1m}/M</div>
                       </td>
                       <td className="px-4 py-3 text-right font-mono-tabular font-semibold text-[#1D1D1F]">
                         {formatUsd(b.cost_usd)}
@@ -257,7 +257,7 @@ export const LiveLedgerView: React.FC<{
                   <td className="px-4 py-3 font-mono-tabular">
                     <div className="font-semibold text-[#1D1D1F]">{formatUsd(item.cost_usd)}</div>
                     {item.cache_savings_usd > 0 && (
-                      <div className="text-[10px] text-emerald-600">省 {formatUsd(item.cache_savings_usd)}</div>
+                      <div className="text-[11px] text-emerald-600">省 {formatUsd(item.cache_savings_usd)}</div>
                     )}
                   </td>
                   <td className="px-4 py-3 text-right font-mono-tabular">
@@ -664,7 +664,7 @@ wire_api = "${wireApi}"`;
       />
 
       {savedMsg && (
-        <div className="apple-card px-4 py-2.5 text-[12.5px] text-emerald-800 bg-emerald-50/70 border-emerald-500/20 flex items-center justify-between">
+        <div className="apple-card px-4 py-2.5 text-[13px] text-emerald-800 bg-emerald-50/70 border-emerald-500/20 flex items-center justify-between">
           <span>✓ {savedMsg}</span>
           <button type="button" onClick={() => setSavedMsg(null)} className="text-[11px] text-emerald-900 hover:underline">
             关闭
@@ -891,7 +891,7 @@ wire_api = "${wireApi}"`;
                   <div className="text-[12px] font-semibold text-[#1D1D1F]">
                     企业邮件发信服务器配置 (SMTP / Office 365 / SendGrid)
                   </div>
-                  <div className="text-[10.5px] text-[#86868B]">
+                  <div className="text-[11px] text-[#86868B]">
                     密码使用 AES-GCM 派生的 EnvelopeCipher 信封加密落盘，未配置时邮件告警仅写入下方本地审计流水
                   </div>
                 </div>
@@ -907,7 +907,7 @@ wire_api = "${wireApi}"`;
               {showSmtpPanel && (
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 pt-1 text-[12px]">
                   <div>
-                    <label className="block text-[10.5px] text-[#86868B] mb-1">SMTP 服务器主机 (Host)</label>
+                    <label className="block text-[11px] text-[#86868B] mb-1">SMTP 服务器主机 (Host)</label>
                     <input
                       placeholder="smtp.office365.com"
                       value={smtpHost}
@@ -917,7 +917,7 @@ wire_api = "${wireApi}"`;
                   </div>
                   <div className="grid grid-cols-2 gap-2">
                     <div>
-                      <label className="block text-[10.5px] text-[#86868B] mb-1">端口 (Port)</label>
+                      <label className="block text-[11px] text-[#86868B] mb-1">端口 (Port)</label>
                       <input
                         type="number"
                         value={smtpPort}
@@ -937,7 +937,7 @@ wire_api = "${wireApi}"`;
                     </div>
                   </div>
                   <div>
-                    <label className="block text-[10.5px] text-[#86868B] mb-1">SMTP 登录账号 (Username)</label>
+                    <label className="block text-[11px] text-[#86868B] mb-1">SMTP 登录账号 (Username)</label>
                     <input
                       placeholder="secops-bot@contoso.com"
                       value={smtpUser}
@@ -946,7 +946,7 @@ wire_api = "${wireApi}"`;
                     />
                   </div>
                   <div>
-                    <label className="block text-[10.5px] text-[#86868B] mb-1">发件人显示邮箱 (From)</label>
+                    <label className="block text-[11px] text-[#86868B] mb-1">发件人显示邮箱 (From)</label>
                     <input
                       placeholder="foundry-guard@contoso.com"
                       value={smtpFrom}
@@ -955,7 +955,7 @@ wire_api = "${wireApi}"`;
                     />
                   </div>
                   <div className="sm:col-span-2">
-                    <label className="block text-[10.5px] text-[#86868B] mb-1">SMTP 应用专用密码 / API Key（信封加密保存）</label>
+                    <label className="block text-[11px] text-[#86868B] mb-1">SMTP 应用专用密码 / API Key（信封加密保存）</label>
                     <MaskedSecretInput
                       value={smtpPassword}
                       onChange={setSmtpPassword}
@@ -1001,11 +1001,11 @@ wire_api = "${wireApi}"`;
               <div key={r.id} className="rounded-xl border border-black/[0.05] bg-[#F5F5F7]/50 px-3.5 py-2.5 flex items-center justify-between text-[12px]">
                 <div className="min-w-0 pr-2">
                   <div className="font-medium text-[#1D1D1F] truncate">{r.name}</div>
-                  <div className="text-[10.5px] text-[#86868B] font-mono-tabular">
+                  <div className="text-[11px] text-[#86868B] font-mono-tabular">
                     阈值 {r.threshold} / {r.window_minutes}m · {r.auto_freeze ? "自动冻结" : "仅告警"}
                   </div>
                 </div>
-                <span className="shrink-0 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700">
+                <span className="shrink-0 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
                   启用中
                 </span>
               </div>
@@ -1028,7 +1028,7 @@ wire_api = "${wireApi}"`;
               />
             </h3>
 
-            <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[11.5px]">
+            <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[12px]">
               <button
                 type="button"
                 onClick={() => {
@@ -1137,7 +1137,7 @@ wire_api = "${wireApi}"`;
             </div>
           </div>
         ) : pagedAlerts.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-black/10 bg-[#F5F5F7]/50 py-8 text-center text-[12.5px] text-[#86868B]">
+          <div className="rounded-2xl border border-dashed border-black/10 bg-[#F5F5F7]/50 py-8 text-center text-[13px] text-[#86868B]">
             {alertTab === "active"
               ? "✓ 当前待处置告警已清零（Inbox Zero）。历史已处理记录可在「已归档」页签随时查阅。"
               : "暂无已归档的历史告警记录。"}
@@ -1157,7 +1157,7 @@ wire_api = "${wireApi}"`;
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                        className={`rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase ${
                           ev.severity === "critical" ? "bg-red-600 text-white" : "bg-amber-500/20 text-amber-800"
                         }`}
                       >
@@ -1165,7 +1165,7 @@ wire_api = "${wireApi}"`;
                       </span>
                       <span className="text-[13px] font-semibold text-[#1D1D1F]">{ev.title}</span>
                       <span
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                        className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
                           delivState === "delivered"
                             ? "bg-emerald-500/12 text-emerald-700"
                             : delivState === "error"
@@ -1177,7 +1177,7 @@ wire_api = "${wireApi}"`;
                         {delivState === "delivered" ? `✓ ${delivText}` : delivText}
                       </span>
                     </div>
-                    <div className="mt-1 text-[11.5px] text-[#515154]">{ev.detail}</div>
+                    <div className="mt-1 text-[12px] text-[#515154]">{ev.detail}</div>
                   </div>
 
                   <div className="flex items-center gap-3 font-mono-tabular text-[11px] text-[#86868B] shrink-0">
@@ -1197,7 +1197,7 @@ wire_api = "${wireApi}"`;
                       <button
                         type="button"
                         onClick={() => void handleUndoArchive(ev.id)}
-                        className="rounded-full border border-black/12 bg-white px-2.5 py-1 text-[10.5px] font-sans font-medium text-[#515154] hover:text-[#1D1D1F]"
+                        className="rounded-full border border-black/12 bg-white px-2.5 py-1 text-[11px] font-sans font-medium text-[#515154] hover:text-[#1D1D1F]"
                       >
                         移回待处置
                       </button>

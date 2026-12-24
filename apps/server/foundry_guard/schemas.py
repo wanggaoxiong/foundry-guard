@@ -14,7 +14,9 @@ AzureAuthMethod = Literal["az_cli", "managed_identity", "service_principal", "be
 class AuthLoginRequest(BaseModel):
     email: str = "admin@contoso.com"
     passcode: str = ""
-    role: Literal["admin", "member"] = "admin"
+    # Deprecated / ignored: the server decides the role from which passcode matched
+    # (FG_ADMIN_PASSCODE -> admin, FG_MEMBER_PASSCODE -> member). Kept optional for backward compatibility.
+    role: str | None = None
 
 
 class ConnectionSettingsUpdate(BaseModel):
@@ -361,6 +363,10 @@ class GitHubCopilotConfigUpdate(BaseModel):
     assigned_seats_override: int = Field(default=0, ge=0, le=100000)
     azure_acr_subscription_id: str = ""
     monthly_overage_cap_usd: float = Field(default=500.0, ge=0.0, le=1000000.0)
+    # GitHub AI Credits billing usage source (`/organizations/{org}/settings/billing/ai_credit/usage` or the
+    # `/enterprises/{ent}/...` variant). Empty -> falls back to `org_or_enterprise` + `scope_type`.
+    billing_org: str = Field(default="", max_length=100)
+    billing_enterprise: str = Field(default="", max_length=100)
 
 
 class AlertRetentionPolicyUpdate(BaseModel):
@@ -396,7 +402,7 @@ class OnboardingLinkCreateRequest(BaseModel):
     expires_days: int | None = Field(default=None, ge=0, le=3650)
     recommended_harnesses: list[str] = Field(default_factory=lambda: ["codex-cli", "claude-code", "opencode"])
     ttl_hours: int = Field(default=72, ge=1, le=720)
-    max_uses: int = Field(default=3, ge=1, le=20)
+    max_uses: int = Field(default=1, ge=1, le=20)
     public_base_url: str = ""
 
 
@@ -421,6 +427,10 @@ class OnboardingAckRequest(BaseModel):
     os_family: str = Field(default="linux", max_length=40)
     installed_harnesses: list[str] = Field(default_factory=list)
     config_revision: int = Field(default=1, ge=1, le=100000)
+
+
+class GatewayRootPasswordReconcileRequest(BaseModel):
+    force: bool = False
 
 
 class MeLoginRequest(BaseModel):
@@ -490,7 +500,7 @@ class SentinelCountermeasureRequest(BaseModel):
 
 class SentinelPolicyUpdateRequest(BaseModel):
     daily_ai_budget_usd: float = Field(default=0.50, ge=0.05, le=100.0)
-    auto_tarpit_on_canary: bool = True
+    auto_tarpit_on_canary: bool = False
     tarpit_chunk_delay_ms: int = Field(default=180, ge=10, le=2000)
 
 

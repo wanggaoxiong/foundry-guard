@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -41,7 +42,207 @@ PLAN_SEAT_PRICE_USD = {
     "enterprise": 39.0,
 }
 
+# Legacy premium-request (PRU) overage rate — only meaningful for legacy annual plans that have not moved to AI Credits.
 OVERAGE_PRU_RATE_USD = 0.04
+
+# GitHub AI Credits (token-based billing, effective 2026-06-01): 1 credit = $0.01; Business ($19) / Enterprise ($39)
+# seats include equal-value credits pooled org-wide; overage is billed at per-model token rates.
+AI_CREDIT_USD = 0.01
+GITHUB_BILLING_API_VERSION = "2026-03-10"
+BOUNDARY_EXPLANATION = (
+    "Copilot 专账仅核算 GitHub Copilot 席位费 ($19/$39，含等值 AI Credits 共享池) 与超出共享池后按模型 token 价目产生的费用，"
+    "不包含 Azure Foundry 模型 API 推理账单。席位额度快照来自非官方 copilot_internal 接口，仅供参考。"
+)
+LEGACY_PLAN_NOTE = "旧版年付合同仍可能按高级请求 (PRU) 计费；2026-06-01 起新计费按 AI Credits（1 credit = $0.01，按模型 token 价目）结算。"
+
+logger = logging.getLogger("foundry_guard.github_copilot")
+
+_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,99}$")
+
+
+def _norm_key(k: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(k).lower())
+
+
+def _pick_num(d: dict[str, Any], *aliases: str) -> float:
+    for a in aliases:
+        if a in d and d[a] is not None:
+            try:
+                return float(d[a])
+            except (TypeError, ValueError):
+                continue
+    return 0.0
+
+
+def parse_ai_credit_usage(payload: Any) -> dict[str, Any]:
+    """
+    Defensive parser for GitHub billing `.../settings/billing/ai_credit/usage` responses.
+    The exact JSON shape is NOT verified against live GitHub yet, so we accept: a top-level list, or a dict with
+    `usageItems` / `usage_items` / `items`; item fields in camelCase or snake_case (product, sku, model, unitType,
+    pricePerUnit, grossQuantity, grossAmount, discountAmount, netQuantity, netAmount, tokenInput, tokenOutput,
+    tokenCacheRead, tokenCacheWrite). Returns {"ok", "items", "reason"}; never raises.
+    """
+    raw_items: Any = None
+    if isinstance(payload, list):
+        raw_items = payload
+    elif isinstance(payload, dict):
+        for key in ("usageItems", "usage_items", "items"):
+            if isinstance(payload.get(key), list):
+                raw_items = payload[key]
+                break
+    if raw_items is None:
+        logger.warning("GitHub ai_credit usage payload shape mismatch: top-level type=%s keys=%s", type(payload).__name__, list(payload.keys())[:8] if isinstance(payload, dict) else [])
+        return {"ok": False, "items": [], "reason": "GitHub 账单接口返回结构无法识别（未找到 usageItems）"}
+
+    items: list[dict[str, Any]] = []
+    skipped = 0
+    for it in raw_items:
+        if not isinstance(it, dict):
+            skipped += 1
+            continue
+        d = {_norm_key(k): v for k, v in it.items()}
+        items.append(
+            {
+                "product": str(d.get("product") or ""),
+                "sku": str(d.get("sku") or ""),
+                "model": str(d.get("model") or d.get("modelname") or ""),
+                "unit_type": str(d.get("unittype") or ""),
+                "price_per_unit": _pick_num(d, "priceperunit"),
+                "gross_quantity": _pick_num(d, "grossquantity", "quantity"),
+                "gross_amount": _pick_num(d, "grossamount"),
+                "discount_amount": _pick_num(d, "discountamount"),
+                "net_quantity": _pick_num(d, "netquantity"),
+                "net_amount": _pick_num(d, "netamount"),
+                "tokens": {
+                    "input": int(_pick_num(d, "tokeninput", "inputtokens")),
+                    "output": int(_pick_num(d, "tokenoutput", "outputtokens")),
+                    "cache_read": int(_pick_num(d, "tokencacheread", "cachereadtokens")),
+                    "cache_write": int(_pick_num(d, "tokencachewrite", "cachewritetokens")),
+                },
+            }
+        )
+    if raw_items and not items:
+        logger.warning("GitHub ai_credit usage items were not objects (%d skipped)", skipped)
+        return {"ok": False, "items": [], "reason": "GitHub 账单明细条目格式无法识别"}
+    return {"ok": True, "items": items, "reason": ""}
+
+
+def _foundry_model_key(model: str) -> str:
+    return re.sub(r"\s+", "-", (model or "").strip().lower())
+
+
+def build_dual_price_comparison(
+    parsed: dict[str, Any],
+    telemetry: Any,
+    *,
+    source: str = "github_billing_api",
+    scope: dict[str, str] | None = None,
+    period: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """
+    Same-token dual price list: per model, GitHub ACTUAL net amount vs Foundry-equivalent ESTIMATE computed with
+    `TelemetryEngine.calculate_cost` on the SAME 4D token counts. No PRU/credit conversions, no fallback numbers.
+    """
+    base: dict[str, Any] = {
+        "available": False,
+        "source": source,
+        "scope": scope or {"type": "", "slug": ""},
+        "period": period,
+        "reason": "",
+        "currency": "USD",
+        "rows": [],
+        "totals": {"github_net_usd": 0.0, "foundry_equivalent_usd": 0.0, "models_without_equivalent": 0},
+        "legacy_note": LEGACY_PLAN_NOTE,
+        "assumptions": "Foundry 等价按 GlobalStandard 标准档价目、假设单请求未超过长上下文阈值估算；GitHub 金额为账单 netAmount（已扣除席位内含额度）。",
+    }
+    if not parsed.get("ok"):
+        base["reason"] = str(parsed.get("reason") or "GitHub 账单数据不可用")
+        return base
+
+    by_model: dict[str, dict[str, Any]] = {}
+    for it in parsed.get("items") or []:
+        tk = it.get("tokens") or {}
+        tot = int(tk.get("input") or 0) + int(tk.get("output") or 0) + int(tk.get("cache_read") or 0) + int(tk.get("cache_write") or 0)
+        if tot <= 0 or not it.get("model"):
+            continue
+        key = str(it["model"])
+        cur = by_model.setdefault(
+            key,
+            {"model": key, "product": it.get("product") or "", "sku": it.get("sku") or "", "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "net": 0.0},
+        )
+        cur["input"] += int(tk.get("input") or 0)
+        cur["output"] += int(tk.get("output") or 0)
+        cur["cache_read"] += int(tk.get("cache_read") or 0)
+        cur["cache_write"] += int(tk.get("cache_write") or 0)
+        cur["net"] += float(it.get("net_amount") or 0.0)
+
+    if not by_model:
+        base["reason"] = "GitHub 账单未返回按模型的 token 明细（tokenInput/tokenOutput 为空），无法做同 token 对比"
+        return base
+
+    rows: list[dict[str, Any]] = []
+    tot_gh = 0.0
+    tot_fd = 0.0
+    no_eq = 0
+    for m in sorted(by_model.values(), key=lambda x: x["net"], reverse=True):
+        fk = _foundry_model_key(m["model"])
+        rate_src = ""
+        fd_usd: float | None = None
+        status = "no_equivalent"
+        try:
+            info = telemetry.get_model_rates_info(fk)
+            rate_src = str(info.get("rate_source") or "")
+            if rate_src and rate_src not in ("fallback_estimate", "fallback_unpriced"):
+                cost = telemetry.calculate_cost(
+                    fk,
+                    {
+                        "uncached_input_tokens": m["input"],
+                        "cache_read_tokens": m["cache_read"],
+                        "cache_write_tokens": m["cache_write"],
+                        "output_tokens": m["output"],
+                    },
+                    # calls_count>1 with tiny avg/max prompt => standard (≤ long-context cliff) rates; see `assumptions`.
+                    avg_prompt_per_call=1.0,
+                    max_prompt_per_call=1.0,
+                    calls_count=2,
+                )
+                fd_usd = round(float(cost["cost_usd"]), 4)
+                status = "ok"
+        except Exception as exc:
+            logger.warning("Foundry equivalent pricing failed for %s: %s", fk, exc.__class__.__name__)
+        if fd_usd is None:
+            no_eq += 1
+        else:
+            tot_fd += fd_usd
+        tot_gh += m["net"]
+        rows.append(
+            {
+                "model": m["model"],
+                "product": m["product"],
+                "sku": m["sku"],
+                "tokens": {
+                    "input": m["input"],
+                    "output": m["output"],
+                    "cache_read": m["cache_read"],
+                    "cache_write": m["cache_write"],
+                    "total": m["input"] + m["output"] + m["cache_read"] + m["cache_write"],
+                },
+                "github_net_usd": round(m["net"], 4),
+                "github_confidence": "actual",
+                "foundry_equivalent_usd": fd_usd,
+                "foundry_confidence": "estimate",
+                "foundry_status": status,
+                "foundry_rate_source": rate_src,
+            }
+        )
+    base.update(
+        {
+            "available": True,
+            "rows": rows,
+            "totals": {"github_net_usd": round(tot_gh, 4), "foundry_equivalent_usd": round(tot_fd, 4), "models_without_equivalent": no_eq},
+        }
+    )
+    return base
 
 
 def _normalize_copilot_plan(raw_plan: str, sku: str = "", entitlement: int = 0) -> str:
@@ -74,6 +275,7 @@ class GitHubCopilotGovernanceEngine:
         self.azure_ctl = azure_ctl
         self.session_store_path = session_store_path
         self._probe_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._billing_cache: dict[str, tuple[float, tuple[int, Any, str]]] = {}
 
     def get_config(self) -> dict[str, Any]:
         raw = dict(self.db.get_setting("github_copilot_settings") or {})
@@ -102,6 +304,7 @@ class GitHubCopilotGovernanceEngine:
             or merged.get("github_token") != prev.get("github_token")
         ):
             self._probe_cache.clear()
+        self._billing_cache.clear()
         self.db.log_business_event("github_copilot_config_updated", detail=f"{req.scope_type}:{req.org_or_enterprise or merged.get('preferred_gh_user') or 'local'}")
         return self.get_config()
 
@@ -762,7 +965,7 @@ PY
             lg_rows = bucket_rows.get(lg) or []
             note = ""
             if not lg_rows and q.get("copilot_plan") == "free" and int(q.get("credits_used") or 0) == 0 and primary_login != lg:
-                note = f"该个人 Free 席位当月无付费 AI Credit / PRU 调用（本机 Copilot 客户端当前以 {primary_login} 授权运行）。"
+                note = f"该个人 Free 席位当月无付费 AI Credits 调用（本机 Copilot 客户端当前以 {primary_login} 授权运行）。"
             per_account[lg] = self._format_usage_rows(lg_rows, cycle_label, attribution_note=note)
         return all_usage, per_account
 
@@ -772,53 +975,15 @@ PY
         local_usage: dict[str, Any],
     ) -> dict[str, Any]:
         """
-        Helps internal mega-credit holders (e.g. Microsoft 1,000,000 AI Credits) evaluate what the SAME
-        observed workload would cost an external commercial customer on Enterprise ($39/1000 PRU),
-        Business ($19/300 PRU), or self-hosted Azure Foundry API!
+        DEPRECATED (v6.5.1): the old "external commercial customer" shadow estimate relied on invented conversions
+        (credits/10 -> PRU, PRU x $0.065 -> Foundry, $0.04/PRU overage). Under GitHub AI Credits (2026-06-01) the
+        honest comparison is the same-token dual price list (`dual_price_comparison`), built from the official GitHub
+        billing usage API. This stub is kept only so existing API consumers don't break; it carries NO numbers.
         """
-        lt = local_usage.get("totals") or {}
-        pq = personal_quota or {}
-        plan_norm = str(pq.get("copilot_plan") or "enterprise")
-        credits_used = int(pq.get("credits_used") or round(float(lt.get("ai_credits") or 0)))
-        entitlement = int(pq.get("entitlement") or 0)
-        observed_pru = float(lt.get("classic_pru") or 0.0)
-        if observed_pru <= 0 and credits_used > 0:
-            observed_pru = round(credits_used / 10.0, 1) if pq.get("token_based_billing") and entitlement >= 10000 else float(credits_used)
-
-        # Free / zero-usage personal account -> $0 commercial impact, never fabricate a $39 seat charge!
-        if plan_norm == "free" and credits_used <= 0 and observed_pru <= 0:
-            return {
-                "observed_ai_credits": 0,
-                "observed_classic_pru": 0.0,
-                "internal_actual_overage_usd": 0.0,
-                "external_enterprise_1seat_usd": 0.0,
-                "external_enterprise_overage_usd": 0.0,
-                "external_business_1seat_usd": 0.0,
-                "self_hosted_foundry_cached_usd": 0.0,
-                "verdict": "当前个人 Free / Basic 账号未消耗高级请求 (PRU / AI Credit)，不纳入企业席位月费或微软云 ACR 结算。",
-            }
-
-        ent_over_pru = max(0.0, observed_pru - 1000.0)
-        ent_1seat_usd = round(39.0 + ent_over_pru * OVERAGE_PRU_RATE_USD, 2)
-        biz_over_pru = max(0.0, observed_pru - 300.0)
-        biz_1seat_usd = round(19.0 + biz_over_pru * OVERAGE_PRU_RATE_USD, 2)
-        eq_foundry_usd = round(float(lt.get("equivalent_foundry_usd") or (observed_pru * 0.065)), 2)
-        actual_internal_overage_usd = round(int(pq.get("overage_count") or 0) * OVERAGE_PRU_RATE_USD, 2)
-
-        if eq_foundry_usd > 0 and ent_1seat_usd < eq_foundry_usd * 0.75:
-            verdict = "高频交互式 Agent 编程在商业版 Copilot Enterprise ($39+PRU) 下比纯 API 按量直连更省成本；批量无人值守任务建议接自家 Azure Foundry。"
-        else:
-            verdict = "重度长上下文批处理可结合自家 Azure Foundry Prompt Cache (1折缓存读) 分流，避免单席位超额 PRU 持续冲高客户 ACR。"
-
         return {
-            "observed_ai_credits": credits_used,
-            "observed_classic_pru": round(observed_pru, 1),
-            "internal_actual_overage_usd": actual_internal_overage_usd,
-            "external_enterprise_1seat_usd": ent_1seat_usd,
-            "external_enterprise_overage_usd": round(ent_over_pru * OVERAGE_PRU_RATE_USD, 2),
-            "external_business_1seat_usd": biz_1seat_usd,
-            "self_hosted_foundry_cached_usd": eq_foundry_usd,
-            "verdict": verdict,
+            "available": False,
+            "deprecated": True,
+            "reason": "已下线：旧版 PRU 折算口径不再适用 AI Credits 计费，请查看「同 token 双价目对比」(dual_price_comparison)。",
         }
 
     def _resolve_gh_token_and_login(
@@ -946,6 +1111,81 @@ PY
         except Exception:
             pass
         return None
+
+    @staticmethod
+    def _resolve_billing_scope(cfg: dict[str, Any]) -> tuple[str, str]:
+        ent = str(cfg.get("billing_enterprise") or "").strip()
+        org = str(cfg.get("billing_org") or "").strip()
+        if ent:
+            return "enterprise", ent
+        if org:
+            return "org", org
+        slug = str(cfg.get("org_or_enterprise") or "").strip()
+        if slug:
+            return ("enterprise" if str(cfg.get("scope_type") or "org") == "enterprise" else "org"), slug
+        return "", ""
+
+    def fetch_ai_credit_usage(self, token: str, scope_type: str, slug: str, year: int, month: int) -> tuple[int, Any, str]:
+        """GET GitHub billing AI Credits usage (`X-GitHub-Api-Version: 2026-03-10`). Returns (status, payload, reason)."""
+        if not token:
+            return 0, None, "未找到可用的 GitHub 令牌（本机 gh auth login 或在配置中填写 PAT）"
+        if not _SLUG_RE.match(slug or ""):
+            return 0, None, "组织 / 企业标识格式不合法"
+        path = {"org": f"organizations/{slug}", "enterprise": f"enterprises/{slug}", "user": f"users/{slug}"}.get(scope_type)
+        if not path:
+            return 0, None, "未知的账单范围类型"
+        cache_key = f"{scope_type}:{slug}:{year}-{month}:{hashlib.sha256(token.encode('utf-8')).hexdigest()[:12]}"
+        now_m = time.monotonic()
+        cached = self._billing_cache.get(cache_key)
+        if cached and now_m - cached[0] < 600.0:
+            return cached[1]
+        url = f"https://api.github.com/{path}/settings/billing/ai_credit/usage"
+        try:
+            with httpx.Client(timeout=8.0) as http:
+                r = http.get(
+                    url,
+                    params={"year": year, "month": month},
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Accept": "application/vnd.github+json",
+                        "X-GitHub-Api-Version": GITHUB_BILLING_API_VERSION,
+                        "User-Agent": "FoundryGuard-Copilot-Billing/1.0",
+                    },
+                )
+        except Exception as exc:
+            return 0, None, f"GitHub 账单接口网络受限 ({exc.__class__.__name__})"
+        if r.status_code == 200:
+            try:
+                result: tuple[int, Any, str] = (200, r.json(), "")
+            except Exception:
+                return 200, None, "GitHub 账单接口返回非 JSON 内容"
+        elif r.status_code in (401, 403):
+            result = (r.status_code, None, f"令牌无账单读取权限 (HTTP {r.status_code})：需组织/企业 Owner 或 Billing manager 的令牌")
+        elif r.status_code == 404:
+            result = (404, None, "未找到该组织/企业的 AI Credits 账单（检查 billing_org / billing_enterprise，或该账户尚未迁移到 AI Credits 计费）")
+        else:
+            result = (r.status_code, None, f"GitHub 账单接口返回 HTTP {r.status_code}")
+        self._billing_cache[cache_key] = (now_m, result)
+        return result
+
+    def get_dual_price_comparison(self, cfg: dict[str, Any], gh_token: str) -> dict[str, Any]:
+        tel = TelemetryEngine(self.db)
+        scope_type, slug = self._resolve_billing_scope(cfg)
+        now = datetime.now(timezone.utc)
+        period = {"year": now.year, "month": now.month}
+        scope = {"type": scope_type, "slug": slug}
+        if not slug:
+            return build_dual_price_comparison(
+                {"ok": False, "reason": "未配置组织账单：请填写 billing_org 或 billing_enterprise（需账单读取权限）"},
+                tel,
+                source="none",
+                scope=scope,
+                period=None,
+            )
+        status, payload, reason = self.fetch_ai_credit_usage(gh_token, scope_type, slug, now.year, now.month)
+        if status != 200 or payload is None:
+            return build_dual_price_comparison({"ok": False, "reason": reason}, tel, scope=scope, period=period)
+        return build_dual_price_comparison(parse_ai_credit_usage(payload), tel, scope=scope, period=period)
 
     @classmethod
     def _aggregate_account_views(
@@ -1110,22 +1350,22 @@ PY
         scope_type = str(raw_cfg.get("scope_type") or "org")
         tier_guide = [
             {
-                "tier": "Free / Basic & Pro",
+                "tier": "Free / Pro",
                 "seat_price": "$0 / $10·月",
-                "included_quota": "50 ~ 300 PRU",
+                "included_quota": "个人计划额度",
                 "acr_impact": "个人账单结算，不计入企业 Azure ACR（可在上方取消勾选排除）",
             },
             {
                 "tier": "Copilot Business",
                 "seat_price": "$19 / 席·月",
-                "included_quota": "300 PRU / 月",
-                "acr_impact": "组织统一分配，席位月费 + 超额 $0.04/PRU 汇入绑定 Azure 订阅 ACR",
+                "included_quota": "含等值 $19 AI Credits（组织内共享池）",
+                "acr_impact": "超出共享池后按模型 token 价目计费（1 credit = $0.01），可汇入绑定 Azure 订阅",
             },
             {
-                "tier": "Copilot Enterprise (含 EMEU)",
+                "tier": "Copilot Enterprise",
                 "seat_price": "$39 / 席·月",
-                "included_quota": "1,000 PRU (内部池 1M Credits)",
-                "acr_impact": "企业 SSO/EMEU 席位，席位基数 + 超额 PRU 直接记入企业 Azure ACR 承诺消费",
+                "included_quota": "含等值 $39 AI Credits（企业内共享池）",
+                "acr_impact": "超出共享池后按模型 token 价目计费（1 credit = $0.01），可计入企业 Azure 承诺消费",
             },
         ]
 
@@ -1222,10 +1462,31 @@ PY
             free_empty_local = {
                 "available": False,
                 "cycle_label": demo_local["cycle_label"],
-                "attribution_note": "该个人 Free 席位当月无付费 AI Credit / PRU 调用。",
+                "attribution_note": "该个人 Free 席位当月无付费 AI Credits 调用。",
                 "totals": {"calls": 0, "uncached_input_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "total_tokens": 0, "ai_credits": 0.0, "classic_pru": 0.0, "equivalent_foundry_usd": 0.0},
                 "by_model": [],
             }
+            demo_dual = build_dual_price_comparison(
+                parse_ai_credit_usage(
+                    {
+                        "usageItems": [
+                            {"product": "copilot", "sku": "ai_credits", "model": "gpt-6.2-sol", "unitType": "credits", "pricePerUnit": 0.01,
+                             "grossAmount": 41.2, "discountAmount": 39.0, "netAmount": 2.2,
+                             "tokenInput": 960000, "tokenOutput": 112000, "tokenCacheRead": 5800000, "tokenCacheWrite": 310000},
+                            {"product": "copilot", "sku": "ai_credits", "model": "claude-opus-5", "unitType": "credits", "pricePerUnit": 0.01,
+                             "grossAmount": 18.7, "discountAmount": 0.0, "netAmount": 18.7,
+                             "tokenInput": 860000, "tokenOutput": 83000, "tokenCacheRead": 3650000, "tokenCacheWrite": 310000},
+                            {"product": "copilot", "sku": "ai_credits", "model": "gemini-3-pro", "unitType": "credits", "pricePerUnit": 0.01,
+                             "grossAmount": 3.1, "discountAmount": 0.0, "netAmount": 3.1,
+                             "tokenInput": 210000, "tokenOutput": 30000, "tokenCacheRead": 0, "tokenCacheWrite": 0},
+                        ]
+                    }
+                ),
+                TelemetryEngine(self.db),
+                source="demo_sample",
+                scope={"type": "enterprise", "slug": org_slug or "contoso-emeu"},
+                period={"year": datetime.now(timezone.utc).year, "month": datetime.now(timezone.utc).month},
+            )
             demo_views = {
                 "alice_emeu": {
                     "quota": demo_pq,
@@ -1319,7 +1580,9 @@ PY
                 "personal_seat_quota": demo_pq,
                 "local_client_usage": demo_local,
                 "commercial_shadow_eval": demo_views["alice_emeu"]["commercial_shadow_eval"],
-                "boundary_explanation": "Copilot & ACR 专账仅统计 GitHub Copilot 席位月费 ($19/$39) 与耗尽包内额度后产生的超额高级请求 ACR ($0.04/PRU)，与 Azure Foundry 模型 API 调用账单完全独立解耦。",
+                "dual_price_comparison": demo_dual,
+                "quota_data_label": "unofficial",
+                "boundary_explanation": BOUNDARY_EXPLANATION,
                 "plan_tier": plan_tier,
                 "org_or_enterprise": org_slug or "contoso-emeu",
                 "total_seats": 3,
@@ -1445,8 +1708,10 @@ PY
             "personal_seat_quota": personal_quota,
             "local_client_usage": local_usage,
             "commercial_shadow_eval": shadow_eval,
+            "dual_price_comparison": self.get_dual_price_comparison(raw_cfg, gh_tok),
+            "quota_data_label": "unofficial",
             "api_status_note": api_note,
-            "boundary_explanation": "Copilot & ACR 专账仅核算 GitHub Copilot 席位费 ($19/$39) 与耗尽包内额度后产生的超额高级请求 ACR ($0.04/PRU)，不包含 Azure Foundry 模型 API 推理账单。",
+            "boundary_explanation": BOUNDARY_EXPLANATION,
             "plan_tier": plan_tier,
             "org_or_enterprise": org_slug or (", ".join(agg_q.get("organizations") or []) if agg_q else ""),
             "total_seats": total_seats,

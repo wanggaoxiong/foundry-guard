@@ -99,6 +99,46 @@ docker compose -f deploy/docker-compose.yml up -d --build
 
 ---
 
+## 上线安全要点（v6.5.1 go-live hardening）
+
+| 主题 | 行为 |
+| --- | --- |
+| 控制台登录角色 | 角色由服务端按口令决定：`FG_ADMIN_PASSCODE` → `admin`；可选 `FG_MEMBER_PASSCODE` → `member`（只读）。客户端提交的 `role` 字段被忽略。口令比较为常量时间。 |
+| 未登录健康检查 | 开启控制台鉴权时，未带有效会话的 `GET /api/v1/health` 只返回 `status / db_integrity / version / git_sha / require_console_auth`；Azure 身份、schema 版本等仅对已登录会话返回。`/api/v1/auth/session` 不向未登录者泄露 az 账号邮箱/租户。 |
+| 入网链接 (`/join`) | `max_uses` 默认 1。兑换接口**不再返回明文子密钥**；子密钥只通过「终端运行安装命令 → 30 分钟、绑定本机的 lease」下发到 `~/.foundry-guard/credentials.env (0600)`。`/me` 的「轮换密钥」「重新生成安装命令」同样只返回新的安装命令。 |
+| Cloudflare Access（强烈推荐） | 设置 `FG_CF_ACCESS_TEAM_DOMAIN`（如 `acme.cloudflareaccess.com`）与 `FG_CF_ACCESS_AUD`（Access 应用 AUD Tag）后：`POST /api/v1/onboarding/redeem` 要求已验证的 Access JWT 邮箱与受邀邮箱一致（否则 403 `access_identity_mismatch`）；`/me/rotate-key`、`/me/regenerate-bootstrap` 要求 Access 邮箱与本人一致。JWT（`Cf-Access-Jwt-Assertion` 头或 `CF_Authorization` cookie）以 RS256 + JWKS（1 小时缓存）校验 `iss/aud/exp/nbf`；**绝不单独信任** `Cf-Access-Authenticated-User-Email`。未配置时保持旧行为。Access 应用建议只覆盖浏览器路径（`/`、`/api/v1/onboarding/redeem`、`/api/v1/me/*` 的浏览器调用）；终端脚本使用的 `/api/v1/onboarding/bootstrap.sh|lease|ack`、`/api/v1/me/client-manifest|device-heartbeat|...` 与数据面 `/v1/*`、`/anthropic/*` 需 Bypass/Service Token 策略，否则 CLI 会被 Access 登录页拦截。 |
+| 网关列表 | `GET /api/v1/gateways` 只读，不再自动取消归档；如需恢复请显式调用 `POST /api/v1/gateways/{id}/unarchive`。网关登录口令校准使用显式 `POST /api/v1/gateways/{id}/reconcile-root-password`（`{"force": true}` 强制重置）。 |
+| 公网地址 | 对外地址优先取控制台「固定网关域名」，其次环境变量 `FG_PUBLIC_ORIGIN`（如 `https://fg.example.com`），再次请求来源。 |
+| 连通性探测 | `fg-ctl verify` 发送的真实推理探测带 `X-FG-Probe: 1`，账本中标记为探测（仍是真实花费）。 |
+
+### Claude Code（Microsoft Foundry 模式）
+
+`fg-ctl sync` 会在 `~/.claude/settings.json` 中**无损合并**（保留其它用户设置）以下 `env`：
+
+```json
+{
+  "env": {
+    "CLAUDE_CODE_USE_FOUNDRY": "1",
+    "ANTHROPIC_FOUNDRY_BASE_URL": "https://fg.example.com/anthropic",
+    "ANTHROPIC_FOUNDRY_API_KEY": "<本机注入的 fg-vk-…>",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "<受控 opus 部署>",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "<受控 sonnet 部署>",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "<受控 haiku 部署，缺省回落 sonnet>"
+  }
+}
+```
+
+- **密钥下发方式**：服务端渲染的配置中只有占位符 `__FG_VIRTUAL_KEY__`；`fg-ctl sync` 在**客户端**读取 `~/.foundry-guard/credentials.env (0600)` 中的子密钥写入 `ANTHROPIC_FOUNDRY_API_KEY`，并以 `0600` 权限写入 `settings.json`。明文子密钥不会出现在任何服务端返回的文本里。轮换密钥后重新运行 `/me` 生成的安装命令（或 `fg-ctl sync`）即可刷新。
+- 旧版托管键 `ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_FOUNDRY_RESOURCE`、`ANTHROPIC_MODEL` 以及指向 `get-governed-key.sh` 的 `apiKeyHelper` 会被移除。
+- 数据面新增 `POST /anthropic/v1/messages`、`/v1/messages/count_tokens`、`/anthropic/v1/messages/count_tokens` 及对应 `/res/{resource}/…` 资源固定路由。
+
+### 成本口径
+
+- 所有由 Foundry Guard 按价目表计算的 Foundry 成本均标注「估算」。`GET /api/v1/finops/reconciliation?days=30` 以 Azure Cost Management（`ActualCost`、按 `ResourceId`、每日）对账估算与实际账单；需为托管身份授予 **Cost Management Reader**；数据通常延迟 24–48 小时；实际金额按计费币种原样展示，不做汇率换算。
+- GitHub Copilot：2026-06-01 起按 AI Credits（1 credit = $0.01；Business $19 / Enterprise $39 席位含等值共享额度，超出按模型 token 价目）计费。「同 token 双价目对比」读取 GitHub 账单 API `GET /organizations/{org}/settings/billing/ai_credit/usage`（或 `/enterprises/{ent}/…`，`X-GitHub-Api-Version: 2026-03-10`），在配置中填写 `billing_org` / `billing_enterprise`（令牌需账单读取权限）。无 token 明细时显示「不可用」，不再使用任何 PRU 折算数字。`copilot_internal` 席位额度快照为非官方接口，仅供参考。
+
+---
+
 ## 独立工具链使用示例
 
 ### 1. 本机或远程 Ubuntu / macOS 幂等部署 LiteLLM / NewAPI

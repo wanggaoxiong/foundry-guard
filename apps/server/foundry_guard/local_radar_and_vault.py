@@ -18,7 +18,7 @@ from typing import Any
 
 import httpx
 
-from .crypto_and_redaction import ENC_PREFIX, EnvelopeCipher
+from .crypto_and_redaction import ENC_PREFIX, EnvelopeCipher, redact_sensitive_text
 
 
 SECRET_PATTERNS = [
@@ -44,6 +44,55 @@ def _mask_secret_inline(val: str) -> str:
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+VAULT_VERSION_ID_RE = re.compile(r"^v\d{1,6}-\d{8}T\d{6}Z$")
+VAULT_VERSION_TAG_RE = re.compile(r"^v\d{1,6}$")
+
+_GENERIC_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)(\b[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSCODE|PWD)[A-Z0-9_]*\s*[=:]\s*['\"]?)([^'\"\s&<]{6,})"
+)
+_BARE_TOKEN_RES = [
+    re.compile(r"(?i)(Bearer\s+)([A-Za-z0-9\-_\.~+/]{8,}=*)"),
+    re.compile(r"()(\bfg-vk-[A-Za-z0-9._\-]{8,})"),
+    re.compile(r"()(\bsk-[A-Za-z0-9\-_]{12,})"),
+]
+
+
+def _fingerprint(secret_val: str) -> str:
+    return f"[REDACTED:{hashlib.sha256(secret_val.encode('utf-8')).hexdigest()[:6]}]"
+
+
+def redact_diff_text(text: str) -> str:
+    """Masks secrets in BOTH before/after texts before they are diffed for previews (never leak raw keys).
+
+    Each secret value becomes `[REDACTED:<6-hex sha256 fingerprint>]`, so the diff still shows THAT a value changes
+    without revealing it. Anything left over is passed through `redact_sensitive_text` as a final safety net."""
+    out = text or ""
+    out = _GENERIC_SECRET_ASSIGN_RE.sub(lambda m: f"{m.group(1)}{_fingerprint(m.group(2))}", out)
+    for pat in _BARE_TOKEN_RES:
+        out = pat.sub(lambda m: f"{m.group(1)}{_fingerprint(m.group(2))}", out)
+    for _label, pat in SECRET_PATTERNS:
+        def _mask(m: re.Match[str]) -> str:
+            full = m.group(0)
+            secret_val = m.group(m.lastindex or 0)
+            if not secret_val or secret_val.startswith("[REDACTED"):
+                return full
+            return full.replace(secret_val, _fingerprint(secret_val))
+
+        out = pat.sub(_mask, out)
+    # Final safety net for any pattern not covered above (fingerprints contain no secret material).
+    return "\n".join(
+        ln if "[REDACTED:" in ln else redact_sensitive_text(ln) for ln in out.split("\n")
+    )
+
+
+def _is_within(child: Path, root: Path) -> bool:
+    try:
+        child.relative_to(root)
+        return True
+    except ValueError:
+        return False
 
 
 class LocalRadarAndConfigVault:
@@ -74,7 +123,7 @@ class LocalRadarAndConfigVault:
             env_p = sb / ".env"
             env_p.write_text(
                 "# Demo AI App Local Env\n"
-                "AZURE_OPENAI_ENDPOINT=https://ericwang-ai.cognitiveservices.azure.com\n"
+                "AZURE_OPENAI_ENDPOINT=https://<your-resource>.cognitiveservices.azure.com\n"
                 "AZURE_API_KEY=9f4a8812deadbeefcafe771234567c12\n"
                 "MODEL_NAME=gpt-6.2-sol\n",
                 encoding="utf-8",
@@ -486,8 +535,8 @@ class LocalRadarAndConfigVault:
         for path_str, edit in planned_edits.items():
             unified = "".join(
                 difflib.unified_diff(
-                    edit["before"].splitlines(keepends=True),
-                    edit["after"].splitlines(keepends=True),
+                    redact_diff_text(edit["before"]).splitlines(keepends=True),
+                    redact_diff_text(edit["after"]).splitlines(keepends=True),
                     fromfile=f"a/{Path(path_str).name} ({oct(edit['before_mode'])})",
                     tofile=f"b/{Path(path_str).name} ({oct(edit['after_mode'])})",
                 )
@@ -604,30 +653,101 @@ class LocalRadarAndConfigVault:
                 continue
         return out
 
-    def rollback_version(self, version_id: str, file_path: str | None = None) -> dict[str, Any]:
-        # Accept either exact version_id ("v1-2026...") or short tag ("v1")
-        target_mf: Path | None = None
-        direct = self.vault_root / version_id / "vault_commit.json"
-        if direct.exists():
-            target_mf = direct
-        else:
+    def _allowed_restore_roots(self) -> list[Path]:
+        """Rollback may only write/remove files under the user's home directory (plus FG's own demo sandbox and
+        any operator-declared `FG_VAULT_EXTRA_ROOTS` (os.pathsep-separated absolute dirs))."""
+        roots: list[Path] = []
+        try:
+            roots.append(Path.home().resolve())
+        except Exception:
+            pass
+        roots.append((self.vault_root.parent / "local-scan-sandbox").resolve())
+        for extra in os.environ.get("FG_VAULT_EXTRA_ROOTS", "").split(os.pathsep):
+            if extra.strip() and os.path.isabs(extra.strip()):
+                roots.append(Path(extra.strip()).resolve())
+        return roots
+
+    def _resolve_safe_restore_target(self, raw_path: str) -> Path:
+        """Validates a manifest-recorded path: absolute, no symlink at the leaf, parent resolved inside an allowed root."""
+        p = Path(str(raw_path))
+        if not p.is_absolute() or ".." in p.parts:
+            raise PermissionError(f"Vault rollback refused: non-absolute or traversal path '{raw_path}'")
+        parent_resolved = p.parent.resolve()
+        target = parent_resolved / p.name
+        if not any(_is_within(target, root) for root in self._allowed_restore_roots()):
+            raise PermissionError(f"Vault rollback refused: '{raw_path}' is outside the allowed home/sandbox roots")
+        if target.is_symlink() or p.is_symlink():
+            raise PermissionError(f"Vault rollback refused: '{raw_path}' is a symlink (never followed for writes)")
+        if target.exists() and not target.is_file():
+            raise PermissionError(f"Vault rollback refused: '{raw_path}' is not a regular file")
+        return target
+
+    def _resolve_version_manifest(self, version_id: str) -> Path:
+        vid = str(version_id or "").strip()
+        vault_real = self.vault_root.resolve()
+        if VAULT_VERSION_ID_RE.fullmatch(vid):
+            mf = (self.vault_root / vid / "vault_commit.json").resolve()
+            if not _is_within(mf, vault_real) or mf.parent.parent != vault_real:
+                raise PermissionError("Vault rollback refused: version path escapes the vault root")
+            if not mf.is_file():
+                raise FileNotFoundError(f"Vault version '{vid}' not found")
+            return mf
+        if VAULT_VERSION_TAG_RE.fullmatch(vid):
             for mf in sorted(self.vault_root.glob("*/vault_commit.json"), reverse=True):
-                data = json.loads(mf.read_text(encoding="utf-8"))
-                if data.get("version_tag") == version_id or data.get("version_id") == version_id:
-                    target_mf = mf
-                    break
+                mf_real = mf.resolve()
+                if mf.is_symlink() or mf.parent.is_symlink() or not _is_within(mf_real, vault_real):
+                    continue
+                if not VAULT_VERSION_ID_RE.fullmatch(mf.parent.name):
+                    continue
+                try:
+                    data = json.loads(mf.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if data.get("version_tag") == vid and data.get("version_id") == mf.parent.name:
+                    return mf_real
+            raise FileNotFoundError(f"Vault version '{vid}' not found")
+        raise ValueError("Invalid vault version id: expected 'v<N>-<YYYYMMDD>T<HHMMSS>Z' or short tag 'v<N>'")
 
-        if not target_mf or not target_mf.exists():
-            raise FileNotFoundError(f"Vault version '{version_id}' not found")
+    def rollback_version(
+        self,
+        version_id: str,
+        file_path: str | None = None,
+        allow_legacy_plaintext: bool = False,
+    ) -> dict[str, Any]:
+        """Restores files recorded in a vault manifest.
 
+        Hardening: strict version-id regex + resolved path must stay under vault_root; only manifest-recorded files
+        are touched; targets must stay under the user's home (or FG sandbox / FG_VAULT_EXTRA_ROOTS); symlinks are
+        never followed for writes or removals; legacy non-encrypted blobs are refused unless allow_legacy_plaintext.
+        """
+        target_mf = self._resolve_version_manifest(version_id)
         manifest = json.loads(target_mf.read_text(encoding="utf-8"))
+        if manifest.get("version_id") != target_mf.parent.name:
+            raise PermissionError("Vault rollback refused: manifest version_id does not match its directory")
+        entries = [e for e in manifest.get("files", []) if isinstance(e, dict) and e.get("file_path")]
+        if file_path and not any(e["file_path"] == file_path for e in entries):
+            raise FileNotFoundError(f"File '{file_path}' is not recorded in vault version '{manifest.get('version_id')}'")
+
+        # Validate EVERYTHING before touching any file (all-or-nothing preflight).
+        plan: list[tuple[dict[str, Any], Path]] = []
+        for entry in entries:
+            if file_path and entry["file_path"] != file_path:
+                continue
+            safe_target = self._resolve_safe_restore_target(str(entry["file_path"]))
+            if entry.get("existed") and entry.get("content_b64") is not None:
+                blob_str = str(entry["content_b64"])
+                # An existing-but-empty file encrypts to "" (EnvelopeCipher.encrypt("") == ""), which is not legacy plaintext.
+                if blob_str and not blob_str.startswith(ENC_PREFIX) and not allow_legacy_plaintext:
+                    raise PermissionError(
+                        f"Vault rollback refused: legacy non-encrypted blob for '{entry['file_path']}' "
+                        "(pass allow_legacy_plaintext=True to restore it explicitly)"
+                    )
+            plan.append((entry, safe_target))
+
         restored: list[str] = []
         removed: list[str] = []
 
-        for entry in manifest.get("files", []):
-            if file_path and entry["file_path"] != file_path:
-                continue
-            p = Path(entry["file_path"])
+        for entry, p in plan:
             if entry["existed"] and entry.get("content_b64") is not None:
                 stored_blob = str(entry["content_b64"])
                 b64_str = self.cipher.decrypt(stored_blob) if stored_blob.startswith(ENC_PREFIX) else stored_blob
@@ -635,6 +755,8 @@ class LocalRadarAndConfigVault:
                 if _sha256_bytes(raw) != entry["sha256"]:
                     raise RuntimeError(f"SHA-256 integrity check failed for {p}")
                 p.parent.mkdir(parents=True, exist_ok=True)
+                if p.is_symlink():
+                    raise PermissionError(f"Vault rollback refused: '{p}' became a symlink")
                 fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=".fg-restore.")
                 try:
                     with os.fdopen(fd, "wb") as handle:
@@ -648,7 +770,7 @@ class LocalRadarAndConfigVault:
                     if os.path.exists(tmp_name):
                         os.unlink(tmp_name)
                 restored.append(str(p))
-            elif p.exists():
+            elif p.exists() and p.is_file() and not p.is_symlink():
                 p.unlink()
                 removed.append(str(p))
 

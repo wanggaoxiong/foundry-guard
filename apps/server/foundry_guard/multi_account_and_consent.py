@@ -40,11 +40,75 @@ CLOUD_ENDPOINTS: dict[str, dict[str, str]] = {
 }
 
 
+TOKEN_EXPIRY_SAFETY_MARGIN_SEC = 300.0
+TOKEN_CACHE_FALLBACK_TTL_SEC = 2700.0
+
+# Last observed IMDS token expiry (epoch seconds) per (resource, client_id). Kept as a side channel so that
+# `fetch_imds_managed_identity_token` keeps its historical `str | None` signature (tests monkeypatch it).
+_IMDS_EXPIRY_HINTS: dict[tuple[str, str], float] = {}
+_IMDS_HINT_LOCK = threading.Lock()
+
+
+def parse_token_expiry_epoch(payload: dict[str, Any] | None) -> float | None:
+    """Extracts the absolute expiry (epoch seconds) from IMDS / AAD v2 / `az account get-access-token` payloads.
+
+    Supported fields: `expires_on` (epoch int/str — IMDS, az>=2.54), `expiresOn` (az local-time string),
+    `expires_in` (relative seconds — AAD client_credentials & IMDS).
+    """
+    if not isinstance(payload, dict):
+        return None
+    now_epoch = time.time()
+    for key in ("expires_on", "expiresOn"):
+        raw = payload.get(key)
+        if raw in (None, ""):
+            continue
+        try:
+            val = float(str(raw).strip())
+            if val > 1_000_000_000:
+                return val
+        except ValueError:
+            pass
+        try:
+            from datetime import datetime
+
+            txt = str(raw).strip()
+            # az CLI legacy `expiresOn` is a naive local-time string, e.g. "2026-12-24 13:45:12.000000"
+            dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
+            return dt.timestamp()
+        except Exception:
+            pass
+    raw_in = payload.get("expires_in")
+    if raw_in not in (None, ""):
+        try:
+            return now_epoch + float(str(raw_in).strip())
+        except ValueError:
+            pass
+    return None
+
+
+def compute_token_cache_deadline(expiry_epoch: float | None, now_monotonic: float | None = None) -> float:
+    """Returns a `time.monotonic()` deadline = real expiry minus 5 minutes (fallback 45 minutes when unknown)."""
+    now_m = time.monotonic() if now_monotonic is None else now_monotonic
+    if expiry_epoch is None:
+        return now_m + TOKEN_CACHE_FALLBACK_TTL_SEC
+    remaining = float(expiry_epoch) - time.time() - TOKEN_EXPIRY_SAFETY_MARGIN_SEC
+    if remaining <= 0:
+        # Token is about to expire: do not cache (next call re-acquires).
+        return now_m
+    return now_m + remaining
+
+
+def pop_imds_expiry_hint(resource_url: str, client_id: str = "") -> float | None:
+    with _IMDS_HINT_LOCK:
+        return _IMDS_EXPIRY_HINTS.pop((resource_url.rstrip("/"), client_id.strip()), None)
+
+
 def fetch_imds_managed_identity_token(resource_url: str, client_id: str = "") -> str | None:
     """
     Fetches an Entra ID Bearer token directly from Azure VM Instance Metadata Service (IMDS 169.254.169.254).
     Works out-of-the-box on Ubuntu/Linux Azure VMs with System-Assigned or User-Assigned Managed Identity —
     zero `az` CLI required and zero secrets stored on disk!
+    The real `expires_on` is recorded and can be read once via `pop_imds_expiry_hint()`.
     """
     params: dict[str, str] = {
         "api-version": "2018-02-01",
@@ -60,7 +124,14 @@ def fetch_imds_managed_identity_token(resource_url: str, client_id: str = "") ->
             timeout=httpx.Timeout(2.5, connect=1.2),
         )
         if resp.status_code == 200:
-            return str(resp.json().get("access_token") or "") or None
+            body = resp.json()
+            tok = str(body.get("access_token") or "") or None
+            if tok:
+                exp = parse_token_expiry_epoch(body)
+                if exp is not None:
+                    with _IMDS_HINT_LOCK:
+                        _IMDS_EXPIRY_HINTS[(resource_url.rstrip("/"), client_id.strip())] = exp
+            return tok
     except Exception:
         return None
     return None
@@ -392,11 +463,16 @@ class MultiAccountAndConsentEngine:
 
         auth_type = acct.get("auth_type", "host_az_cli")
         token: str | None = None
+        expiry_epoch: float | None = None
         dec_secret = self.db.decrypt_secret(str(acct.get("client_secret") or ""))
         dec_bearer = self.db.decrypt_secret(str(acct.get("bearer_token") or ""))
 
+        # Strict per-account credential isolation: each auth_type uses ONLY its own credential. On failure this
+        # returns None — callers must never silently fall back to the host identity.
         if auth_type == "managed_identity":
-            token = fetch_imds_managed_identity_token(resource_url, client_id=str(acct.get("client_id") or ""))
+            mi_client = str(acct.get("client_id") or "")
+            token = fetch_imds_managed_identity_token(resource_url, client_id=mi_client)
+            expiry_epoch = pop_imds_expiry_hint(resource_url, mi_client)
         elif auth_type == "service_principal" and eff_tenant and acct.get("client_id") and dec_secret:
             try:
                 resp = httpx.post(
@@ -410,7 +486,9 @@ class MultiAccountAndConsentEngine:
                     timeout=8.0,
                 )
                 if resp.status_code == 200:
-                    token = resp.json().get("access_token")
+                    sp_body = resp.json()
+                    token = sp_body.get("access_token")
+                    expiry_epoch = parse_token_expiry_epoch(sp_body)
             except Exception:
                 token = None
         elif auth_type == "bearer_token" and dec_bearer:
@@ -440,13 +518,17 @@ class MultiAccountAndConsentEngine:
                             check=False,
                         )
                     if proc.returncode == 0:
-                        token = json.loads(proc.stdout).get("accessToken")
+                        az_body = json.loads(proc.stdout)
+                        token = az_body.get("accessToken")
+                        expiry_epoch = parse_token_expiry_epoch(az_body)
                 except Exception:
                     token = None
 
         if token:
-            with self._lock:
-                self._token_cache[cache_key] = (token, now + 2700.0)
+            deadline = compute_token_cache_deadline(expiry_epoch, now)
+            if deadline > now:
+                with self._lock:
+                    self._token_cache[cache_key] = (token, deadline)
         return token
 
     # --- Architecture Blueprint, Meta-Cost Transparency & Explicit 3-Tier Consent Gate ---

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -190,12 +191,28 @@ def extract_4d_tokens(usage: dict[str, Any]) -> dict[str, int]:
       3) Anthropic Claude on Foundry (`input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens`)
       4) Explicit telemetry fields (`uncached_input_tokens`, `cache_read_tokens`, `cache_write_tokens`)
     """
+    if not isinstance(usage, dict):
+        usage = {}
+
+    def _n(val: Any) -> int:
+        # Null-safe: upstream frames routinely carry `"output_tokens": null` (e.g. Anthropic message_start, aborted streams)
+        try:
+            return int(val or 0)
+        except (TypeError, ValueError):
+            try:
+                return int(float(val))
+            except (TypeError, ValueError):
+                return 0
+
+    def _d(val: Any) -> dict[str, Any]:
+        return val if isinstance(val, dict) else {}
+
     if "uncached_input_tokens" in usage or "cache_read_tokens" in usage or "cache_write_tokens" in usage:
-        uncached_in = int(usage.get("uncached_input_tokens", 0))
-        cache_read = int(usage.get("cache_read_tokens", 0))
-        cache_write = int(usage.get("cache_write_tokens", 0))
-        output = int(usage.get("output_tokens", usage.get("completion_tokens", 0)))
-        reasoning = int(usage.get("reasoning_tokens", 0))
+        uncached_in = _n(usage.get("uncached_input_tokens"))
+        cache_read = _n(usage.get("cache_read_tokens"))
+        cache_write = _n(usage.get("cache_write_tokens"))
+        output = _n(usage.get("output_tokens") if usage.get("output_tokens") is not None else usage.get("completion_tokens"))
+        reasoning = _n(usage.get("reasoning_tokens"))
         return {
             "uncached_input_tokens": max(0, uncached_in),
             "cache_read_tokens": max(0, cache_read),
@@ -207,10 +224,10 @@ def extract_4d_tokens(usage: dict[str, Any]) -> dict[str, int]:
 
     # Anthropic style
     if "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage:
-        uncached_in = int(usage.get("input_tokens", 0))
-        cache_read = int(usage.get("cache_read_input_tokens", 0))
-        cache_write = int(usage.get("cache_creation_input_tokens", 0))
-        output = int(usage.get("output_tokens", 0))
+        uncached_in = _n(usage.get("input_tokens"))
+        cache_read = _n(usage.get("cache_read_input_tokens"))
+        cache_write = _n(usage.get("cache_creation_input_tokens"))
+        output = _n(usage.get("output_tokens"))
         return {
             "uncached_input_tokens": max(0, uncached_in),
             "cache_read_tokens": max(0, cache_read),
@@ -221,15 +238,17 @@ def extract_4d_tokens(usage: dict[str, Any]) -> dict[str, int]:
         }
 
     # OpenAI Responses & Chat Completions style (total prompt/input includes cached_tokens)
-    raw_input = int(usage.get("input_tokens", usage.get("prompt_tokens", 0)))
-    in_details = usage.get("input_tokens_details") or usage.get("prompt_tokens_details") or {}
-    cached_read = int(in_details.get("cached_tokens", usage.get("prompt_cache_hit_tokens", 0)))
-    cache_write = int(in_details.get("cache_creation_tokens", 0))
+    raw_input = _n(usage.get("input_tokens") if usage.get("input_tokens") is not None else usage.get("prompt_tokens"))
+    in_details = _d(usage.get("input_tokens_details")) or _d(usage.get("prompt_tokens_details"))
+    cached_read = _n(
+        in_details.get("cached_tokens") if in_details.get("cached_tokens") is not None else usage.get("prompt_cache_hit_tokens")
+    )
+    cache_write = _n(in_details.get("cache_creation_tokens"))
     uncached_in = max(0, raw_input - cached_read - cache_write)
 
-    out_details = usage.get("output_tokens_details") or usage.get("completion_tokens_details") or {}
-    output = int(usage.get("output_tokens", usage.get("completion_tokens", 0)))
-    reasoning = int(out_details.get("reasoning_tokens", 0))
+    out_details = _d(usage.get("output_tokens_details")) or _d(usage.get("completion_tokens_details"))
+    output = _n(usage.get("output_tokens") if usage.get("output_tokens") is not None else usage.get("completion_tokens"))
+    reasoning = _n(out_details.get("reasoning_tokens"))
 
     return {
         "uncached_input_tokens": uncached_in,
@@ -239,6 +258,63 @@ def extract_4d_tokens(usage: dict[str, Any]) -> dict[str, int]:
         "reasoning_tokens": max(0, reasoning),
         "total_tokens": uncached_in + max(0, cached_read) + max(0, cache_write) + max(0, output),
     }
+
+
+# Explicit, reviewable model-name aliases -> catalog `model_pricing.model_name` (keys are compared AFTER normalization,
+# i.e. lowercase + trailing date/version suffix stripped). Extend here instead of re-introducing fuzzy prefix matching.
+MODEL_PRICE_ALIASES: dict[str, str] = {
+    "claude-sonnet-4-5": "claude-sonnet-4.5",
+    "claude-4.5-sonnet": "claude-sonnet-4.5",
+    "anthropic.claude-sonnet-4-5": "claude-sonnet-4.5",
+    "deepseek-v4pro": "DeepSeek-V4-Pro",
+    "deepseek-reasoner": "deepseek-r1",
+}
+
+_MODEL_VERSION_SUFFIX_RE = re.compile(
+    r"(?:-(?:\d{4}-\d{2}-\d{2}|\d{8}|(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))|-(?:preview|latest))$"
+)
+
+
+def normalize_model_name_for_pricing(model_name: str) -> str:
+    """Lowercase + strip provider prefixes and trailing date/version suffixes (`-2024-08-06`, `-20250514`, `-0528`, `-preview`)."""
+    low = str(model_name or "").strip().lower()
+    for pfx in ("azure/", "openai/", "anthropic/", "azure_ai/"):
+        if low.startswith(pfx):
+            low = low[len(pfx):]
+    prev = None
+    while prev != low:
+        prev = low
+        low = _MODEL_VERSION_SUFFIX_RE.sub("", low)
+    return low
+
+
+def match_model_price_row(model_name: str, rows: list[Any]) -> tuple[Any | None, str]:
+    """
+    Deterministic pricing lookup (NO bidirectional prefix/startswith fuzzing):
+      1) exact case-insensitive -> `catalog`
+      2) normalized (date/version suffix stripped on both sides) -> `catalog_normalized`
+      3) explicit `MODEL_PRICE_ALIASES` -> `catalog_alias`
+    Returns `(row, rate_source)` or `(None, "fallback_unpriced")`.
+    """
+    low = str(model_name or "").strip().lower()
+    if not low:
+        return None, "fallback_unpriced"
+    by_low = {str(r["model_name"]).strip().lower(): r for r in rows}
+    if low in by_low:
+        return by_low[low], "catalog"
+    norm = normalize_model_name_for_pricing(low)
+    by_norm: dict[str, Any] = {}
+    for r in rows:
+        by_norm.setdefault(normalize_model_name_for_pricing(str(r["model_name"])), r)
+    if norm in by_norm:
+        return by_norm[norm], "catalog_normalized"
+    alias_lc = {k.strip().lower(): v for k, v in MODEL_PRICE_ALIASES.items()}
+    target = alias_lc.get(norm) or alias_lc.get(low)
+    if target:
+        t_low = target.strip().lower()
+        if t_low in by_low:
+            return by_low[t_low], "catalog_alias"
+    return None, "fallback_unpriced"
 
 
 class TelemetryEngine:
@@ -262,23 +338,23 @@ class TelemetryEngine:
                     "long_context_multiplier": float(row[5] or 1.0),
                     "rate_source": "custom" if model_name in custom_models else "catalog",
                 }
-            # Case-insensitive or prefix family fallback against configured pricing catalog
             all_rows = conn.execute(
                 "SELECT model_name, input_per_1m, cache_read_per_1m, cache_write_per_1m, output_per_1m, context_cliff_tokens, long_context_multiplier FROM model_pricing"
             ).fetchall()
+        matched_row, match_src = match_model_price_row(model_name, all_rows)
+        if matched_row is not None:
+            return {
+                "input_per_1m": float(matched_row["input_per_1m"]),
+                "cache_read_per_1m": float(matched_row["cache_read_per_1m"]),
+                "cache_write_per_1m": float(matched_row["cache_write_per_1m"]),
+                "output_per_1m": float(matched_row["output_per_1m"]),
+                "context_cliff_tokens": int(matched_row["context_cliff_tokens"] or 0),
+                "long_context_multiplier": float(matched_row["long_context_multiplier"] or 1.0),
+                "rate_source": "custom" if (match_src == "catalog" and str(matched_row["model_name"]) in custom_models) else match_src,
+            }
         low = (model_name or "").lower()
-        for r in all_rows:
-            cand = str(r["model_name"]).lower()
-            if low == cand or (len(cand) >= 5 and (low.startswith(cand) or cand.startswith(low))):
-                return {
-                    "input_per_1m": float(r["input_per_1m"]),
-                    "cache_read_per_1m": float(r["cache_read_per_1m"]),
-                    "cache_write_per_1m": float(r["cache_write_per_1m"]),
-                    "output_per_1m": float(r["output_per_1m"]),
-                    "context_cliff_tokens": int(r["context_cliff_tokens"] or 0),
-                    "long_context_multiplier": float(r["long_context_multiplier"] or 1.0),
-                    "rate_source": "family_ref",
-                }
+        # Unpriced model: NEVER borrow a sibling's price (e.g. gpt-4.1 must not get gpt-4.1-mini rates).
+        # Conservative default rates, explicitly labelled so the UI/ledger can flag them for calibration.
         if "mini" in low or "nano" in low:
             return {
                 "input_per_1m": 0.35,
@@ -287,9 +363,8 @@ class TelemetryEngine:
                 "output_per_1m": 1.40,
                 "context_cliff_tokens": 0,
                 "long_context_multiplier": 1.0,
-                "rate_source": "fallback_estimate",
+                "rate_source": "fallback_unpriced",
             }
-        # Sensible enterprise fallback
         return {
             "input_per_1m": 2.00,
             "cache_read_per_1m": 0.20,
@@ -297,7 +372,7 @@ class TelemetryEngine:
             "output_per_1m": 8.00,
             "context_cliff_tokens": 272000 if ("gpt-" in low or "astra" in low or "sol" in low) else (200000 if "claude" in low else 0),
             "long_context_multiplier": 2.0 if ("gpt-" in low or "astra" in low or "sol" in low or "claude" in low) else 1.0,
-            "rate_source": "fallback_estimate",
+            "rate_source": "fallback_unpriced",
         }
 
     def get_model_rates(self, model_name: str) -> tuple[float, float, float, float]:
@@ -445,9 +520,24 @@ class TelemetryEngine:
         prompt_preview: str,
         override_timestamp: str | None = None,
         service_tier: str | None = None,
+        requested_model: str | None = None,
+        usage_source: str | None = None,
+        is_probe: bool = False,
+        rate_source: str | None = None,
     ) -> dict[str, Any]:
+        """
+        v6.6 provenance kwargs (all optional, old callers unaffected):
+          - requested_model: model string the client asked for (deployment_name = actually routed deployment)
+          - usage_source: `upstream` | `estimated` | `missing` (inferred from token totals when omitted)
+          - is_probe: synthetic `X-FG-Probe: 1` traffic (still real spend; display/analytics flag only)
+          - rate_source: override persisted pricing provenance (defaults to the pricing engine's match source)
+        """
+        if not isinstance(usage, dict):
+            usage = {}
         tokens_4d = extract_4d_tokens(usage)
         eff_tier = str(service_tier or usage.get("service_tier") or "default").lower()
+        eff_usage_source = str(usage_source or ("upstream" if tokens_4d["total_tokens"] > 0 else "missing"))
+        eff_requested = str(requested_model if requested_model is not None else (model_name or deployment_name or ""))[:200]
         cost_info = self.calculate_cost(model_name, tokens_4d, service_tier=eff_tier) if status_code < 400 else {
             "cost_usd": 0.0,
             "baseline_cost_usd": 0.0,
@@ -470,6 +560,7 @@ class TelemetryEngine:
             resolved_sku = str(dep_sku_row["sku"]) if dep_sku_row and dep_sku_row["sku"] else "GlobalStandard"
             if status_code < 400 and resolved_sku != "GlobalStandard":
                 cost_info = self.calculate_cost(model_name, tokens_4d, sku=resolved_sku, service_tier=eff_tier)
+            eff_rate_source = str(rate_source if rate_source is not None else (cost_info.get("rate_source") or ""))
             conn.execute(
                 """
                 INSERT INTO request_ledger (
@@ -477,8 +568,9 @@ class TelemetryEngine:
                     auth_mode, region, resource_name, deployment_name, model_name, wire_api,
                     status_code, ttft_ms, latency_ms, uncached_input_tokens, cache_read_tokens,
                     cache_write_tokens, output_tokens, reasoning_tokens, total_tokens,
-                    cost_usd, baseline_cost_usd, cache_savings_usd, prompt_preview, service_tier
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cost_usd, baseline_cost_usd, cache_savings_usd, prompt_preview, service_tier,
+                    requested_model, rate_source, usage_source, is_probe
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     req_id,
@@ -508,10 +600,17 @@ class TelemetryEngine:
                     cost_info["cache_savings_usd"],
                     clean_preview,
                     eff_tier,
+                    eff_requested,
+                    eff_rate_source,
+                    eff_usage_source,
+                    1 if is_probe else 0,
                 ),
             )
 
         return {
+            "requested_model": eff_requested,
+            "usage_source": eff_usage_source,
+            "is_probe": bool(is_probe),
             "id": req_id,
             "timestamp": ts,
             "principal_email": principal_email,
@@ -530,6 +629,7 @@ class TelemetryEngine:
             "latency_ms": latency_ms,
             **tokens_4d,
             **cost_info,
+            "rate_source": eff_rate_source,
         }
 
     def get_deployment_watermarks(

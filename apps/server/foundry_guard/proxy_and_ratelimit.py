@@ -3,24 +3,102 @@ from __future__ import annotations
 import collections
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Awaitable, Callable
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .alerts_and_guardrails import AlertAndGuardrailEngine
 from .database import Database, utc_now_iso
 from .pricing_and_telemetry import TelemetryEngine
 
 
+_LOG = logging.getLogger("foundry_guard.proxy")
+
 _BASE64_BLOB_RE = re.compile(r"[A-Za-z0-9+/=]{256,}")
+
+DEFAULT_ANTHROPIC_VERSION = "2023-06-01"
+_FALSY_HEADER_VALUES = ("", "0", "false", "no", "off")
+
+
+def _header_flag(request: Request, name: str) -> bool:
+    """True when header `name` is present with a non-falsy value (`1`, `true`, `yes`, ...)."""
+    return str(request.headers.get(name, "") or "").strip().lower() not in _FALSY_HEADER_VALUES
+
+
+def _ip_in_cidrs(ip_str: str, cidrs: list[str]) -> bool:
+    """Strict CIDR membership: an EMPTY list matches nothing (unlike `_ip_permitted`, where empty means allow-all)."""
+    if not cidrs:
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    for entry in cidrs:
+        clean = entry.strip()
+        if not clean:
+            continue
+        try:
+            if "/" in clean:
+                if ip_obj in ipaddress.ip_network(clean, strict=False):
+                    return True
+            elif ip_obj == ipaddress.ip_address(clean):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _parse_forwarded_ip(raw: str) -> str | None:
+    """Validates one X-Forwarded-For / CF-Connecting-IP entry (tolerates `ip:port` and `[v6]:port`)."""
+    cand = str(raw or "").strip().strip('"')
+    if not cand:
+        return None
+    if cand.startswith("[") and "]" in cand:
+        cand = cand[1 : cand.index("]")]
+    elif cand.count(":") == 1 and "." in cand:
+        cand = cand.split(":", 1)[0]
+    try:
+        return str(ipaddress.ip_address(cand))
+    except ValueError:
+        return None
+
+
+def _endpoint_host(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    if "://" not in raw:
+        raw = f"https://{raw}"
+    try:
+        return (urlsplit(raw).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+
+
+class _GuardedStreamingResponse(StreamingResponse):
+    """StreamingResponse that ALWAYS runs `on_close` (even if the body iterator never started, e.g. early disconnect)."""
+
+    def __init__(self, *args: Any, on_close: Callable[[], Awaitable[None]] | None = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._fg_on_close = on_close
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if self._fg_on_close is not None:
+                cb, self._fg_on_close = self._fg_on_close, None
+                await cb()
 
 
 def _ip_permitted(client_ip: str, allowlist: list[str]) -> bool:
@@ -111,6 +189,103 @@ class SlidingWindowRateLimiter:
                 self._inflight_usd[principal_email] = nxt
 
 
+def _as_int(val: Any) -> int:
+    try:
+        return int(val or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _sse_delta_chars(evt: dict[str, Any]) -> int:
+    """Counts streamed output characters across OpenAI Chat, Responses API and Anthropic Messages delta frames."""
+    n = 0
+    delta = evt.get("delta")
+    if isinstance(delta, str):
+        n += len(delta)
+    elif isinstance(delta, dict):
+        # Anthropic content_block_delta: text_delta.text / thinking_delta.thinking / input_json_delta.partial_json
+        for k in ("text", "thinking", "partial_json"):
+            v = delta.get(k)
+            if isinstance(v, str):
+                n += len(v)
+    for ch in evt.get("choices") or []:
+        if isinstance(ch, dict):
+            ch_delta = ch.get("delta") or {}
+            if isinstance(ch_delta, dict):
+                n += len(str(ch_delta.get("content") or ""))
+                n += len(str(ch_delta.get("reasoning_content") or ""))
+                for tc in ch_delta.get("tool_calls") or []:
+                    if isinstance(tc, dict):
+                        n += len(str((tc.get("function") or {}).get("arguments") or ""))
+    return n
+
+
+def _merge_sse_usage(merged: dict[str, Any], evt: dict[str, Any]) -> bool:
+    """
+    Merges usage from OpenAI Chat (`usage`), Responses (`response.usage`) and Anthropic split frames
+    (`message_start.message.usage` + `message_delta.usage`), ignoring null values.
+    Returns True when the frame carried a FINAL usage report (anything except Anthropic `message_start`, whose
+    `output_tokens` is only a placeholder).
+    """
+    final_seen = False
+    evt_type = str(evt.get("type") or "")
+    for u_cand in (
+        evt.get("usage"),
+        (evt.get("response") or {}).get("usage") if isinstance(evt.get("response"), dict) else None,
+        (evt.get("message") or {}).get("usage") if isinstance(evt.get("message"), dict) else None,
+    ):
+        if isinstance(u_cand, dict) and u_cand:
+            merged.update({k: v for k, v in u_cand.items() if v is not None})
+            if evt_type != "message_start":
+                final_seen = True
+    return final_seen
+
+
+def finalize_stream_usage(
+    merged_usage: dict[str, Any],
+    delta_chars: int,
+    est_prompt_tokens: int,
+    *,
+    aborted: bool,
+    final_usage_seen: bool,
+) -> tuple[dict[str, Any], str]:
+    """
+    Decides the usage dict persisted for a streamed call and its provenance (`upstream` | `estimated` | `missing`):
+      - final upstream usage with output tokens                -> upstream
+      - usage missing / lacks final output but text streamed   -> estimated (output ~= streamed chars / 4; keeps upstream input fields)
+      - usage reported, nothing streamed                       -> upstream (or estimated if the stream was aborted)
+      - nothing streamed and no usage                          -> missing ($0)
+    """
+    usage = {k: v for k, v in (merged_usage or {}).items() if v is not None}
+    out_reported = _as_int(usage.get("output_tokens")) or _as_int(usage.get("completion_tokens"))
+    in_reported = any(
+        _as_int(usage.get(k)) > 0
+        for k in ("input_tokens", "prompt_tokens", "uncached_input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+    )
+    if final_usage_seen and out_reported > 0:
+        return usage, "upstream"
+    if delta_chars > 0:
+        est_out = max(1, (int(delta_chars) + 3) // 4)
+        if in_reported:
+            patched = dict(usage)
+            patched["output_tokens"] = max(out_reported, est_out)
+            if "completion_tokens" in patched:
+                patched["completion_tokens"] = patched["output_tokens"]
+            return patched, "estimated"
+        return (
+            {
+                "uncached_input_tokens": int(est_prompt_tokens),
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": est_out,
+            },
+            "estimated",
+        )
+    if in_reported or out_reported > 0:
+        return usage, ("upstream" if (final_usage_seen and not aborted) else "estimated")
+    return {}, "missing"
+
+
 class GovernedInferenceProxy:
     """
     Production Reverse Proxy for Azure Foundry:
@@ -162,23 +337,40 @@ class GovernedInferenceProxy:
 
     @staticmethod
     def _extract_client_ip(request: Request) -> str:
+        """
+        Client IP resolution that cannot be spoofed by a caller-prepended X-Forwarded-For:
+          - Forwarding headers are honoured ONLY when the TCP peer is a trusted proxy (FG_TRUSTED_PROXIES / loopback).
+          - Prefer a valid CF-Connecting-IP (set by Cloudflare edge, overwritten on every hop).
+          - Otherwise walk X-Forwarded-For from the RIGHT (closest hop first), skipping trusted proxies and invalid
+            entries, and return the first untrusted valid IP. Never take the leftmost (client-controlled) entry blindly.
+        """
         peer = request.client.host if request.client else "127.0.0.1"
         trusted_raw = os.environ.get("FG_TRUSTED_PROXIES", "127.0.0.1/32,::1/128,172.16.0.0/12")
         trusted_cidrs = [c.strip() for c in trusted_raw.split(",") if c.strip()]
-        if peer in ("127.0.0.1", "::1", "testclient") or _ip_permitted(peer, trusted_cidrs):
-            cf_ip = request.headers.get("CF-Connecting-IP", "").strip()
-            if cf_ip:
-                try:
-                    ipaddress.ip_address(cf_ip)
-                    return cf_ip
-                except ValueError:
-                    pass
-            xff = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-            if xff:
-                return xff
-            xri = request.headers.get("X-Real-IP", "").strip()
-            if xri:
-                return xri
+
+        def _is_trusted(ip_s: str) -> bool:
+            return ip_s in ("127.0.0.1", "::1", "testclient") or _ip_in_cidrs(ip_s, trusted_cidrs)
+
+        if not _is_trusted(peer):
+            return peer
+        cf_ip = _parse_forwarded_ip(request.headers.get("CF-Connecting-IP", ""))
+        if cf_ip:
+            return cf_ip
+        xff_entries = [e for e in request.headers.get("X-Forwarded-For", "").split(",") if e.strip()]
+        valid_hops: list[str] = []
+        for raw_hop in reversed(xff_entries):
+            hop = _parse_forwarded_ip(raw_hop)
+            if not hop:
+                continue
+            valid_hops.append(hop)
+            if not _is_trusted(hop):
+                return hop
+        if valid_hops:
+            # Every hop is a trusted internal proxy -> the farthest (leftmost) trusted hop is the real origin
+            return valid_hops[-1]
+        xri = _parse_forwarded_ip(request.headers.get("X-Real-IP", ""))
+        if xri:
+            return xri
         return peer
 
     def _is_demo_sandbox_mode(self) -> bool:
@@ -206,8 +398,12 @@ class GovernedInferenceProxy:
                 rk = self.azure_ctl._fetch_resource_static_key(resource_row)
                 if rk:
                     return {"api-key": rk, "Content-Type": "application/json"}
+            # Env key is scoped to ONE resource: only send it when AZURE_OPENAI_ENDPOINT's host == this resource's host
+            # (never leak a static key for resource A to resource B / an arbitrary endpoint).
             env_key = os.environ.get("AZURE_OPENAI_API_KEY", "").strip()
-            if env_key:
+            env_host = _endpoint_host(os.environ.get("AZURE_OPENAI_ENDPOINT", ""))
+            res_host = _endpoint_host(str(resource_row.get("endpoint") or ""))
+            if env_key and env_host and res_host and env_host == res_host:
                 return {"api-key": env_key, "Content-Type": "application/json"}
         if bearer:
             return {"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"}
@@ -244,6 +440,133 @@ class GovernedInferenceProxy:
         else:
             url = f"{endpoint}/openai/deployments/{deployment_name}/chat/completions?api-version=2025-04-01-preview"
         return url, headers
+
+    @staticmethod
+    def _with_client_protocol_headers(headers: dict[str, str], request: Request, wire_api: str) -> dict[str, str]:
+        """
+        Adds client protocol headers that the upstream needs to interpret the body. For Anthropic Messages on Foundry:
+        `anthropic-version` (default 2023-06-01) + `anthropic-beta` (when sent). Upstream auth stays server-side:
+        client `Authorization` / `api-key` / `x-api-key` are NEVER forwarded.
+        """
+        out = dict(headers)
+        if wire_api in ("messages", "count_tokens"):
+            out["anthropic-version"] = (request.headers.get("anthropic-version") or "").strip() or DEFAULT_ANTHROPIC_VERSION
+            beta = (request.headers.get("anthropic-beta") or "").strip()
+            if beta:
+                out["anthropic-beta"] = beta
+        return out
+
+    @staticmethod
+    def _body_for_target(body: dict[str, Any], upstream_url: str, deployment_name: str) -> dict[str, Any]:
+        """`/openai/v1/*`, `/openai/responses` and `/anthropic/v1/*` route by body `model` -> pin it to the chosen deployment."""
+        if not deployment_name or "/openai/deployments/" in upstream_url:
+            return body
+        if body.get("model") == deployment_name:
+            return body
+        return {**body, "model": deployment_name}
+
+    def _safe_record(self, *, evaluate_alerts: bool = True, **kwargs: Any) -> dict[str, Any] | None:
+        """Ledger write that can never turn a successful upstream response into a gateway 5xx."""
+        try:
+            inv = self.telemetry.record_invocation(**kwargs)
+        except Exception:
+            _LOG.exception(
+                "Ledger write failed (principal=%s deployment=%s status=%s)",
+                kwargs.get("principal_email"),
+                kwargs.get("deployment_name"),
+                kwargs.get("status_code"),
+            )
+            return None
+        if evaluate_alerts:
+            try:
+                self.alerts.evaluate_post_invocation(inv)
+            except Exception:
+                _LOG.exception("Post-invocation guardrail evaluation failed for %s", inv.get("id"))
+        return inv
+
+    def _resolve_candidate_deployments(
+        self,
+        *,
+        principal: dict[str, Any],
+        requested_model: str,
+        allowed_models: list[str],
+        allowed_regions: list[str],
+        allowed_resources: list[str],
+        explicit_resource: str,
+        target_region: str | None,
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], JSONResponse | None, bool]:
+        """
+        Resolves routable deployments strictly within permitted regions, resources AND models.
+        Returns `(cand_deps, res_lookup, error_response, model_filter_blocked)`.
+        """
+        with self.db.connect() as conn:
+            all_matching_deps = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM foundry_deployments WHERE deployment_name = ? OR model_name = ? ORDER BY capacity_tpm_k DESC",
+                    (requested_model, requested_model),
+                ).fetchall()
+            ]
+            res_lookup = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM foundry_resources").fetchall()}
+        region_filtered = [d for d in all_matching_deps if (not allowed_regions or d["region"] in allowed_regions)]
+        if not region_filtered and all_matching_deps and allowed_regions:
+            return [], res_lookup, JSONResponse(
+                status_code=403,
+                content={
+                    "error": {
+                        "message": f"Model '{requested_model}' is only deployed in '{all_matching_deps[0]['region']}', outside permitted regions {allowed_regions}.",
+                        "code": "region_not_permitted",
+                    }
+                },
+            ), False
+
+        cand_deps = [
+            d
+            for d in region_filtered
+            if ("*" in allowed_resources or d["resource_name"] in allowed_resources)
+            and (not explicit_resource or d["resource_name"] == explicit_resource)
+        ]
+        if not cand_deps and region_filtered and "*" not in allowed_resources:
+            return [], res_lookup, JSONResponse(
+                status_code=403,
+                content={
+                    "error": {
+                        "message": f"Tenant/Resource boundary blocks {principal['email']} from invoking '{requested_model}' on unpermitted Azure resource '{region_filtered[0]['resource_name']}'. Allowed resources: {allowed_resources}",
+                        "code": "resource_not_permitted",
+                    }
+                },
+            ), False
+
+        # Least-privilege routing: EVERY routed candidate must itself be granted (by deployment_name or model_name),
+        # so a grant on one deployment can never be used to reach a sibling deployment sharing the same model alias.
+        if "*" not in allowed_models and cand_deps:
+            permitted = [d for d in cand_deps if d["deployment_name"] in allowed_models or d["model_name"] in allowed_models]
+            if not permitted:
+                return [], res_lookup, JSONResponse(
+                    status_code=403,
+                    content={
+                        "error": {
+                            "message": f"Least-privilege policy blocks {principal['email']} from invoking model '{requested_model}' on any routable deployment. Allowed: {allowed_models}",
+                            "code": "model_not_permitted",
+                        }
+                    },
+                ), True
+            cand_deps = permitted
+
+        if explicit_resource and not cand_deps:
+            return [], res_lookup, JSONResponse(
+                status_code=404,
+                content={
+                    "error": {
+                        "message": f"Model '{requested_model}' is not deployed on pinned Foundry resource '{explicit_resource}'.",
+                        "code": "model_not_found_on_resource",
+                    }
+                },
+            ), False
+
+        if target_region and cand_deps:
+            cand_deps.sort(key=lambda d: 0 if d["region"] == target_region else 1)
+        return cand_deps, res_lookup, None, False
 
     async def handle_list_models(self, request: Request, resource_override: str = "") -> JSONResponse:
         if resource_override != "" and not resource_override.strip():
@@ -303,6 +626,10 @@ class GovernedInferenceProxy:
         return JSONResponse(content={"object": "list", "data": visible})
 
     async def handle_request(self, request: Request, wire_api: str, resource_override: str = "") -> JSONResponse | StreamingResponse:
+        """
+        Single governed data-plane entry point for `/v1/*`, `/res/{name}/v1/*` and (v6.6) `/anthropic/v1/messages`
+        aliases. Behaviour depends ONLY on `wire_api` + `resource_override`, never on the literal request path.
+        """
         if resource_override != "" and not resource_override.strip():
             return JSONResponse(
                 status_code=400,
@@ -313,10 +640,17 @@ class GovernedInferenceProxy:
         bearer = self._extract_bearer(request)
         client_ip = self._extract_client_ip(request)
         user_agent = request.headers.get("User-Agent", "openai-sdk")
+        endpoint_path = request.url.path
+        # X-FG-Probe: synthetic health/acceptance traffic. Still REAL spend (counted in budgets); display/analytics flag only.
+        is_probe = _header_flag(request, "X-FG-Probe")
+        # X-FG-Dry-Run: NEVER call upstream; serve the governed sandbox/synthetic response and mark the row simulated.
+        dry_run_hdr = _header_flag(request, "X-FG-Dry-Run")
 
         try:
             body = await request.json()
         except Exception:
+            body = {}
+        if not isinstance(body, dict):
             body = {}
         raw_model_field = str(body.get("model", "text-embedding-3-small" if wire_api == "embeddings" else "gpt-5.4")).strip()
         explicit_resource = pinned_url_resource or request.headers.get("X-Foundry-Resource", "").strip()
@@ -341,47 +675,74 @@ class GovernedInferenceProxy:
                 raw_model_field = cand_rest
                 body["model"] = raw_model_field
         requested_model = raw_model_field
+        # The client's ORIGINAL requested model (persisted as ledger `requested_model`, even after economy fallback)
+        client_requested_model = raw_model_field
         is_stream = bool(body.get("stream", False)) and wire_api != "embeddings"
         target_region = request.headers.get("X-Foundry-Region")
 
-        # Sentinel L1 Pre-Auth Interception: Canary Trap Keys (`fg-vk-canary-*`) & Active IP Tarpit / Quarantine ($0 Foundry spend!)
+        def _rec(**kw: Any) -> dict[str, Any] | None:
+            base: dict[str, Any] = {
+                "client_ip": client_ip,
+                "geo_location": None,
+                "user_agent": user_agent,
+                "wire_api": wire_api,
+                "requested_model": client_requested_model,
+                "is_probe": is_probe,
+            }
+            base.update(kw)
+            return self._safe_record(**base)
+
+        # Resolve the VK FIRST so IP-level Sentinel countermeasures never trap a valid, active (non-frozen) employee key
+        # that merely shares an egress IP (corporate NAT / Cloudflare / CGNAT) with an attacker.
+        principal = self.db.find_principal_by_virtual_key(bearer) if bearer else None
+        principal_exp = str((principal or {}).get("expires_at") or "").strip()
+        vk_is_active_principal = bool(
+            principal and principal.get("status") == "active" and not (principal_exp and principal_exp <= utc_now_iso())
+        )
+
+        # Sentinel L1 Pre-Auth Interception: Canary Trap Keys (`fg-vk-canary-*`) always; IP Tarpit / Quarantine only for non-principals
         if self.sentinel is not None:
             early_intercept = self.sentinel.maybe_intercept_with_countermeasure(
                 client_ip=client_ip,
                 bearer=bearer,
                 principal_email="",
-                endpoint=request.url.path,
+                endpoint=endpoint_path,
                 user_agent=user_agent,
                 requested_model=requested_model,
                 wire_api=wire_api,
                 is_stream=is_stream,
+                check_ip_countermeasures=not vk_is_active_principal,
             )
             if early_intercept is not None:
                 return early_intercept
+            if vk_is_active_principal and hasattr(self.sentinel, "note_ip_countermeasure_bypass"):
+                try:
+                    self.sentinel.note_ip_countermeasure_bypass(
+                        client_ip=client_ip,
+                        principal_email=str(principal["email"]),
+                        endpoint=endpoint_path,
+                        user_agent=user_agent,
+                    )
+                except Exception:
+                    _LOG.debug("Sentinel bypass audit failed", exc_info=True)
 
-        principal = self.db.find_principal_by_virtual_key(bearer)
         if not principal:
             if self.sentinel is not None:
-                self.sentinel.observe_auth_failure(client_ip, request.url.path, user_agent, bearer[:12])
-            inv = self.telemetry.record_invocation(
+                self.sentinel.observe_auth_failure(client_ip, endpoint_path, user_agent, bearer[:12])
+            _rec(
                 principal_email="unknown-caller",
                 team="Unauthenticated",
-                client_ip=client_ip,
-                geo_location=None,
-                user_agent=user_agent,
                 auth_mode="unknown",
                 region=target_region or "eastus2",
                 resource_name="blocked-at-gateway",
                 deployment_name=requested_model,
                 model_name=requested_model,
-                wire_api=wire_api,
                 status_code=401,
                 ttft_ms=5,
                 latency_ms=8,
                 usage={},
                 prompt_preview="[Blocked: Invalid or Unknown Virtual Key]",
             )
-            self.alerts.evaluate_post_invocation(inv)
             return JSONResponse(
                 status_code=401,
                 content={"error": {"message": "Invalid or missing Foundry Guard Virtual Key", "code": "invalid_api_key"}},
@@ -389,25 +750,20 @@ class GovernedInferenceProxy:
 
         if principal["status"] != "active":
             err_code = "account_offboarded" if principal["status"] == "offboarded" else "principal_frozen"
-            inv = self.telemetry.record_invocation(
+            _rec(
                 principal_email=principal["email"],
                 team=principal["team"],
-                client_ip=client_ip,
-                geo_location=None,
-                user_agent=user_agent,
                 auth_mode=principal["auth_mode"],
                 region=target_region or "eastus2",
                 resource_name="blocked-by-killswitch",
                 deployment_name=requested_model,
                 model_name=requested_model,
-                wire_api=wire_api,
                 status_code=403,
                 ttft_ms=4,
                 latency_ms=7,
                 usage={},
                 prompt_preview=f"[Blocked: Principal {principal['status']}]",
             )
-            self.alerts.evaluate_post_invocation(inv)
             return JSONResponse(
                 status_code=403,
                 content={"error": {"message": f"Principal {principal['email']} is {principal['status']} by Foundry Guard JML policy.", "code": err_code}},
@@ -426,38 +782,36 @@ class GovernedInferenceProxy:
                 client_ip=client_ip,
                 bearer=bearer,
                 principal_email=str(principal["email"]),
-                endpoint=request.url.path,
+                endpoint=endpoint_path,
                 user_agent=user_agent,
                 requested_model=requested_model,
                 wire_api=wire_api,
                 is_stream=is_stream,
+                check_ip_countermeasures=False,
             )
             if p_intercept is not None:
                 return p_intercept
             self.sentinel.inspect_inference_metadata(
                 client_ip=client_ip,
                 principal_email=str(principal["email"]),
-                endpoint=request.url.path,
+                endpoint=endpoint_path,
                 user_agent=user_agent,
                 requested_model=requested_model,
-                body=body if isinstance(body, dict) else {},
+                body=body,
             )
 
         # Enforce Principal CIDR / IP Allowlist when configured
         allowed_ips = json.loads(principal["allowed_ips_json"] or "[]")
         if allowed_ips and not _ip_permitted(client_ip, allowed_ips):
-            self.telemetry.record_invocation(
+            _rec(
+                evaluate_alerts=False,
                 principal_email=principal["email"],
                 team=principal["team"],
-                client_ip=client_ip,
-                geo_location=None,
-                user_agent=user_agent,
                 auth_mode=principal["auth_mode"],
                 region=target_region or "eastus2",
                 resource_name="ip-allowlist-guard",
                 deployment_name=requested_model,
                 model_name=requested_model,
-                wire_api=wire_api,
                 status_code=403,
                 ttft_ms=4,
                 latency_ms=6,
@@ -474,25 +828,20 @@ class GovernedInferenceProxy:
         allowed_resources = json.loads(principal.get("allowed_resources_json") or '["*"]')
 
         if explicit_resource and "*" not in allowed_resources and explicit_resource not in allowed_resources:
-            inv = self.telemetry.record_invocation(
+            _rec(
                 principal_email=principal["email"],
                 team=principal["team"],
-                client_ip=client_ip,
-                geo_location=None,
-                user_agent=user_agent,
                 auth_mode=principal["auth_mode"],
                 region=target_region or (allowed_regions[0] if allowed_regions else "eastus2"),
                 resource_name="resource-isolation-guard",
                 deployment_name=requested_model,
                 model_name=requested_model,
-                wire_api=wire_api,
                 status_code=403,
                 ttft_ms=4,
                 latency_ms=7,
                 usage={},
                 prompt_preview=f"[Blocked: Resource {explicit_resource} outside allowed_resources for {principal['email']}]",
             )
-            self.alerts.evaluate_post_invocation(inv)
             return JSONResponse(
                 status_code=403,
                 content={"error": {"message": f"Tenant/Resource isolation blocks {principal['email']} from accessing Foundry resource '{explicit_resource}'.", "code": "resource_not_permitted"}},
@@ -500,34 +849,31 @@ class GovernedInferenceProxy:
 
         model_permitted = "*" in allowed_models or requested_model in allowed_models
         if not model_permitted:
+            # Alias grant: permitted when ANY deployment matching the requested name is itself granted (by deployment or
+            # model name). Routing below is then restricted to exactly those granted deployments.
             with self.db.connect() as conn:
-                dep_alias_match = conn.execute(
-                    "SELECT model_name, deployment_name FROM foundry_deployments WHERE deployment_name = ? OR model_name = ? LIMIT 1",
+                dep_alias_rows = conn.execute(
+                    "SELECT model_name, deployment_name FROM foundry_deployments WHERE deployment_name = ? OR model_name = ?",
                     (requested_model, requested_model),
-                ).fetchone()
-            if dep_alias_match and (dep_alias_match["model_name"] in allowed_models or dep_alias_match["deployment_name"] in allowed_models):
+                ).fetchall()
+            if any(r["model_name"] in allowed_models or r["deployment_name"] in allowed_models for r in dep_alias_rows):
                 model_permitted = True
 
         if not model_permitted:
-            inv = self.telemetry.record_invocation(
+            _rec(
                 principal_email=principal["email"],
                 team=principal["team"],
-                client_ip=client_ip,
-                geo_location=None,
-                user_agent=user_agent,
                 auth_mode=principal["auth_mode"],
                 region=target_region or (allowed_regions[0] if allowed_regions else "eastus2"),
                 resource_name="least-privilege-guard",
                 deployment_name=requested_model,
                 model_name=requested_model,
-                wire_api=wire_api,
                 status_code=403,
                 ttft_ms=5,
                 latency_ms=9,
                 usage={},
                 prompt_preview=f"[Blocked: Model {requested_model} not granted to {principal['email']}]",
             )
-            self.alerts.evaluate_post_invocation(inv)
             return JSONResponse(
                 status_code=403,
                 content={"error": {"message": f"Least-privilege policy blocks {principal['email']} from invoking model '{requested_model}'. Allowed: {allowed_models}", "code": "model_not_permitted"}},
@@ -619,10 +965,22 @@ class GovernedInferenceProxy:
         if daily_cap > 0 and spent_today >= 0.80 * daily_cap:
             budget_extra_hdrs["X-FG-Budget-Warn"] = "80pct"
 
+        # Exactly ONE release per SUCCESSFUL reservation (per-request flag), performed when the request finishes:
+        # non-stream -> outer `finally`; stream -> the SSE generator `finally` (or the guarded response's close hook).
+        reservation = {"active": False}
+        principal_email_key = str(principal["email"])
+
+        def _release_reservation() -> None:
+            if reservation["active"]:
+                reservation["active"] = False
+                self.limiter.release_budget(principal_email_key, est_req_cost)
+
         ok_budget, budget_msg = self.limiter.reserve_budget(
             principal["email"], spent_today, spent_month, daily_cap, monthly_cap, est_req_cost
         )
-        if not ok_budget:
+        if ok_budget:
+            reservation["active"] = True
+        else:
             fallback_mdl = str(principal.get("economy_fallback_model") or "").strip()
             resolved_fb = ""
             if fallback_mdl and spent_today < (daily_cap * 1.50):
@@ -639,23 +997,21 @@ class GovernedInferenceProxy:
                             resolved_fb = dn
                             break
             if resolved_fb and resolved_fb != requested_model:
+                # Economy fallback proceeds WITHOUT a reservation -> nothing to release later.
                 orig_model = requested_model
                 requested_model = resolved_fb
                 body["model"] = resolved_fb
                 budget_extra_hdrs["X-FG-Budget-Fallback"] = f"{orig_model}->{resolved_fb}"
             else:
-                self.telemetry.record_invocation(
+                _rec(
+                    evaluate_alerts=False,
                     principal_email=principal["email"],
                     team=principal["team"],
-                    client_ip=client_ip,
-                    geo_location=None,
-                    user_agent=user_agent,
                     auth_mode=principal["auth_mode"],
                     region=target_region or (allowed_regions[0] if allowed_regions else "eastus2"),
                     resource_name="budget-guard",
                     deployment_name=requested_model,
                     model_name=requested_model,
-                    wire_api=wire_api,
                     status_code=429,
                     ttft_ms=3,
                     latency_ms=5,
@@ -668,24 +1024,22 @@ class GovernedInferenceProxy:
                     content={"error": {"message": f"{budget_msg} (You can request a temporary Burst Grant in /?portal=me)", "code": "budget_exceeded"}},
                 )
 
+        stream_handoff = False
         try:
             # Atomic Sliding-Window Rate Limit Check
             allowed_rate, rate_meta = self.limiter.check_and_consume(
                 principal["id"], int(principal["rpm_limit"]), int(principal["tpm_limit"]), est_tokens=est_tokens
             )
             if not allowed_rate:
-                self.telemetry.record_invocation(
+                _rec(
+                    evaluate_alerts=False,
                     principal_email=principal["email"],
                     team=principal["team"],
-                    client_ip=client_ip,
-                    geo_location=None,
-                    user_agent=user_agent,
                     auth_mode=principal["auth_mode"],
                     region=target_region or "eastus2",
                     resource_name="rate-limiter-guard",
                     deployment_name=requested_model,
                     model_name=requested_model,
-                    wire_api=wire_api,
                     status_code=429,
                     ttft_ms=3,
                     latency_ms=5,
@@ -710,75 +1064,50 @@ class GovernedInferenceProxy:
                     },
                 )
 
-            # Resolve Candidate Deployments Strictly Within Permitted Regions AND Permitted Resources (Zero Cross-Tenant Bleed!)
-            with self.db.connect() as conn:
-                all_matching_deps = [
-                    dict(r)
-                    for r in conn.execute(
-                        "SELECT * FROM foundry_deployments WHERE deployment_name = ? OR model_name = ? ORDER BY capacity_tpm_k DESC",
-                        (requested_model, requested_model),
-                    ).fetchall()
-                ]
-                region_filtered = [
-                    d for d in all_matching_deps if (not allowed_regions or d["region"] in allowed_regions)
-                ]
-                if not region_filtered and all_matching_deps and allowed_regions:
-                    return JSONResponse(
+            # Resolve Candidate Deployments Strictly Within Permitted Regions, Resources AND Models (Zero Cross-Tenant Bleed!)
+            cand_deps, res_lookup, cand_err, model_filter_blocked = self._resolve_candidate_deployments(
+                principal=principal,
+                requested_model=requested_model,
+                allowed_models=allowed_models,
+                allowed_regions=allowed_regions,
+                allowed_resources=allowed_resources,
+                explicit_resource=explicit_resource,
+                target_region=target_region,
+            )
+            if cand_err is not None:
+                if model_filter_blocked:
+                    _rec(
+                        principal_email=principal["email"],
+                        team=principal["team"],
+                        auth_mode=principal["auth_mode"],
+                        region=target_region or (allowed_regions[0] if allowed_regions else "eastus2"),
+                        resource_name="least-privilege-guard",
+                        deployment_name=requested_model,
+                        model_name=requested_model,
                         status_code=403,
-                        content={
-                            "error": {
-                                "message": f"Model '{requested_model}' is only deployed in '{all_matching_deps[0]['region']}', outside permitted regions {allowed_regions}.",
-                                "code": "region_not_permitted",
-                            }
-                        },
+                        ttft_ms=5,
+                        latency_ms=9,
+                        usage={},
+                        prompt_preview=f"[Blocked: No granted deployment routes {requested_model} for {principal['email']}]",
                     )
-
-                cand_deps = [
-                    d
-                    for d in region_filtered
-                    if ("*" in allowed_resources or d["resource_name"] in allowed_resources)
-                    and (not explicit_resource or d["resource_name"] == explicit_resource)
-                ]
-                if not cand_deps and region_filtered and "*" not in allowed_resources:
-                    return JSONResponse(
-                        status_code=403,
-                        content={
-                            "error": {
-                                "message": f"Tenant/Resource boundary blocks {principal['email']} from invoking '{requested_model}' on unpermitted Azure resource '{region_filtered[0]['resource_name']}'. Allowed resources: {allowed_resources}",
-                                "code": "resource_not_permitted",
-                            }
-                        },
-                    )
-                if explicit_resource and not cand_deps:
-                    return JSONResponse(
-                        status_code=404,
-                        content={
-                            "error": {
-                                "message": f"Model '{requested_model}' is not deployed on pinned Foundry resource '{explicit_resource}'.",
-                                "code": "model_not_found_on_resource",
-                            }
-                        },
-                    )
-
-                if target_region and cand_deps:
-                    cand_deps.sort(key=lambda d: 0 if d["region"] == target_region else 1)
-
-                res_lookup = {
-                    r["id"]: dict(r)
-                    for r in conn.execute("SELECT * FROM foundry_resources").fetchall()
-                }
+                return cand_err
 
             primary_dep = cand_deps[0] if cand_deps else None
             resolved_region = primary_dep["region"] if primary_dep else (target_region or (allowed_regions[0] if allowed_regions else "eastus2"))
             resolved_resource = primary_dep["resource_name"] if primary_dep else "foundry-eastus2-prod"
             resolved_model = primary_dep["model_name"] if primary_dep else requested_model
+            # The deployment we ACTUALLY route to (persisted as ledger `deployment_name`; updated on failover)
+            routed_deployment = primary_dep["deployment_name"] if primary_dep else requested_model
             res_row = res_lookup.get(primary_dep["resource_id"], {}) if primary_dep else {}
 
             is_demo = self._is_demo_sandbox_mode()
-            upstream = self._build_upstream_target(res_row, primary_dep["deployment_name"] if primary_dep else requested_model, wire_api) if res_row else None
+            upstream = (
+                self._build_upstream_target(res_row, routed_deployment, wire_api)
+                if (res_row and not dry_run_hdr)
+                else None
+            )
 
-            # Strict Live Honesty: in azure_live mode (unless X-FG-Dry-Run: true), NEVER silently return fake twin text!
-            dry_run_hdr = request.headers.get("X-FG-Dry-Run", "").lower() == "true"
+            # Strict Live Honesty: in azure_live mode (unless X-FG-Dry-Run), NEVER silently return fake twin text!
             if not is_demo and not dry_run_hdr and upstream is None:
                 return JSONResponse(
                     status_code=503,
@@ -793,161 +1122,203 @@ class GovernedInferenceProxy:
             # Real Upstream Forwarding (with Cross-Region 429/503 Failover & 100% SSE Token Accounting)
             if upstream is not None:
                 client = self._get_async_client()
-                upstream_url, upstream_headers = upstream
+                upstream_url = upstream[0]
+                upstream_headers = self._with_client_protocol_headers(upstream[1], request, wire_api)
 
                 if is_stream:
                     if wire_api == "chat":
                         body["stream_options"] = {**(body.get("stream_options") or {}), "include_usage": True}
 
-                    # Pre-flight stream open so upstream 401/429/500 errors return real HTTP status codes (and failover on 429!)
-                    req_stream = client.build_request("POST", upstream_url, headers=upstream_headers, json=body)
-                    resp = await client.send(req_stream, stream=True)
+                    try:
+                        # Pre-flight stream open so upstream 401/429/500 errors return real HTTP status codes (and failover on 429!)
+                        req_stream = client.build_request(
+                            "POST", upstream_url, headers=upstream_headers, json=self._body_for_target(body, upstream_url, routed_deployment)
+                        )
+                        resp = await client.send(req_stream, stream=True)
 
-                    # Dual-Path Responses API Fallback for preview Azure deployments (`/openai/v1/responses` -> `/openai/responses?api-version=2025-04-01-preview`)
-                    if wire_api == "responses" and resp.status_code in (400, 404):
-                        peek_err = (await resp.aread()).decode("utf-8", errors="ignore")
-                        await resp.aclose()
-                        if resp.status_code == 404 or "OperationNotSupported" in peek_err or "Resource not found" in peek_err:
-                            fb_up = self._build_upstream_target(
-                                res_row,
-                                primary_dep["deployment_name"] if primary_dep else requested_model,
-                                "responses",
-                                legacy_responses_fallback=True,
-                            )
-                            if fb_up is not None:
-                                req_stream_fb = client.build_request("POST", fb_up[0], headers=fb_up[1], json=body)
-                                resp = await client.send(req_stream_fb, stream=True)
-                        else:
-                            elapsed_ms = max(15, int((time.perf_counter() - t0) * 1000))
-                            try:
-                                err_j0 = json.loads(peek_err)
-                            except Exception:
-                                err_j0 = {"error": {"message": peek_err[:300]}}
-                            return JSONResponse(status_code=resp.status_code, content=err_j0)
+                        # Dual-Path Responses API Fallback for preview Azure deployments (`/openai/v1/responses` -> `/openai/responses?api-version=2025-04-01-preview`)
+                        if wire_api == "responses" and resp.status_code in (400, 404):
+                            peek_err = (await resp.aread()).decode("utf-8", errors="ignore")
+                            await resp.aclose()
+                            if resp.status_code == 404 or "OperationNotSupported" in peek_err or "Resource not found" in peek_err:
+                                fb_up = self._build_upstream_target(res_row, routed_deployment, "responses", legacy_responses_fallback=True)
+                                if fb_up is not None:
+                                    req_stream_fb = client.build_request(
+                                        "POST",
+                                        fb_up[0],
+                                        headers=self._with_client_protocol_headers(fb_up[1], request, wire_api),
+                                        json=self._body_for_target(body, fb_up[0], routed_deployment),
+                                    )
+                                    resp = await client.send(req_stream_fb, stream=True)
+                            else:
+                                try:
+                                    err_j0 = json.loads(peek_err)
+                                except Exception:
+                                    err_j0 = {"error": {"message": peek_err[:300]}}
+                                return JSONResponse(status_code=resp.status_code, content=err_j0)
 
-                    if resp.status_code in (429, 503) and len(cand_deps) > 1:
-                        await resp.aclose()
-                        alt_dep = cand_deps[1]
-                        alt_res = res_lookup.get(alt_dep["resource_id"], {})
-                        alt_up = self._build_upstream_target(alt_res, alt_dep["deployment_name"], wire_api)
-                        if alt_up is not None:
-                            resolved_region = alt_dep["region"]
-                            resolved_resource = alt_dep["resource_name"]
-                            resolved_model = alt_dep["model_name"]
-                            req_stream2 = client.build_request("POST", alt_up[0], headers=alt_up[1], json=body)
-                            resp = await client.send(req_stream2, stream=True)
+                        if resp.status_code in (429, 503) and len(cand_deps) > 1:
+                            alt_dep = cand_deps[1]
+                            alt_res = res_lookup.get(alt_dep["resource_id"], {})
+                            alt_up = self._build_upstream_target(alt_res, alt_dep["deployment_name"], wire_api)
+                            if alt_up is not None:
+                                await resp.aclose()
+                                resolved_region = alt_dep["region"]
+                                resolved_resource = alt_dep["resource_name"]
+                                resolved_model = alt_dep["model_name"]
+                                routed_deployment = alt_dep["deployment_name"]
+                                req_stream2 = client.build_request(
+                                    "POST",
+                                    alt_up[0],
+                                    headers=self._with_client_protocol_headers(alt_up[1], request, wire_api),
+                                    json=self._body_for_target(body, alt_up[0], routed_deployment),
+                                )
+                                resp = await client.send(req_stream2, stream=True)
+                    except httpx.HTTPError as exc:
+                        elapsed_ms = max(20, int((time.perf_counter() - t0) * 1000))
+                        _rec(
+                            evaluate_alerts=False,
+                            principal_email=principal["email"],
+                            team=principal["team"],
+                            auth_mode=principal["auth_mode"],
+                            region=resolved_region,
+                            resource_name=resolved_resource,
+                            deployment_name=routed_deployment,
+                            model_name=resolved_model,
+                            status_code=502,
+                            ttft_ms=elapsed_ms,
+                            latency_ms=elapsed_ms,
+                            usage={},
+                            prompt_preview=f"[Live Upstream 502 Error: {exc.__class__.__name__}]",
+                        )
+                        return JSONResponse(status_code=502, content={"error": {"message": f"Upstream Azure Foundry error: {exc}", "code": "upstream_error"}})
 
                     if resp.status_code >= 400:
                         err_bytes = await resp.aread()
-                        await resp.aclose()
+                        try:
+                            await resp.aclose()
+                        except Exception:
+                            pass
                         elapsed_ms = max(15, int((time.perf_counter() - t0) * 1000))
                         try:
                             err_json = json.loads(err_bytes.decode("utf-8", errors="replace"))
                         except Exception:
                             err_json = {"error": {"message": err_bytes.decode("utf-8", errors="replace")[:300]}}
-                        inv = self.telemetry.record_invocation(
+                        _rec(
                             principal_email=principal["email"],
                             team=principal["team"],
-                            client_ip=client_ip,
-                            geo_location=None,
-                            user_agent=user_agent,
                             auth_mode=principal["auth_mode"],
                             region=resolved_region,
                             resource_name=resolved_resource,
-                            deployment_name=requested_model,
+                            deployment_name=routed_deployment,
                             model_name=resolved_model,
-                            wire_api=wire_api,
                             status_code=resp.status_code,
                             ttft_ms=elapsed_ms,
                             latency_ms=elapsed_ms,
                             usage={},
                             prompt_preview=f"[Live Upstream Error HTTP {resp.status_code}]",
                         )
-                        self.alerts.evaluate_post_invocation(inv)
                         return JSONResponse(status_code=resp.status_code, content=err_json)
 
-                    # Release pre-flight reservation inside generator's finally block!
-                    reserved_released = {"done": False}
-                    self.limiter.release_budget(principal["email"], est_req_cost)
-                    reserved_released["done"] = True
+                    upstream_resp = resp
+                    s_region, s_resource, s_model, s_dep = resolved_region, resolved_resource, resolved_model, routed_deployment
+                    # Shared accounting state: survives even if the generator is never started / never finalized.
+                    st: dict[str, Any] = {
+                        "merged": {},
+                        "delta_chars": 0,
+                        "final_usage_seen": False,
+                        "ttft": None,
+                        "written": False,
+                    }
+
+                    def _finish_stream(aborted: bool) -> None:
+                        # 1) ledger row FIRST (synchronous; must not depend on awaiting the upstream close)
+                        if not st["written"]:
+                            st["written"] = True
+                            total_ms = max(20, int((time.perf_counter() - t0) * 1000))
+                            usage_final, usage_src = finalize_stream_usage(
+                                st["merged"],
+                                int(st["delta_chars"]),
+                                est_tokens,
+                                aborted=aborted,
+                                final_usage_seen=bool(st["final_usage_seen"]),
+                            )
+                            if usage_src == "estimated":
+                                tag = "[Live Aborted Stream Estimated]" if aborted else "[Live Streamed Azure Foundry Inference · usage estimated]"
+                            elif usage_src == "missing":
+                                tag = "[Live Stream Closed Without Usage]"
+                            else:
+                                tag = "[Live Streamed Azure Foundry Inference]"
+                            _rec(
+                                principal_email=principal["email"],
+                                team=principal["team"],
+                                auth_mode=principal["auth_mode"],
+                                region=s_region,
+                                resource_name=s_resource,
+                                deployment_name=s_dep,
+                                model_name=s_model,
+                                status_code=upstream_resp.status_code,
+                                ttft_ms=st["ttft"] or total_ms,
+                                latency_ms=total_ms,
+                                usage=usage_final,
+                                usage_source=usage_src,
+                                prompt_preview=tag,
+                            )
+                        # 2) exactly-once budget reservation release
+                        _release_reservation()
 
                     async def _sse_generator() -> AsyncIterator[bytes]:
-                        ttft_recorded = None
-                        merged_usage: dict[str, Any] = {}
-                        delta_chars = 0
                         stream_aborted = False
                         try:
-                            async for line in resp.aiter_lines():
-                                if ttft_recorded is None and line:
-                                    ttft_recorded = max(10, int((time.perf_counter() - t0) * 1000))
-                                if line.startswith("data: ") and line[6:].strip() != "[DONE]":
-                                    try:
-                                        evt = json.loads(line[6:])
-                                        # Merge OpenAI Chat, Responses API, and Anthropic Claude split usage frames!
-                                        for u_cand in (
-                                            evt.get("usage"),
-                                            (evt.get("response") or {}).get("usage") if isinstance(evt.get("response"), dict) else None,
-                                            (evt.get("message") or {}).get("usage") if isinstance(evt.get("message"), dict) else None,
-                                        ):
-                                            if isinstance(u_cand, dict):
-                                                merged_usage.update(u_cand)
-                                        # Track streamed text delta characters in case caller presses Esc mid-stream
-                                        if isinstance(evt.get("delta"), str):
-                                            delta_chars += len(evt["delta"])
-                                        elif isinstance(evt.get("delta"), dict):
-                                            delta_chars += len(str(evt["delta"].get("text") or ""))
-                                        for ch in evt.get("choices") or []:
-                                            delta_chars += len(str((ch.get("delta") or {}).get("content") or ""))
-                                    except Exception:
-                                        pass
+                            async for line in upstream_resp.aiter_lines():
+                                if st["ttft"] is None and line:
+                                    st["ttft"] = max(10, int((time.perf_counter() - t0) * 1000))
+                                if line.startswith("data:"):
+                                    payload_txt = line[5:].strip()
+                                    if payload_txt and payload_txt != "[DONE]":
+                                        try:
+                                            evt = json.loads(payload_txt)
+                                            if isinstance(evt, dict):
+                                                st["delta_chars"] += _sse_delta_chars(evt)
+                                                if _merge_sse_usage(st["merged"], evt):
+                                                    st["final_usage_seen"] = True
+                                        except Exception:
+                                            pass
                                 yield (line + "\n").encode("utf-8")
                         except BaseException:
                             stream_aborted = True
                             raise
                         finally:
-                            await resp.aclose()
-                            total_ms = max(20, int((time.perf_counter() - t0) * 1000))
-                            if not merged_usage and delta_chars > 0:
-                                merged_usage = {
-                                    "uncached_input_tokens": est_tokens,
-                                    "cache_read_tokens": 0,
-                                    "cache_write_tokens": 0,
-                                    "output_tokens": max(1, (delta_chars + 3) // 4),
-                                }
-                            tag = "[Live Aborted Stream Estimated]" if (stream_aborted and delta_chars > 0) else "[Live Streamed Azure Foundry Inference]"
-                            inv = self.telemetry.record_invocation(
-                                principal_email=principal["email"],
-                                team=principal["team"],
-                                client_ip=client_ip,
-                                geo_location=None,
-                                user_agent=user_agent,
-                                auth_mode=principal["auth_mode"],
-                                region=resolved_region,
-                                resource_name=resolved_resource,
-                                deployment_name=requested_model,
-                                model_name=resolved_model,
-                                wire_api=wire_api,
-                                status_code=resp.status_code,
-                                ttft_ms=ttft_recorded or total_ms,
-                                latency_ms=total_ms,
-                                usage=merged_usage,
-                                prompt_preview=tag,
-                            )
-                            self.alerts.evaluate_post_invocation(inv)
+                            _finish_stream(stream_aborted)
+                            try:
+                                await upstream_resp.aclose()
+                            except Exception:
+                                pass
 
-                    return StreamingResponse(
+                    async def _on_stream_close() -> None:
+                        # Body iterator never started or was abandoned mid-flight (client disconnect): account once, release once.
+                        _finish_stream(True)
+                        try:
+                            await upstream_resp.aclose()
+                        except Exception:
+                            pass
+
+                    stream_handoff = True
+                    return _GuardedStreamingResponse(
                         _sse_generator(),
                         media_type="text/event-stream",
                         headers={
-                            "X-Foundry-Resource": resolved_resource,
-                            "X-Foundry-Region": resolved_region,
+                            "X-Foundry-Resource": s_resource,
+                            "X-Foundry-Region": s_region,
                             "Cache-Control": "no-cache, no-transform",
                             "X-Accel-Buffering": "no",
                             **budget_extra_hdrs,
                         },
+                        on_close=_on_stream_close,
                     )
 
                 # Non-streaming real upstream request (with max_completion_tokens normalization, Chat->Responses bridge & Cross-Region 429/503 Failover)
+                bridge_result: tuple[dict[str, Any], dict[str, Any]] | None = None
                 try:
                     req_body = dict(body)
                     if wire_api == "chat" and "max_tokens" in req_body and "max_completion_tokens" not in req_body:
@@ -955,18 +1326,20 @@ class GovernedInferenceProxy:
                         if any(k in m_low for k in ("gpt-5", "gpt-6", "o1", "o3", "o4", "sol", "astra", "terra", "luna")):
                             req_body["max_completion_tokens"] = req_body.pop("max_tokens")
 
-                    resp = await client.post(upstream_url, headers=upstream_headers, json=req_body)
+                    routed_res_row = res_row
+                    resp = await client.post(
+                        upstream_url, headers=upstream_headers, json=self._body_for_target(req_body, upstream_url, routed_deployment)
+                    )
                     if wire_api == "responses" and resp.status_code in (400, 404) and (
                         resp.status_code == 404 or "OperationNotSupported" in resp.text or "Resource not found" in resp.text
                     ):
-                        fb_up_sync = self._build_upstream_target(
-                            res_row,
-                            primary_dep["deployment_name"] if primary_dep else requested_model,
-                            "responses",
-                            legacy_responses_fallback=True,
-                        )
+                        fb_up_sync = self._build_upstream_target(res_row, routed_deployment, "responses", legacy_responses_fallback=True)
                         if fb_up_sync is not None:
-                            resp = await client.post(fb_up_sync[0], headers=fb_up_sync[1], json=req_body)
+                            resp = await client.post(
+                                fb_up_sync[0],
+                                headers=self._with_client_protocol_headers(fb_up_sync[1], request, wire_api),
+                                json=self._body_for_target(req_body, fb_up_sync[0], routed_deployment),
+                            )
                     if resp.status_code in (429, 503) and len(cand_deps) > 1:
                         alt_dep = cand_deps[1]
                         alt_res = res_lookup.get(alt_dep["resource_id"], {})
@@ -975,18 +1348,20 @@ class GovernedInferenceProxy:
                             resolved_region = alt_dep["region"]
                             resolved_resource = alt_dep["resource_name"]
                             resolved_model = alt_dep["model_name"]
-                            resp = await client.post(alt_up[0], headers=alt_up[1], json=req_body)
+                            routed_deployment = alt_dep["deployment_name"]
+                            routed_res_row = alt_res
+                            resp = await client.post(
+                                alt_up[0],
+                                headers=self._with_client_protocol_headers(alt_up[1], request, wire_api),
+                                json=self._body_for_target(req_body, alt_up[0], routed_deployment),
+                            )
 
                     # Automatic Chat -> /openai/v1/responses Protocol Bridge for Responses-only Foundry models (e.g. gpt-6-astra, gpt-6.2-astra, gpt-5.3-codex)
                     if wire_api == "chat" and resp.status_code in (400, 404) and "OperationNotSupported" in resp.text:
-                        r_up = self._build_upstream_target(
-                            res_row,
-                            primary_dep["deployment_name"] if primary_dep else requested_model,
-                            "responses",
-                        )
+                        r_up = self._build_upstream_target(routed_res_row, routed_deployment, "responses")
                         if r_up is not None:
                             r_payload: dict[str, Any] = {
-                                "model": primary_dep["deployment_name"] if primary_dep else requested_model,
+                                "model": routed_deployment,
                                 "input": req_body.get("messages") or "ping",
                             }
                             max_out = req_body.get("max_completion_tokens") or req_body.get("max_tokens")
@@ -1027,73 +1402,27 @@ class GovernedInferenceProxy:
                                         "total_tokens": in_tok + out_tok,
                                     },
                                 }
-                                elapsed_ms = max(20, int((time.perf_counter() - t0) * 1000))
-                                inv = self.telemetry.record_invocation(
-                                    principal_email=principal["email"],
-                                    team=principal["team"],
-                                    client_ip=client_ip,
-                                    geo_location=None,
-                                    user_agent=user_agent,
-                                    auth_mode=principal["auth_mode"],
-                                    region=resolved_region,
-                                    resource_name=resolved_resource,
-                                    deployment_name=requested_model,
-                                    model_name=resolved_model,
-                                    wire_api="responses",
-                                    status_code=200,
-                                    ttft_ms=int(elapsed_ms * 0.35),
-                                    latency_ms=elapsed_ms,
-                                    usage=r_usage,
-                                    prompt_preview="[Live Azure Foundry Inference · Auto Chat->Responses]",
-                                )
-                                self.alerts.evaluate_post_invocation(inv)
-                                return JSONResponse(
-                                    status_code=200,
-                                    headers={"X-Foundry-Resource": resolved_resource, "X-Foundry-Region": resolved_region},
-                                    content=synth_chat,
-                                )
+                                bridge_result = (synth_chat, r_usage)
 
-                    elapsed_ms = max(20, int((time.perf_counter() - t0) * 1000))
-                    resp_json = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {"raw": resp.text}
-                    usage_obj = resp_json.get("usage") if isinstance(resp_json, dict) else {}
-                    inv = self.telemetry.record_invocation(
-                        principal_email=principal["email"],
-                        team=principal["team"],
-                        client_ip=client_ip,
-                        geo_location=None,
-                        user_agent=user_agent,
-                        auth_mode=principal["auth_mode"],
-                        region=resolved_region,
-                        resource_name=resolved_resource,
-                        deployment_name=requested_model,
-                        model_name=resolved_model,
-                        wire_api=wire_api,
-                        status_code=resp.status_code,
-                        ttft_ms=int(elapsed_ms * 0.35),
-                        latency_ms=elapsed_ms,
-                        usage=usage_obj or {},
-                        prompt_preview="[Live Azure Foundry Inference]",
-                    )
-                    self.alerts.evaluate_post_invocation(inv)
-                    return JSONResponse(
-                        status_code=resp.status_code,
-                        headers={"X-Foundry-Resource": resolved_resource, "X-Foundry-Region": resolved_region, **budget_extra_hdrs},
-                        content=resp_json,
-                    )
+                    if bridge_result is None:
+                        if resp.headers.get("content-type", "").startswith("application/json"):
+                            try:
+                                resp_json = resp.json()
+                            except ValueError:
+                                resp_json = {"raw": resp.text[:4000]}
+                        else:
+                            resp_json = {"raw": resp.text}
                 except Exception as exc:
                     elapsed_ms = max(20, int((time.perf_counter() - t0) * 1000))
-                    self.telemetry.record_invocation(
+                    _rec(
+                        evaluate_alerts=False,
                         principal_email=principal["email"],
                         team=principal["team"],
-                        client_ip=client_ip,
-                        geo_location=None,
-                        user_agent=user_agent,
                         auth_mode=principal["auth_mode"],
                         region=resolved_region,
                         resource_name=resolved_resource,
-                        deployment_name=requested_model,
+                        deployment_name=routed_deployment,
                         model_name=resolved_model,
-                        wire_api=wire_api,
                         status_code=502,
                         ttft_ms=elapsed_ms,
                         latency_ms=elapsed_ms,
@@ -1102,7 +1431,58 @@ class GovernedInferenceProxy:
                     )
                     return JSONResponse(status_code=502, content={"error": {"message": f"Upstream Azure Foundry error: {exc}", "code": "upstream_error"}})
 
-            # Demo Sandbox / Explicit Dry-Run Simulation
+                # Ledger accounting happens OUTSIDE the upstream try-block: a ledger/DB failure is logged by `_safe_record`
+                # and can never turn a real upstream 200 (already billed by Azure) into a gateway 502.
+                elapsed_ms = max(20, int((time.perf_counter() - t0) * 1000))
+                if bridge_result is not None:
+                    synth_chat, r_usage = bridge_result
+                    _rec(
+                        principal_email=principal["email"],
+                        team=principal["team"],
+                        auth_mode=principal["auth_mode"],
+                        region=resolved_region,
+                        resource_name=resolved_resource,
+                        deployment_name=routed_deployment,
+                        model_name=resolved_model,
+                        wire_api="responses",
+                        status_code=200,
+                        ttft_ms=int(elapsed_ms * 0.35),
+                        latency_ms=elapsed_ms,
+                        usage=r_usage,
+                        usage_source="upstream" if r_usage else "missing",
+                        prompt_preview="[Live Azure Foundry Inference · Auto Chat->Responses]",
+                    )
+                    return JSONResponse(
+                        status_code=200,
+                        headers={"X-Foundry-Resource": resolved_resource, "X-Foundry-Region": resolved_region},
+                        content=synth_chat,
+                    )
+
+                usage_obj = resp_json.get("usage") if isinstance(resp_json, dict) else {}
+                if not isinstance(usage_obj, dict):
+                    usage_obj = {}
+                _rec(
+                    principal_email=principal["email"],
+                    team=principal["team"],
+                    auth_mode=principal["auth_mode"],
+                    region=resolved_region,
+                    resource_name=resolved_resource,
+                    deployment_name=routed_deployment,
+                    model_name=resolved_model,
+                    status_code=resp.status_code,
+                    ttft_ms=int(elapsed_ms * 0.35),
+                    latency_ms=elapsed_ms,
+                    usage=usage_obj,
+                    usage_source="upstream" if usage_obj else "missing",
+                    prompt_preview="[Live Azure Foundry Inference]",
+                )
+                return JSONResponse(
+                    status_code=resp.status_code,
+                    headers={"X-Foundry-Resource": resolved_resource, "X-Foundry-Region": resolved_region, **budget_extra_hdrs},
+                    content=resp_json,
+                )
+
+            # Demo Sandbox / Explicit Dry-Run Simulation (NEVER touches upstream)
             est_in = max(120, est_tokens * 2)
             cached_hit = int(est_in * 0.65) if wire_api != "embeddings" else 0
             out_toks = 0 if wire_api == "embeddings" else 180
@@ -1113,27 +1493,27 @@ class GovernedInferenceProxy:
                 "output_tokens": out_toks,
                 "output_tokens_details": {"reasoning_tokens": 40 if ("gpt-5" in resolved_model or "gpt-6" in resolved_model) else 0},
             }
-            inv = self.telemetry.record_invocation(
+            # `[Governed Sandbox Inference]` is the marker `is_simulated_row()` uses to flag simulated ledger rows
+            inv = _rec(
                 principal_email=principal["email"],
                 team=principal["team"],
-                client_ip=client_ip,
-                geo_location=None,
-                user_agent=user_agent,
                 auth_mode=principal["auth_mode"],
                 region=resolved_region,
                 resource_name=resolved_resource,
-                deployment_name=requested_model,
+                deployment_name=routed_deployment,
                 model_name=resolved_model,
-                wire_api=wire_api,
                 status_code=200,
                 ttft_ms=min(elapsed_ms, 95),
                 latency_ms=elapsed_ms,
                 usage=usage_payload,
-                prompt_preview="[Governed Sandbox Inference]",
+                usage_source="estimated",
+                prompt_preview="[Governed Sandbox Inference] X-FG-Dry-Run simulated" if dry_run_hdr else "[Governed Sandbox Inference]",
             )
-            self.alerts.evaluate_post_invocation(inv)
+            inv_info = inv or {"id": "", "cost_usd": 0.0, "cache_savings_usd": 0.0}
 
             res_hdrs = {"X-Foundry-Resource": resolved_resource, "X-Foundry-Region": resolved_region, **budget_extra_hdrs}
+            if dry_run_hdr:
+                res_hdrs["X-FG-Dry-Run"] = "simulated"
 
             if is_stream:
                 async def _twin_sse() -> AsyncIterator[bytes]:
@@ -1182,7 +1562,7 @@ class GovernedInferenceProxy:
                         "region": resolved_region,
                         "output_text": f"[Foundry Guard Governed Response via {resolved_region}/{requested_model}] Request verified under {principal['auth_mode']}.",
                         "usage": usage_payload,
-                        "foundry_guard": {"invocation_id": inv["id"], "cost_usd": inv["cost_usd"], "cache_savings_usd": inv["cache_savings_usd"]},
+                        "foundry_guard": {"invocation_id": inv_info["id"], "cost_usd": inv_info["cost_usd"], "cache_savings_usd": inv_info["cache_savings_usd"]},
                     },
                 )
             return JSONResponse(
@@ -1210,4 +1590,200 @@ class GovernedInferenceProxy:
                 }
             )
         finally:
-            self.limiter.release_budget(principal["email"], est_req_cost)
+            # Streaming requests hand the single release over to the SSE generator / close hook.
+            if not stream_handoff:
+                _release_reservation()
+
+    async def handle_count_tokens(self, request: Request, pinned_resource: str | None = None) -> Response:
+        """
+        Anthropic `POST /v1/messages/count_tokens` (and `/anthropic/v1/...`, `/res/{name}/...` aliases).
+        Same VK authentication + frozen/expiry/IP/resource/model/region gates and deployment resolution as
+        `handle_request(wire_api="messages")`, then POSTs to `{endpoint}/anthropic/v1/messages/count_tokens` with
+        server-side upstream auth + anthropic headers. Writes NO ledger cost. Returns upstream status/body verbatim
+        (upstream 404 -> JSON 404 `{"error":{"type":"not_found_error","message":...}}`).
+        """
+
+        def _anth_err(status: int, err_type: str, message: str, code: str = "") -> JSONResponse:
+            err: dict[str, Any] = {"type": err_type, "message": message}
+            if code:
+                err["code"] = code
+            return JSONResponse(status_code=status, content={"type": "error", "error": err})
+
+        if pinned_resource is not None and not str(pinned_resource).strip():
+            return _anth_err(400, "invalid_request_error", "Pinned resource name cannot be empty.", "invalid_pinned_resource")
+        pinned_url_resource = str(pinned_resource or "").strip()
+        bearer = self._extract_bearer(request)
+        client_ip = self._extract_client_ip(request)
+        user_agent = request.headers.get("User-Agent", "anthropic-sdk")
+        endpoint_path = request.url.path
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        raw_model_field = str(body.get("model") or "").strip()
+        if not raw_model_field:
+            return _anth_err(400, "invalid_request_error", "`model` is required for count_tokens.", "model_required")
+        explicit_resource = pinned_url_resource or request.headers.get("X-Foundry-Resource", "").strip()
+        if raw_model_field.startswith(("openai/", "azure/", "anthropic/")):
+            raw_model_field = raw_model_field.split("/", 1)[1]
+        elif "/" in raw_model_field:
+            cand_prefix, cand_rest = raw_model_field.split("/", 1)
+            with self.db.connect() as conn:
+                has_pref_res = conn.execute("SELECT 1 FROM foundry_resources WHERE name = ?", (cand_prefix,)).fetchone()
+            if has_pref_res:
+                if pinned_url_resource and cand_prefix != pinned_url_resource:
+                    return _anth_err(
+                        403,
+                        "permission_error",
+                        f"Model resource prefix '{cand_prefix}' conflicts with URL-pinned resource '{pinned_url_resource}'.",
+                        "pinned_resource_mismatch",
+                    )
+                explicit_resource = cand_prefix
+                raw_model_field = cand_rest
+        requested_model = raw_model_field
+        target_region = request.headers.get("X-Foundry-Region")
+
+        principal = self.db.find_principal_by_virtual_key(bearer) if bearer else None
+        principal_exp = str((principal or {}).get("expires_at") or "").strip()
+        vk_is_active_principal = bool(
+            principal and principal.get("status") == "active" and not (principal_exp and principal_exp <= utc_now_iso())
+        )
+        if self.sentinel is not None:
+            early_intercept = self.sentinel.maybe_intercept_with_countermeasure(
+                client_ip=client_ip,
+                bearer=bearer,
+                principal_email="",
+                endpoint=endpoint_path,
+                user_agent=user_agent,
+                requested_model=requested_model,
+                wire_api="messages",
+                is_stream=False,
+                check_ip_countermeasures=not vk_is_active_principal,
+            )
+            if early_intercept is not None:
+                return early_intercept
+        if not principal:
+            if self.sentinel is not None:
+                self.sentinel.observe_auth_failure(client_ip, endpoint_path, user_agent, bearer[:12])
+            return _anth_err(401, "authentication_error", "Invalid or missing Foundry Guard Virtual Key", "invalid_api_key")
+        if principal["status"] != "active":
+            err_code = "account_offboarded" if principal["status"] == "offboarded" else "principal_frozen"
+            return _anth_err(
+                403, "permission_error", f"Principal {principal['email']} is {principal['status']} by Foundry Guard JML policy.", err_code
+            )
+        if principal_exp and principal_exp <= utc_now_iso():
+            return _anth_err(
+                403,
+                "permission_error",
+                f"Temporary access lease for {principal['email']} expired at {principal_exp}; contact IT Admin to renew.",
+                "account_expired",
+            )
+        if self.sentinel is not None:
+            p_intercept = self.sentinel.maybe_intercept_with_countermeasure(
+                client_ip=client_ip,
+                bearer=bearer,
+                principal_email=str(principal["email"]),
+                endpoint=endpoint_path,
+                user_agent=user_agent,
+                requested_model=requested_model,
+                wire_api="messages",
+                is_stream=False,
+                check_ip_countermeasures=False,
+            )
+            if p_intercept is not None:
+                return p_intercept
+
+        allowed_ips = json.loads(principal["allowed_ips_json"] or "[]")
+        if allowed_ips and not _ip_permitted(client_ip, allowed_ips):
+            return _anth_err(
+                403, "permission_error", f"Client IP {client_ip} is not in allowed_ips for {principal['email']}.", "ip_not_permitted"
+            )
+        allowed_models = json.loads(principal["allowed_models_json"])
+        allowed_regions = json.loads(principal["allowed_regions_json"])
+        allowed_resources = json.loads(principal.get("allowed_resources_json") or '["*"]')
+        if explicit_resource and "*" not in allowed_resources and explicit_resource not in allowed_resources:
+            return _anth_err(
+                403,
+                "permission_error",
+                f"Tenant/Resource isolation blocks {principal['email']} from accessing Foundry resource '{explicit_resource}'.",
+                "resource_not_permitted",
+            )
+        model_permitted = "*" in allowed_models or requested_model in allowed_models
+        if not model_permitted:
+            # Alias grant: permitted when ANY deployment matching the requested name is itself granted (by deployment or
+            # model name). Routing below is then restricted to exactly those granted deployments.
+            with self.db.connect() as conn:
+                dep_alias_rows = conn.execute(
+                    "SELECT model_name, deployment_name FROM foundry_deployments WHERE deployment_name = ? OR model_name = ?",
+                    (requested_model, requested_model),
+                ).fetchall()
+            if any(r["model_name"] in allowed_models or r["deployment_name"] in allowed_models for r in dep_alias_rows):
+                model_permitted = True
+        if not model_permitted:
+            return _anth_err(
+                403,
+                "permission_error",
+                f"Least-privilege policy blocks {principal['email']} from invoking model '{requested_model}'. Allowed: {allowed_models}",
+                "model_not_permitted",
+            )
+        if target_region and allowed_regions and target_region not in allowed_regions:
+            return _anth_err(
+                403, "permission_error", f"Region '{target_region}' is outside permitted regions {allowed_regions}.", "region_not_permitted"
+            )
+
+        cand_deps, res_lookup, cand_err, _blocked = self._resolve_candidate_deployments(
+            principal=principal,
+            requested_model=requested_model,
+            allowed_models=allowed_models,
+            allowed_regions=allowed_regions,
+            allowed_resources=allowed_resources,
+            explicit_resource=explicit_resource,
+            target_region=target_region,
+        )
+        if cand_err is not None:
+            return cand_err
+        primary_dep = cand_deps[0] if cand_deps else None
+
+        if self._is_demo_sandbox_mode() or _header_flag(request, "X-FG-Dry-Run"):
+            # Sandbox: deterministic local estimate, never calls upstream, never writes the ledger.
+            est_payload = [body.get("system") or "", body.get("messages") or "", body.get("tools") or ""]
+            return JSONResponse(
+                status_code=200,
+                headers={"X-FG-Simulated": "true"},
+                content={"input_tokens": _estimate_prompt_tokens(est_payload)},
+            )
+
+        if primary_dep is None:
+            return _anth_err(404, "not_found_error", f"Model '{requested_model}' is not deployed on any permitted Foundry resource.", "model_not_found")
+        res_row = res_lookup.get(primary_dep["resource_id"], {})
+        upstream = self._build_upstream_target(res_row, primary_dep["deployment_name"], "messages") if res_row else None
+        if upstream is None:
+            return _anth_err(
+                503,
+                "api_error",
+                f"Live Azure Foundry upstream credentials or deployment '{requested_model}' unavailable. Sync Azure inventory or switch to Demo Sandbox.",
+                "upstream_credentials_unavailable",
+            )
+        base_url = upstream[0].split("?", 1)[0].rstrip("/")
+        count_url = f"{base_url}/count_tokens"
+        count_headers = self._with_client_protocol_headers(upstream[1], request, "count_tokens")
+        send_body = {**body, "model": primary_dep["deployment_name"]}
+        send_body.pop("stream", None)
+        try:
+            resp = await self._get_async_client().post(count_url, headers=count_headers, json=send_body)
+        except httpx.HTTPError as exc:
+            return _anth_err(502, "api_error", f"Upstream Azure Foundry error: {exc.__class__.__name__}", "upstream_error")
+        if resp.status_code == 404:
+            return _anth_err(
+                404,
+                "not_found_error",
+                f"count_tokens is not available for deployment '{primary_dep['deployment_name']}' on Foundry resource '{primary_dep['resource_name']}'.",
+            )
+        return Response(
+            content=resp.content,
+            status_code=resp.status_code,
+            media_type=resp.headers.get("content-type") or "application/json",
+            headers={"X-Foundry-Resource": str(primary_dep["resource_name"]), "X-Foundry-Region": str(primary_dep["region"])},
+        )

@@ -62,6 +62,14 @@ def _read_disk_init_version(repo_root: Path) -> str:
         return __version__
 
 
+def configured_github_repo() -> str:
+    """Returns the validated `owner/repo` from env FG_GITHUB_REPO, or "" when unset/invalid (no vendor default)."""
+    repo_slug = os.environ.get("FG_GITHUB_REPO", "").strip()
+    if not repo_slug or not re.fullmatch(r"[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+", repo_slug):
+        return ""
+    return repo_slug
+
+
 class DeploymentTruthEngine:
     def __init__(self, db: Database, state_dir: Path, repo_root: Path | None = None) -> None:
         self.db = db
@@ -95,11 +103,29 @@ class DeploymentTruthEngine:
             return {}
 
     def _fetch_github_upstream(self, force_refresh: bool = False) -> dict[str, Any]:
+        repo_slug = configured_github_repo()
+        if not repo_slug:
+            # No hard-coded vendor repo: the remote freshness check is opt-in via FG_GITHUB_REPO=<owner>/<repo>.
+            return {
+                "reachable": False,
+                "status": "not_configured",
+                "repo": "",
+                "branch": "main",
+                "latest_sha": "",
+                "latest_short_sha": "",
+                "commit_title": "",
+                "committed_at": "",
+                "ci_status": "unknown",
+                "ci_conclusion": "",
+                "checked_at": utc_now_iso(),
+                "note": "not_configured: set FG_GITHUB_REPO=<owner>/<repo> to enable the upstream check",
+            }
         # Skip automatic outbound GitHub polling under pytest unless explicitly forced or mocked
         if os.environ.get("PYTEST_CURRENT_TEST") and not force_refresh and os.environ.get("FG_ENABLE_UPSTREAM_TEST") != "1":
             return {
                 "reachable": False,
-                "repo": os.environ.get("FG_GITHUB_REPO", "wanggaoxiong/foundry-guard"),
+                "status": "skipped_test_mode",
+                "repo": repo_slug,
                 "branch": "main",
                 "latest_sha": "",
                 "latest_short_sha": "",
@@ -116,10 +142,6 @@ class DeploymentTruthEngine:
             if not force_refresh and self._upstream_cache and (now_m - self._upstream_cached_at) < 60.0:
                 return dict(self._upstream_cache)
 
-        repo_slug = os.environ.get("FG_GITHUB_REPO", "wanggaoxiong/foundry-guard").strip()
-        if not re.fullmatch(r"[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+", repo_slug):
-            repo_slug = "wanggaoxiong/foundry-guard"
-
         hdrs = {
             "Accept": "application/vnd.github+json",
             "User-Agent": f"FoundryGuard-DeployTruth/{__version__}",
@@ -130,6 +152,7 @@ class DeploymentTruthEngine:
 
         result: dict[str, Any] = {
             "reachable": False,
+            "status": "checked",
             "repo": repo_slug,
             "branch": "main",
             "latest_sha": "",
@@ -171,6 +194,7 @@ class DeploymentTruthEngine:
                         result["ci_conclusion"] = str(r0.get("conclusion") or "")
         except Exception as exc:
             result["note"] = f"github_unreachable:{exc.__class__.__name__}"
+            result["status"] = "unreachable"
 
         with self._upstream_lock:
             self._upstream_cache = dict(result)

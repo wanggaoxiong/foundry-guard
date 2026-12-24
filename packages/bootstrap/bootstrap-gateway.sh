@@ -23,6 +23,9 @@ DRY_RUN="false"
 JSON_ONLY="false"
 SKIP_INLINE_CHANNEL="false"
 KEEP_EXISTING_CONFIG="false"
+# Single source of truth for the LiteLLM release: used by BOTH the compose image tag and the native uvx fallback.
+LITELLM_VERSION="1.63.11"
+LITELLM_IMAGE_TAG="main-v${LITELLM_VERSION}-stable"
 
 usage() {
   cat <<'EOF'
@@ -141,28 +144,49 @@ DETECTED_VERSION="unknown"
 RESPONSES_API_READY="true"
 
 # 2a. Check HTTP health endpoints on target port first (works for Docker, systemd, launchd, brew)
+# Strict fingerprinting: only adopt when the endpoint positively identifies the engine. If the port
+# answers HTTP but does not fingerprint, mark it `ambiguous` and refuse to adopt OR provision.
+AMBIGUOUS="false"
+AMBIGUOUS_REASON=""
 if command -v curl >/dev/null 2>&1; then
   if [[ "$ENGINE" == "litellm" ]]; then
     HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${PORT}/health/liveliness" || true)"
-    if [[ "$HTTP_CODE" == "200" ]]; then
-      EXISTING_DETECTED="true"
-      DETECTION_SOURCE="http_health"
-      DETECTED_VERSION="$(curl -s --max-time 2 "http://127.0.0.1:${PORT}/health/readiness" | tr -d '\n' | sed -n 's/.*"litellm_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' || true)"
-      [[ -z "$DETECTED_VERSION" ]] && DETECTED_VERSION="active"
+    if [[ -n "$HTTP_CODE" && "$HTTP_CODE" != "000" ]]; then
+      READY_BODY="$(curl -s --max-time 3 "http://127.0.0.1:${PORT}/health/readiness" | tr -d '\n' || true)"
+      LITELLM_VER_FOUND="$(printf '%s' "$READY_BODY" | sed -n 's/.*"litellm_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' || true)"
+      if [[ "$HTTP_CODE" == "200" && -n "$LITELLM_VER_FOUND" ]]; then
+        EXISTING_DETECTED="true"
+        DETECTION_SOURCE="http_health"
+        DETECTED_VERSION="$LITELLM_VER_FOUND"
+      else
+        AMBIGUOUS="true"
+        AMBIGUOUS_REASON="port ${PORT} answers HTTP (liveliness=${HTTP_CODE}) but /health/readiness does not report litellm_version"
+      fi
     fi
   else
-    STATUS_BODY="$(curl -s --max-time 2 "http://127.0.0.1:${PORT}/api/status" || true)"
-    if [[ "$STATUS_BODY" == *"\"success\":true"* || "$STATUS_BODY" == *"new-api"* || "$STATUS_BODY" == *"version"* ]]; then
+    NEWAPI_SUCCESS_RE='"success"[[:space:]]*:[[:space:]]*true'
+    HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${PORT}/api/status" || true)"
+    STATUS_BODY=""
+    if [[ -n "$HTTP_CODE" && "$HTTP_CODE" != "000" ]]; then
+      STATUS_BODY="$(curl -s --max-time 2 "http://127.0.0.1:${PORT}/api/status" || true)"
+    fi
+    if [[ "$STATUS_BODY" =~ $NEWAPI_SUCCESS_RE && "$STATUS_BODY" == *'"version"'* ]]; then
       EXISTING_DETECTED="true"
       DETECTION_SOURCE="http_status"
-      DETECTED_VERSION="$(printf '%s' "$STATUS_BODY" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' || true)"
+      DETECTED_VERSION="$(printf '%s' "$STATUS_BODY" | tr -d '\n' | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' || true)"
       [[ -z "$DETECTED_VERSION" ]] && DETECTED_VERSION="active"
+    elif [[ -n "$HTTP_CODE" && "$HTTP_CODE" != "000" ]]; then
+      AMBIGUOUS="true"
+      AMBIGUOUS_REASON="port ${PORT} answers HTTP (/api/status=${HTTP_CODE}) but body lacks the NewAPI fingerprint (success=true + version)"
     fi
   fi
 fi
+if [[ "$AMBIGUOUS" == "true" ]]; then
+  DETECTION_SOURCE="ambiguous"
+fi
 
 # 2b. Check running Docker containers when probing default port
-if [[ "$EXISTING_DETECTED" == "false" && "$PORT_EXPLICIT" == "false" && "$DOCKER_RUNNING" == "true" ]]; then
+if [[ "$EXISTING_DETECTED" == "false" && "$AMBIGUOUS" == "false" && "$PORT_EXPLICIT" == "false" && "$DOCKER_RUNNING" == "true" ]]; then
   if [[ "$ENGINE" == "litellm" ]]; then
     MATCHED_CONTAINER="$(run_docker ps --format '{{.Names}}|{{.Image}}' | grep -Ei 'litellm' | head -n 1 || true)"
   else
@@ -176,7 +200,7 @@ if [[ "$EXISTING_DETECTED" == "false" && "$PORT_EXPLICIT" == "false" && "$DOCKER
 fi
 
 # 2c. Check local process table for native daemon installs (strictly excluding self, parent shell, pytest & grep!)
-if [[ "$EXISTING_DETECTED" == "false" && "$PORT_EXPLICIT" == "false" ]]; then
+if [[ "$EXISTING_DETECTED" == "false" && "$AMBIGUOUS" == "false" && "$PORT_EXPLICIT" == "false" ]]; then
   SELF_PID="$$"
   PARENT_PID="${PPID:-0}"
   if [[ "$ENGINE" == "litellm" ]]; then
@@ -274,8 +298,25 @@ ensure_linux_imds_shield() {
 }
 
 if [[ "$MODE" == "check-only" ]]; then
-  emit_json "checked" "true" "Environment inspection completed without changes."
+  if [[ "$AMBIGUOUS" == "true" ]]; then
+    emit_json "checked" "true" "Environment inspection completed without changes; ambiguous listener: ${AMBIGUOUS_REASON}."
+  else
+    emit_json "checked" "true" "Environment inspection completed without changes."
+  fi
   exit 0
+fi
+
+# Ambiguous listener on the target port: never adopt an unidentified service, never provision over it.
+if [[ "$AMBIGUOUS" == "true" ]]; then
+  {
+    echo "[foundry-guard] AMBIGUOUS: ${AMBIGUOUS_REASON}."
+    echo "[foundry-guard] Refusing to adopt (cannot confirm it is ${ENGINE}) and refusing to provision (port ${PORT} is occupied)."
+    echo "[foundry-guard] Guidance: verify what listens on ${PORT} (e.g. 'ss -tlnp | grep :${PORT}'), then either"
+    echo "[foundry-guard]   - fix/upgrade that ${ENGINE} instance so its health endpoint fingerprints correctly and re-run, or"
+    echo "[foundry-guard]   - re-run with '--port <free-port>' to provision a fresh ${ENGINE} instance."
+  } >&2
+  emit_json "ambiguous" "true" "Port ${PORT} answers HTTP but does not fingerprint as ${ENGINE}; not adopted and not provisioned."
+  exit 3
 fi
 
 if [[ "$EXISTING_DETECTED" == "true" ]]; then
@@ -427,7 +468,7 @@ services:
         max-file: "3"
 
   litellm:
-    image: ${IMAGE_REGISTRY}ghcr.io/berriai/litellm:main-v1.63.11-stable
+    image: ${IMAGE_REGISTRY}ghcr.io/berriai/litellm:${LITELLM_IMAGE_TAG}
     restart: unless-stopped
     ports:
       - "$(if [[ "$BIND_HOST" == "0.0.0.0" ]]; then printf '%s:4000' "$PORT"; else printf '%s:%s:4000' "$BIND_HOST" "$PORT"; fi)"
@@ -641,9 +682,10 @@ fi
 # macOS native fallback for LiteLLM via uv/pipx if Docker Desktop is not running
 if [[ "$OS_FAMILY" == "macos" && "$ENGINE" == "litellm" && "$UV_AVAILABLE" == "true" ]]; then
   log_step "Step 4/5 Docker not running on macOS; starting native LiteLLM via uv tool..."
-  nohup uvx --from 'litellm[proxy]' litellm --config "${INSTALL_DIR}/litellm_config.yaml" --port "${PORT}" > "${INSTALL_DIR}/litellm.log" 2>&1 &
+  # Pinned to the same release as the compose image (LITELLM_VERSION) and bound to BIND_HOST (loopback by default).
+  nohup uvx --from "litellm[proxy]==${LITELLM_VERSION}" litellm --config "${INSTALL_DIR}/litellm_config.yaml" --host "${BIND_HOST}" --port "${PORT}" > "${INSTALL_DIR}/litellm.log" 2>&1 &
   sleep 2
-  emit_json "provisioned_native" "false" "Started native LiteLLM proxy via uvx on macOS port ${PORT}."
+  emit_json "provisioned_native" "false" "Started native LiteLLM ${LITELLM_VERSION} proxy via uvx on macOS ${BIND_HOST}:${PORT}."
   exit 0
 fi
 

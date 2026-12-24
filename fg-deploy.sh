@@ -5,6 +5,7 @@
 #
 # Commands:
 #   ./fg-deploy.sh up            # Seamless switch/start: inherits .foundry-guard-data, preserves IMDS & co-located LiteLLM/NewAPI
+#                                #   (fg-guardian is the single updater; set FG_ENABLE_WATCHTOWER=true to opt into Watchtower)
 #   ./fg-deploy.sh status        # Print live CI/CD + Watchtower + Guardian + 4-Point Local Landing status
 #   ./fg-deploy.sh check-now     # Trigger immediate GHCR pull & verified hot-swap via Guardian sidecar
 #   ./fg-deploy.sh rollback      # Instant rollback to `:previous-good` / `:last-known-good`
@@ -51,8 +52,74 @@ run_docker() {
   fi
 }
 
+# Watchtower is opt-in: fg-guardian is the single updater unless FG_ENABLE_WATCHTOWER=true.
+COMPOSE_PROFILE_ARGS=()
+if [[ "${FG_ENABLE_WATCHTOWER:-false}" == "true" ]]; then
+  COMPOSE_PROFILE_ARGS=(--profile watchtower)
+fi
+
+# Reads KEY=value from the env file without sourcing it (value never printed).
+read_env_value() {
+  local key="$1" line=""
+  [[ -f "$ENV_FILE" ]] || return 0
+  line="$(grep -E "^${key}=" "$ENV_FILE" 2>/dev/null | tail -n 1 || true)"
+  line="${line#*=}"
+  line="${line%$'\r'}"
+  line="${line#\"}"; line="${line%\"}"
+  line="${line#\'}"; line="${line%\'}"
+  printf '%s' "$line"
+}
+
 run_compose() {
-  FG_UID="$(id -u)" FG_GID="$(id -g)" FG_PORT="$PORT" run_docker compose -f "$COMPOSE_FILE" "$@"
+  # compose `environment:` entries (FG_WEBHOOK_SECRET=${FG_WEBHOOK_SECRET:-}) override env_file,
+  # so feed the persisted secret through the compose interpolation environment.
+  local wh_secret="${FG_WEBHOOK_SECRET:-}"
+  [[ -n "$wh_secret" ]] || wh_secret="$(read_env_value FG_WEBHOOK_SECRET)"
+  FG_UID="$(id -u)" FG_GID="$(id -g)" FG_PORT="$PORT" FG_WEBHOOK_SECRET="$wh_secret" \
+    run_docker compose -f "$COMPOSE_FILE" ${COMPOSE_PROFILE_ARGS[@]+"${COMPOSE_PROFILE_ARGS[@]}"} "$@"
+}
+
+gen_webhook_secret() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 32
+  else
+    python3 -c 'import secrets; print(secrets.token_hex(32))'
+  fi
+}
+
+# Auto-generate FG_WEBHOOK_SECRET into the env file if absent/empty (0600, never printed).
+ensure_webhook_secret() {
+  if [[ -n "$(read_env_value FG_WEBHOOK_SECRET)" ]]; then
+    return 0
+  fi
+  local secret tmp
+  secret="$(gen_webhook_secret)"
+  if [[ ! "$secret" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "[fg-deploy] Error: failed to generate FG_WEBHOOK_SECRET (need openssl or python3)." >&2
+    exit 1
+  fi
+  (
+    umask 077
+    tmp="$(mktemp "${ENV_FILE}.XXXXXX")"
+    if [[ -f "$ENV_FILE" ]]; then
+      grep -vE '^FG_WEBHOOK_SECRET=' "$ENV_FILE" > "$tmp" || true
+    fi
+    printf 'FG_WEBHOOK_SECRET=%s\n' "$secret" >> "$tmp"
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$ENV_FILE"
+  )
+  unset secret
+  echo "[fg-deploy] Generated new FG_WEBHOOK_SECRET in ${ENV_FILE} (0600; value not printed)."
+}
+
+remove_stale_watchtower() {
+  if [[ "${FG_ENABLE_WATCHTOWER:-false}" == "true" ]]; then
+    return 0
+  fi
+  if run_docker container inspect foundry-guard-watchtower >/dev/null 2>&1; then
+    echo "[fg-deploy] Removing legacy foundry-guard-watchtower container (fg-guardian is the single updater; set FG_ENABLE_WATCHTOWER=true to keep it)..."
+    run_docker rm -f foundry-guard-watchtower >/dev/null
+  fi
 }
 
 ensure_dirs_and_auth() {
@@ -100,15 +167,14 @@ configure_imds_and_ufw_rules() {
 }
 
 heal_colocated_gateway_state() {
-  # Self-heal any co-located LiteLLM/NewAPI nodes that were marked unreachable:ConnectError or archived during bridge-mode test
+  # Self-heal stale `ConnectError` poll status left over from a bridge-mode test (archived nodes are NOT touched)
   if [[ -f "${DATA_DIR}/foundry_guard_live.db" ]]; then
     python3 - "${DATA_DIR}/foundry_guard_live.db" <<'PY' 2>/dev/null || true
 import json, pathlib, sqlite3, sys
 db_p = pathlib.Path(sys.argv[1])
 conn = sqlite3.connect(str(db_p), timeout=8.0)
-conn.execute(
-    "UPDATE gateway_nodes SET archived_at = '' WHERE target_type = 'local' AND action NOT IN ('dry_run_prepared', 'provision_failed') AND COALESCE(archived_at, '') != ''"
-)
+# NOTE: the former unconditional un-archive of local gateway_nodes was removed on purpose:
+# it silently resurrected nodes an operator had archived. Re-activate nodes via the Console/API.
 row = conn.execute("SELECT value_json FROM platform_settings WHERE key = 'gateway_poll_status'").fetchone()
 if row and row[0]:
     st = json.loads(row[0])
@@ -134,6 +200,7 @@ case "$ACTION" in
   up)
     ensure_docker_installed
     ensure_dirs_and_auth
+    ensure_webhook_secret
     configure_imds_and_ufw_rules
     heal_colocated_gateway_state
     echo "[fg-deploy] Handing off port :${PORT} from any host systemd/PID process (preserving .foundry-guard-data)..."
@@ -152,12 +219,17 @@ case "$ACTION" in
         -t "$IMAGE_REF" .
     fi
 
-    echo "[fg-deploy] Starting foundry-guard + Watchtower (label-scoped) + fg-guardian Sidecar..."
+    remove_stale_watchtower
+    if [[ "${FG_ENABLE_WATCHTOWER:-false}" == "true" ]]; then
+      echo "[fg-deploy] Starting foundry-guard + fg-guardian Sidecar + Watchtower (opt-in profile, label-scoped)..."
+    else
+      echo "[fg-deploy] Starting foundry-guard + fg-guardian Sidecar (single updater; Watchtower disabled)..."
+    fi
     run_compose up -d
     echo "[fg-deploy] Verifying 4-point local landing on http://127.0.0.1:${PORT}..."
     for _ in $(seq 1 25); do
       if curl -fsS "http://127.0.0.1:${PORT}/api/v1/health" | grep -q '"db_integrity":"ok"'; then
-        echo "✓ Foundry Guard CI/CD Stack is LIVE (Watchtower + 5s Auto-Rollback Guardian active; LiteLLM/NewAPI/Tunnel untouched)!"
+        echo "✓ Foundry Guard CI/CD Stack is LIVE (5s Auto-Rollback Guardian active; LiteLLM/NewAPI/Tunnel untouched)!"
         exit 0
       fi
       sleep 1

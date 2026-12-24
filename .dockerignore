@@ -1,8 +1,16 @@
 .git
+.github
 .venv
 .foundry-guard-data
+**/.foundry-guard-data
 **/node_modules
 apps/web/dist
 **/__pycache__
 **/.pytest_cache
 apps/server/*.egg-info
+
+# Secrets / runtime state must never enter the build context or image layers
+**/.env*
+!**/.env.example
+**/*.db*
+**/.master.key*

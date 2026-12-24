@@ -42,8 +42,16 @@ while true; do
   fi
 
   echo "[guardian] New digest detected (${NEW_DIGEST}). Recording prev_digest=${CUR_DIGEST} and snapshotting SQLite + master key..."
-  docker exec "$CONTAINER" python -c "import sqlite3; s=sqlite3.connect('/data/foundry_guard_live.db'); d=sqlite3.connect('/data/foundry_guard_live.db.pre-upgrade'); s.backup(d); d.close(); s.close()" 2>/dev/null || true
-  [ -f /data/.master.key ] && cp -p /data/.master.key /data/.master.key.pre-upgrade || true
+  # Never upgrade without a verified data snapshot to roll back to (abort this cycle on failure).
+  rm -f /data/foundry_guard_live.db.pre-upgrade
+  if ! docker exec "$CONTAINER" python -c "import sqlite3; s=sqlite3.connect('/data/foundry_guard_live.db'); d=sqlite3.connect('/data/foundry_guard_live.db.pre-upgrade'); s.backup(d); r=d.execute('PRAGMA quick_check(1)').fetchone(); d.close(); s.close(); raise SystemExit(0 if r and r[0]=='ok' else 1)" 2>/dev/null; then
+    echo "[guardian] ERROR: pre-upgrade SQLite snapshot failed; aborting upgrade to ${NEW_DIGEST}." >&2
+    continue
+  fi
+  if [ -f /data/.master.key ] && ! cp -p /data/.master.key /data/.master.key.pre-upgrade; then
+    echo "[guardian] ERROR: pre-upgrade .master.key snapshot failed; aborting upgrade to ${NEW_DIGEST}." >&2
+    continue
+  fi
   echo "$CUR_DIGEST" > /data/prev_healthy_digest.txt
 
   docker tag "$CUR_DIGEST" foundry-guard:rollback-prev 2>/dev/null || true

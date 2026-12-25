@@ -239,7 +239,9 @@ export const DeploymentStatusPill: React.FC<{ variant?: "topbar" | "about" }> = 
                 suffixTxt: "已落地",
               };
 
-  const showTrigger = variant === "about" || isDeploymentStatusAbnormal(status);
+  // Topbar entry is always present (version + customer delivery kit live here); it stays quiet when healthy and
+  // only becomes a coloured status pill when something needs attention.
+  const isAbnormal = isDeploymentStatusAbnormal(status);
   const openDialog = () => {
     setNotice(null);
     setPendingSyncCopy(null);
@@ -261,7 +263,17 @@ export const DeploymentStatusPill: React.FC<{ variant?: "topbar" | "about" }> = 
           Foundry Guard v{ver}
           {status?.local_build.short_sha ? ` · ${status.local_build.short_sha}` : ""} · {pillMeta.suffixTxt}
         </button>
-      ) : showTrigger ? (
+      ) : !isAbnormal ? (
+        <button
+          type="button"
+          onClick={openDialog}
+          title={status?.headline || "查看版本、本地落地核验与客户部署包"}
+          aria-label={`Foundry Guard v${ver}：查看版本与客户部署包`}
+          className="inline-flex items-center rounded-full px-2.5 py-1 text-[12px] text-[#86868B] hover:bg-[#F5F5F7] hover:text-[#1D1D1F] tabular-nums whitespace-nowrap transition"
+        >
+          v{ver}
+        </button>
+      ) : (
       <button
         type="button"
         onClick={openDialog}
@@ -278,7 +290,7 @@ export const DeploymentStatusPill: React.FC<{ variant?: "topbar" | "about" }> = 
           <span className="hidden sm:inline"> · {pillMeta.suffixTxt}</span>
         </span>
       </button>
-      ) : null}
+      )}
 
       {open && (
         <div

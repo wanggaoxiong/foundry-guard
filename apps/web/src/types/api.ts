@@ -130,10 +130,12 @@ export interface TimeSeriesBucket {
   uncached_input_tokens?: number;
   cache_read_tokens?: number;
   cache_write_tokens?: number;
+  cache_write_long_tokens?: number;
   output_tokens?: number;
   input_cost_usd?: number;
   cache_read_cost_usd?: number;
   cache_write_cost_usd?: number;
+  cache_write_long_cost_usd?: number;
   output_cost_usd?: number;
   total_calls: number;
   total_tokens: number;
@@ -164,6 +166,12 @@ export interface ModelRateMeta {
   output_per_1m: number;
   context_cliff_tokens?: number;
   long_context_multiplier?: number;
+  /** LONG-tier cache write rate (Anthropic 1h / Azure OpenAI 12h); 0 = billed at the short write rate */
+  cache_write_long_per_1m?: number;
+  /** Effective LONG-tier write rate after the short-rate fallback */
+  cache_write_long_effective_per_1m?: number;
+  /** Output multiplier above the context cliff; 0 = derived from long_context_multiplier */
+  long_context_output_multiplier?: number;
   rate_source: "catalog" | "custom" | "family_ref" | "fallback_estimate";
 }
 
@@ -179,12 +187,14 @@ export interface ModelBreakdownRow {
   uncached_input_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
+  cache_write_long_tokens?: number;
   output_tokens: number;
   reasoning_tokens?: number;
   total_tokens: number;
   input_cost_usd?: number;
   cache_read_cost_usd?: number;
   cache_write_cost_usd?: number;
+  cache_write_long_cost_usd?: number;
   output_cost_usd?: number;
   cost_usd: number;
   baseline_cost_usd?: number;
@@ -281,6 +291,7 @@ export interface PulseSummary {
     uncached_input_tokens: number;
     cache_read_tokens: number;
     cache_write_tokens: number;
+    cache_write_long_tokens?: number;
     output_tokens: number;
     reasoning_tokens: number;
     total_tokens: number;
@@ -497,6 +508,7 @@ export interface LedgerEntry {
   uncached_input_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
+  cache_write_long_tokens?: number;
   output_tokens: number;
   reasoning_tokens: number;
   total_tokens: number;
@@ -563,6 +575,10 @@ export interface PricingItem {
   cache_read_per_1m: number;
   cache_write_per_1m: number;
   output_per_1m: number;
+  context_cliff_tokens?: number;
+  long_context_multiplier?: number;
+  cache_write_long_per_1m?: number;
+  long_context_output_multiplier?: number;
 }
 
 export interface LiveTopologyData {
@@ -656,6 +672,7 @@ export interface GitHubCopilotLocalUsage {
     uncached_input_tokens?: number;
     cache_read_tokens?: number;
     cache_write_tokens?: number;
+    cache_write_long_tokens?: number;
     output_tokens?: number;
     total_tokens?: number;
     ai_credits?: number;
@@ -669,6 +686,7 @@ export interface GitHubCopilotLocalUsage {
     uncached_input_tokens: number;
     cache_read_tokens: number;
     cache_write_tokens: number;
+    cache_write_long_tokens?: number;
     output_tokens: number;
     cache_hit_pct: number;
     ai_credits: number;
@@ -809,6 +827,7 @@ export interface UnifiedStreamRow {
   uncached_input_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
+  cache_write_long_tokens?: number;
   output_tokens: number;
   reasoning_tokens: number;
   total_tokens: number;
@@ -819,6 +838,7 @@ export interface UnifiedStreamRow {
   input_rate_per_1m: number;
   cache_read_rate_per_1m: number;
   cache_write_rate_per_1m: number;
+  cache_write_long_rate_per_1m?: number;
   output_rate_per_1m: number;
   cost_usd: number;
   cache_savings_usd: number;
@@ -842,6 +862,7 @@ export interface UnifiedLedgerAnalytics {
     uncached_input_tokens: number;
     cache_read_tokens: number;
     cache_write_tokens: number;
+    cache_write_long_tokens?: number;
     output_tokens: number;
     total_tokens: number;
     foundry_cost_usd: number;
@@ -874,6 +895,7 @@ export interface UnifiedLedgerAnalytics {
     uncached_input_tokens: number;
     cache_read_tokens: number;
     cache_write_tokens: number;
+    cache_write_long_tokens?: number;
     output_tokens: number;
     total_tokens: number;
     cost_usd: number;
@@ -894,6 +916,7 @@ export interface UnifiedLedgerAnalytics {
     uncached_input_tokens: number;
     cache_read_tokens: number;
     cache_write_tokens: number;
+    cache_write_long_tokens?: number;
     output_tokens: number;
     total_tokens: number;
     cache_hit_pct: number;
@@ -908,6 +931,7 @@ export interface UnifiedLedgerAnalytics {
     uncached_input_tokens: number;
     cache_read_tokens: number;
     cache_write_tokens: number;
+    cache_write_long_tokens?: number;
     output_tokens: number;
     total_tokens: number;
     cost_usd: number;
@@ -924,6 +948,7 @@ export interface UnifiedLedgerAnalytics {
     uncached_input_tokens: number;
     cache_read_tokens: number;
     cache_write_tokens: number;
+    cache_write_long_tokens?: number;
     output_tokens: number;
     total_tokens: number;
     cost_usd: number;

@@ -807,3 +807,26 @@ def test_harden_preview_diff_is_redacted(tmp_path: Path, monkeypatch: pytest.Mon
     assert "99887766" not in blob
     assert "fg-vk-managed-local-proxy" not in blob
     assert "[REDACTED" in blob
+
+
+def test_guardian_recreate_does_not_carry_stale_build_identity_env() -> None:
+    """Hot-upgrade must not pin the previous image's FG_GIT_SHA onto the new image (landing check stuck at 3/4)."""
+    from foundry_guard.guardian_sidecar import DockerUnixClient
+
+    old_cfg = {
+        "Image": "sha256:old",
+        "Env": [
+            "FG_GIT_SHA=82e94ee0000000000000000000000000000000000",
+            "FG_BUILD_TIME=2026-12-24T00:00:00Z",
+            "FG_IMAGE_TAG=latest",
+            "FG_DB_PATH=/data/foundry_guard_live.db",
+            "FG_REQUIRE_CONSOLE_AUTH=true",
+            "TZ=Asia/Shanghai",
+        ],
+    }
+    env = DockerUnixClient._carry_over_env(old_cfg, "ghcr.io/x/foundry-guard:latest")
+    keys = {e.split("=", 1)[0] for e in env}
+    assert not keys & {"FG_GIT_SHA", "FG_BUILD_TIME", "FG_IMAGE_TAG"}
+    assert "FG_DB_PATH=/data/foundry_guard_live.db" in env
+    assert "FG_REQUIRE_CONSOLE_AUTH=true" in env
+    assert "TZ=Asia/Shanghai" in env

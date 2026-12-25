@@ -817,26 +817,48 @@ def create_app(db_path: str | None = None) -> FastAPI:
         prev_info = b.telemetry.get_model_rates_info(req.model_name)
         eff_cliff = req.context_cliff_tokens if req.context_cliff_tokens is not None else int(prev_info.get("context_cliff_tokens") or 0)
         eff_lmult = req.long_context_multiplier if req.long_context_multiplier is not None else float(prev_info.get("long_context_multiplier") or 1.0)
+        eff_cwl = (
+            req.cache_write_long_per_1m
+            if req.cache_write_long_per_1m is not None
+            else float(prev_info.get("cache_write_long_per_1m") or 0.0)
+        )
+        eff_out_lmult = (
+            req.long_context_output_multiplier
+            if req.long_context_output_multiplier is not None
+            else float(prev_info.get("long_context_output_multiplier") or 0.0)
+        )
 
         with b.db.connect() as conn:
             conn.execute(
                 """
                 INSERT INTO model_pricing (
                     model_name, input_per_1m, cache_read_per_1m, cache_write_per_1m, output_per_1m,
-                    context_cliff_tokens, long_context_multiplier
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    context_cliff_tokens, long_context_multiplier, cache_write_long_per_1m, long_context_output_multiplier
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(model_name) DO UPDATE SET
                     input_per_1m = excluded.input_per_1m,
                     cache_read_per_1m = excluded.cache_read_per_1m,
                     cache_write_per_1m = excluded.cache_write_per_1m,
                     output_per_1m = excluded.output_per_1m,
                     context_cliff_tokens = excluded.context_cliff_tokens,
-                    long_context_multiplier = excluded.long_context_multiplier
+                    long_context_multiplier = excluded.long_context_multiplier,
+                    cache_write_long_per_1m = excluded.cache_write_long_per_1m,
+                    long_context_output_multiplier = excluded.long_context_output_multiplier
                 """,
-                (req.model_name, req.input_per_1m, req.cache_read_per_1m, req.cache_write_per_1m, req.output_per_1m, eff_cliff, eff_lmult),
+                (
+                    req.model_name,
+                    req.input_per_1m,
+                    req.cache_read_per_1m,
+                    req.cache_write_per_1m,
+                    req.output_per_1m,
+                    eff_cliff,
+                    eff_lmult,
+                    eff_cwl,
+                    eff_out_lmult,
+                ),
             )
             rows_to_recalc = conn.execute(
-                "SELECT id, uncached_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, service_tier FROM request_ledger WHERE model_name = ? AND status_code < 400",
+                "SELECT id, uncached_input_tokens, cache_read_tokens, cache_write_tokens, cache_write_long_tokens, output_tokens, service_tier FROM request_ledger WHERE model_name = ? AND status_code < 400",
                 (req.model_name,),
             ).fetchall()
             for lr in rows_to_recalc:
@@ -846,6 +868,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                         "uncached_input_tokens": int(lr["uncached_input_tokens"]),
                         "cache_read_tokens": int(lr["cache_read_tokens"]),
                         "cache_write_tokens": int(lr["cache_write_tokens"]),
+                        "cache_write_long_tokens": int(lr["cache_write_long_tokens"] or 0),
                         "output_tokens": int(lr["output_tokens"]),
                     },
                     service_tier=str(lr["service_tier"] or "default"),
@@ -855,7 +878,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     (c_new["cost_usd"], c_new["baseline_cost_usd"], c_new["cache_savings_usd"], lr["id"]),
                 )
             direct_to_recalc = conn.execute(
-                "SELECT bucket_id, requests_count, prompt_tokens, cache_read_tokens, output_tokens FROM cloud_direct_metrics WHERE model_name = ?",
+                "SELECT bucket_id, requests_count, prompt_tokens, cache_read_tokens, cache_write_tokens, cache_write_long_tokens, output_tokens FROM cloud_direct_metrics WHERE model_name = ?",
                 (req.model_name,),
             ).fetchall()
             tier_lookup = {
@@ -863,7 +886,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 for r in conn.execute("SELECT bucket_id, service_tier, max_prompt_tokens FROM cloud_direct_bucket_tiers").fetchall()
             }
             for dr in direct_to_recalc:
-                u_in = max(0, int(dr["prompt_tokens"]) - int(dr["cache_read_tokens"]))
+                # prompt_tokens INCLUDES reads + both write tiers (see omni_collectors); old rows read cw/cwl as 0
+                d_cw = int(dr["cache_write_tokens"] or 0)
+                d_cwl = int(dr["cache_write_long_tokens"] or 0)
+                u_in = max(0, int(dr["prompt_tokens"]) - int(dr["cache_read_tokens"]) - d_cw - d_cwl)
                 eff_c = max(1, int(dr["requests_count"]))
                 d_tier, d_max_p = tier_lookup.get(dr["bucket_id"], ("default", 0))
                 c_new = b.telemetry.calculate_cost(
@@ -871,7 +897,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     {
                         "uncached_input_tokens": u_in,
                         "cache_read_tokens": int(dr["cache_read_tokens"]),
-                        "cache_write_tokens": 0,
+                        "cache_write_tokens": d_cw,
+                        "cache_write_long_tokens": d_cwl,
                         "output_tokens": int(dr["output_tokens"]),
                     },
                     service_tier=d_tier,
@@ -887,6 +914,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
             **req.model_dump(),
             "context_cliff_tokens": eff_cliff,
             "long_context_multiplier": eff_lmult,
+            "cache_write_long_per_1m": eff_cwl,
+            "long_context_output_multiplier": eff_out_lmult,
             "rate_source": "custom",
         }
 
@@ -973,7 +1002,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
         items = [{**it, "prompt_preview": redact_sensitive_text(str(it.get("prompt_preview") or ""))} for it in raw_items]
         direct_buckets = []
         for dr in raw_direct:
-            u_in = max(0, int(dr["prompt_tokens"]) - int(dr["cache_read_tokens"]))
+            d_cw = int(dr.get("cache_write_tokens") or 0)
+            d_cwl = int(dr.get("cache_write_long_tokens") or 0)
+            u_in = max(0, int(dr["prompt_tokens"]) - int(dr["cache_read_tokens"]) - d_cw - d_cwl)
             eff_c = max(1, int(dr["requests_count"]))
             d_tier, d_max_p = ledger_tier_map.get(dr["bucket_id"], ("default", 0))
             c_calc = b.telemetry.calculate_cost(
@@ -981,7 +1012,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 {
                     "uncached_input_tokens": u_in,
                     "cache_read_tokens": int(dr["cache_read_tokens"]),
-                    "cache_write_tokens": 0,
+                    "cache_write_tokens": d_cw,
+                    "cache_write_long_tokens": d_cwl,
                     "output_tokens": int(dr["output_tokens"]),
                 },
                 service_tier=d_tier,
@@ -989,7 +1021,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 max_prompt_per_call=d_max_p if d_max_p > 0 else None,
                 calls_count=eff_c,
             )
-            direct_buckets.append({**dr, "uncached_input_tokens": u_in, "cache_write_tokens": 0, **c_calc})
+            direct_buckets.append(
+                {**dr, "uncached_input_tokens": u_in, "cache_write_tokens": d_cw, "cache_write_long_tokens": d_cwl, **c_calc}
+            )
         return {"items": items, "direct_buckets": direct_buckets, "pricing": pricing}
 
     def _sanitize_csv_cell(val: Any) -> str:
@@ -1052,6 +1086,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "uncached_input_tokens",
             "cache_read_tokens",
             "cache_write_tokens",
+            "cache_write_long_tokens",
             "output_tokens",
             "total_tokens",
             "cost_usd",

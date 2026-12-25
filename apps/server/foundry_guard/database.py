@@ -22,7 +22,9 @@ _LOG = logging.getLogger("foundry_guard.database")
 # Monotonic on-disk schema version stamped into `PRAGMA user_version` after additive migrations run.
 # Bump whenever a new additive migration is appended to `_init_schema` (never lower it).
 #   1 = v6.6 go-live: request_ledger.{requested_model, rate_source, usage_source, is_probe} + principal VK hash indexes
-SCHEMA_VERSION: int = 1
+#   2 = two-tier cache writes: model_pricing.{cache_write_long_per_1m, long_context_output_multiplier},
+#       request_ledger.cache_write_long_tokens, cloud_direct_metrics.{cache_write_tokens, cache_write_long_tokens}
+SCHEMA_VERSION: int = 2
 
 
 def utc_now_iso() -> str:
@@ -85,7 +87,33 @@ DEFAULT_MODEL_PRICING = [
     ("gpt-image-2.5-sunburst", 5.00, 0.50, 5.00, 15.00, 0, 1.0),
     ("gpt-image-2", 4.00, 0.40, 4.00, 12.00, 0, 1.0),
     ("gpt-image-1.5", 3.50, 0.35, 3.50, 10.00, 0, 1.0),
+    # Anthropic list prices (Anthropic pricing docs): write = 5-minute tier; 1-hour tier in DEFAULT_MODEL_PRICING_EXTRA
+    ("claude-opus-5-5", 4.00, 0.20, 5.00, 20.00, 0, 1.0),
+    ("claude-opus-5-6", 4.00, 0.20, 5.00, 20.00, 0, 1.0),
+    ("claude-opus-5-5-fast", 8.00, 0.40, 10.00, 40.00, 0, 1.0),
+    # list price — verify against Azure Retail Prices (OpenAI API list price; write = 30-minute default-TTL tier)
+    ("gpt-6.3-astra", 8.00, 0.40, 10.00, 40.00, 272000, 2.0),
 ]
+
+# Per-model fields added in SCHEMA_VERSION 2 (kept out of the tuple above so its arity stays stable):
+#   cache_write_long_per_1m        = LONG-tier cache write rate (Anthropic 1-hour / Azure OpenAI 12-hour); 0 = bill at short rate
+#   long_context_output_multiplier = output multiplier above context_cliff_tokens; 0 = derive from long_context_multiplier
+DEFAULT_MODEL_PRICING_EXTRA: dict[str, dict[str, float]] = {
+    "claude-opus-5-5": {"cache_write_long_per_1m": 8.00},
+    "claude-opus-5-6": {"cache_write_long_per_1m": 8.00},
+    "claude-opus-5-5-fast": {"cache_write_long_per_1m": 16.00},
+    # list price — verify against Azure Retail Prices
+    "gpt-6.3-astra": {"cache_write_long_per_1m": 20.00, "long_context_output_multiplier": 1.5},
+}
+
+# OpenAI GPT-5.6+ / GPT-6.x: 12-hour extended-TTL cache write is billed at 2.5x the input rate.
+LONG_CACHE_WRITE_INPUT_RATIO_GPT56_PLUS: float = 2.5
+
+
+def is_gpt56_plus_family(model_name: str) -> bool:
+    """True for gpt-5.6* and gpt-6* model names (families whose 12h cache write defaults to 2.5x input)."""
+    low = str(model_name or "").strip().lower()
+    return low.startswith("gpt-5.6") or low.startswith("gpt-6")
 
 
 class Database:
@@ -374,7 +402,9 @@ class Database:
                     cache_write_per_1m REAL NOT NULL,
                     output_per_1m REAL NOT NULL,
                     context_cliff_tokens INTEGER NOT NULL DEFAULT 0,
-                    long_context_multiplier REAL NOT NULL DEFAULT 1.0
+                    long_context_multiplier REAL NOT NULL DEFAULT 1.0,
+                    cache_write_long_per_1m REAL NOT NULL DEFAULT 0,
+                    long_context_output_multiplier REAL NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS cloud_direct_bucket_tiers (
@@ -590,7 +620,9 @@ class Database:
                     output_tokens INTEGER NOT NULL,
                     total_tokens INTEGER NOT NULL,
                     estimated_cost_usd REAL NOT NULL,
-                    synced_at TEXT NOT NULL
+                    synced_at TEXT NOT NULL,
+                    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_write_long_tokens INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS gateway_node_credentials (
@@ -930,6 +962,13 @@ class Database:
                             "UPDATE model_pricing SET context_cliff_tokens = ?, long_context_multiplier = ? WHERE model_name = ? AND context_cliff_tokens = 0",
                             (cliff, lmult, m_name),
                         )
+            # v2: two-tier cache-write pricing (values are filled by `_seed_if_empty`, never for custom-priced rows)
+            for col_name, col_def in [
+                ("cache_write_long_per_1m", "REAL NOT NULL DEFAULT 0"),
+                ("long_context_output_multiplier", "REAL NOT NULL DEFAULT 0"),
+            ]:
+                if col_name not in mp_cols:
+                    conn.execute(f"ALTER TABLE model_pricing ADD COLUMN {col_name} {col_def}")
 
             rl_cols = {r["name"] for r in conn.execute("PRAGMA table_info(request_ledger)").fetchall()}
             if "service_tier" not in rl_cols:
@@ -943,6 +982,14 @@ class Database:
             ]:
                 if col_name not in rl_cols:
                     conn.execute(f"ALTER TABLE request_ledger ADD COLUMN {col_name} {col_def}")
+            # v2: LONG-tier cache writes (Anthropic 1h / Azure OpenAI 12h); `cache_write_tokens` stays the SHORT tier
+            if "cache_write_long_tokens" not in rl_cols:
+                conn.execute("ALTER TABLE request_ledger ADD COLUMN cache_write_long_tokens INTEGER NOT NULL DEFAULT 0")
+
+            cdm_cols = {r["name"] for r in conn.execute("PRAGMA table_info(cloud_direct_metrics)").fetchall()}
+            for col_name in ("cache_write_tokens", "cache_write_long_tokens"):
+                if col_name not in cdm_cols:
+                    conn.execute(f"ALTER TABLE cloud_direct_metrics ADD COLUMN {col_name} INTEGER NOT NULL DEFAULT 0")
 
             # O(log n) Virtual Key lookup (replaces full `principals` table scan on every proxied request)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_principals_vk_hash ON principals(virtual_key_hash)")
@@ -1060,6 +1107,43 @@ class Database:
             "newer_than_code": db_version > SCHEMA_VERSION,
         }
 
+    @staticmethod
+    def _backfill_long_tier_pricing(conn: sqlite3.Connection) -> None:
+        """
+        Fills `cache_write_long_per_1m` / `long_context_output_multiplier` ONLY where the stored value is still 0 AND the
+        model is not user-calibrated (`platform_settings.custom_priced_models`). Idempotent; never touches custom rows.
+        """
+        custom: set[str] = set()
+        c_row = conn.execute("SELECT value_json FROM platform_settings WHERE key = 'custom_priced_models'").fetchone()
+        if c_row:
+            try:
+                custom = {str(m) for m in (json.loads(c_row["value_json"]) or {}).get("models", [])}
+            except Exception:
+                custom = set()
+        custom_low = {m.strip().lower() for m in custom}
+        rows = conn.execute(
+            "SELECT model_name, input_per_1m, cache_write_long_per_1m, long_context_output_multiplier FROM model_pricing"
+        ).fetchall()
+        for row in rows:
+            m_name = str(row["model_name"])
+            if m_name in custom or m_name.strip().lower() in custom_low:
+                continue
+            extra = DEFAULT_MODEL_PRICING_EXTRA.get(m_name, {})
+            cwl = float(extra.get("cache_write_long_per_1m") or 0.0)
+            if cwl <= 0 and is_gpt56_plus_family(m_name):
+                cwl = round(float(row["input_per_1m"] or 0.0) * LONG_CACHE_WRITE_INPUT_RATIO_GPT56_PLUS, 6)
+            if cwl > 0 and float(row["cache_write_long_per_1m"] or 0.0) == 0.0:
+                conn.execute(
+                    "UPDATE model_pricing SET cache_write_long_per_1m = ? WHERE model_name = ? AND cache_write_long_per_1m = 0",
+                    (cwl, m_name),
+                )
+            out_mult = float(extra.get("long_context_output_multiplier") or 0.0)
+            if out_mult > 0 and float(row["long_context_output_multiplier"] or 0.0) == 0.0:
+                conn.execute(
+                    "UPDATE model_pricing SET long_context_output_multiplier = ? WHERE model_name = ? AND long_context_output_multiplier = 0",
+                    (out_mult, m_name),
+                )
+
     def _seed_if_empty(self) -> None:
         with self.connect() as conn:
             now = datetime.now(timezone.utc)
@@ -1075,6 +1159,7 @@ class Database:
                 """,
                 DEFAULT_MODEL_PRICING,
             )
+            self._backfill_long_tier_pricing(conn)
 
             rules_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM alert_rules").fetchone()["cnt"]
             if rules_cnt == 0:

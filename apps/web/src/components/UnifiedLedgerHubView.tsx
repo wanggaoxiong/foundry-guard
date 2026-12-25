@@ -641,7 +641,9 @@ export const UnifiedLedgerHubView: React.FC<{
               <div className="mt-1.5 grid grid-cols-2 gap-1 text-[11px] font-mono-tabular">
                 <div>In: <strong className="text-[#1D1D1F]">{formatNumber(t.uncached_input_tokens)}</strong></div>
                 <div className="text-indigo-600">C-Read: <strong>{formatNumber(t.cache_read_tokens)}</strong></div>
-                <div className="text-amber-700">C-Write: <strong>{formatNumber(t.cache_write_tokens)}</strong></div>
+                <div className="text-amber-700" title={`短 (5m/30m) ${formatNumber(t.cache_write_tokens)} · 长 (1h/12h) ${formatNumber(t.cache_write_long_tokens ?? 0)}`}>
+                  C-Write: <strong>{formatNumber(t.cache_write_tokens + (t.cache_write_long_tokens ?? 0))}</strong>
+                </div>
                 <div className="text-[#0071E3]">Out: <strong>{formatNumber(t.output_tokens)}</strong></div>
               </div>
             </div>
@@ -918,7 +920,7 @@ export const UnifiedLedgerHubView: React.FC<{
                       </td>
                       <td className="px-3 py-3 text-right font-mono-tabular">{formatNumber(k.uncached_input_tokens)}</td>
                       <td className="px-3 py-3 text-right font-mono-tabular text-indigo-600">{formatNumber(k.cache_read_tokens)}</td>
-                      <td className="px-3 py-3 text-right font-mono-tabular text-amber-700">{formatNumber(k.cache_write_tokens)}</td>
+                      <td className="px-3 py-3 text-right font-mono-tabular text-amber-700">{formatNumber(k.cache_write_tokens + (k.cache_write_long_tokens ?? 0))}</td>
                       <td className="px-3 py-3 text-right font-mono-tabular text-[#0071E3]">{formatNumber(k.output_tokens)}</td>
                       <td className="px-4 py-3 text-right font-mono-tabular">
                         <div className="font-semibold text-[#1D1D1F]">{formatUsd(k.cost_usd)}</div>
@@ -997,6 +999,12 @@ export const UnifiedLedgerHubView: React.FC<{
                     <td className="px-3 py-3 text-right font-mono-tabular">
                       <div className="text-amber-700">{formatNumber(m.cache_write_tokens)}</div>
                       <div className="text-[11px] text-[#86868B]">@${m.rates.cache_write_per_1m}/M</div>
+                      {(m.cache_write_long_tokens ?? 0) > 0 && (
+                        <div className="text-[11px] text-amber-700">
+                          长 {formatNumber(m.cache_write_long_tokens ?? 0)} @$
+                          {(m.rates.cache_write_long_per_1m ?? 0) > 0 ? m.rates.cache_write_long_per_1m : m.rates.cache_write_per_1m}/M
+                        </div>
+                      )}
                     </td>
                     <td className="px-3 py-3 text-right font-mono-tabular">
                       <div className="text-[#0071E3]">{formatNumber(m.output_tokens)}</div>
@@ -1049,7 +1057,7 @@ export const UnifiedLedgerHubView: React.FC<{
                     <td className="px-3 py-2.5 text-right">{ts.calls}</td>
                     <td className="px-3 py-2.5 text-right">{formatNumber(ts.uncached_input_tokens)}</td>
                     <td className="px-3 py-2.5 text-right text-indigo-600">{formatNumber(ts.cache_read_tokens)}</td>
-                    <td className="px-3 py-2.5 text-right text-amber-700">{formatNumber(ts.cache_write_tokens)}</td>
+                    <td className="px-3 py-2.5 text-right text-amber-700">{formatNumber(ts.cache_write_tokens + (ts.cache_write_long_tokens ?? 0))}</td>
                     <td className="px-3 py-2.5 text-right text-[#0071E3]">{formatNumber(ts.output_tokens)}</td>
                     <td className="px-4 py-2.5 text-right font-semibold text-[#1D1D1F]">{formatUsd(ts.cost_usd)}</td>
                   </tr>
@@ -1090,7 +1098,7 @@ export const UnifiedLedgerHubView: React.FC<{
                     </td>
                     <td className="px-3 py-3 text-right font-mono-tabular">{formatNumber(o.uncached_input_tokens)}</td>
                     <td className="px-3 py-3 text-right font-mono-tabular text-indigo-600">{formatNumber(o.cache_read_tokens)}</td>
-                    <td className="px-3 py-3 text-right font-mono-tabular text-amber-700">{formatNumber(o.cache_write_tokens)}</td>
+                    <td className="px-3 py-3 text-right font-mono-tabular text-amber-700">{formatNumber(o.cache_write_tokens + (o.cache_write_long_tokens ?? 0))}</td>
                     <td className="px-3 py-3 text-right font-mono-tabular text-[#0071E3]">{formatNumber(o.output_tokens)}</td>
                     <td className="px-4 py-3 text-right font-mono-tabular">
                       <div className="font-semibold text-[#1D1D1F]">{formatUsd(o.cost_usd)}</div>
@@ -1226,7 +1234,7 @@ export const UnifiedLedgerHubView: React.FC<{
                       </td>
                       <td className="px-3 py-2.5 text-right font-mono-tabular">{formatNumber(item.uncached_input_tokens)}</td>
                       <td className="px-3 py-2.5 text-right font-mono-tabular text-indigo-600 font-medium">{formatNumber(item.cache_read_tokens)}</td>
-                      <td className="px-3 py-2.5 text-right font-mono-tabular text-amber-700">{formatNumber(item.cache_write_tokens)}</td>
+                      <td className="px-3 py-2.5 text-right font-mono-tabular text-amber-700">{formatNumber(item.cache_write_tokens + (item.cache_write_long_tokens ?? 0))}</td>
                       <td className="px-3 py-2.5 text-right font-mono-tabular text-[#0071E3]">{formatNumber(item.output_tokens)}</td>
                       <td className="px-4 py-2.5 text-right font-mono-tabular">
                         <div className="font-semibold text-[#1D1D1F]">{formatUsd(item.cost_usd)}</div>
@@ -2126,6 +2134,22 @@ export const UnifiedLedgerHubView: React.FC<{
                 <span>Cache Write ({selectedRow.cache_write_tokens.toLocaleString()} × ${selectedRow.cache_write_rate_per_1m}/M)</span>
                 <span>${((selectedRow.cache_write_tokens * selectedRow.cache_write_rate_per_1m) / 1e6).toFixed(6)}</span>
               </div>
+              {(selectedRow.cache_write_long_tokens ?? 0) > 0 && (
+                <div className="flex justify-between text-amber-700">
+                  <span>
+                    Cache Write 长档 ({(selectedRow.cache_write_long_tokens ?? 0).toLocaleString()} × $
+                    {selectedRow.cache_write_long_rate_per_1m ?? selectedRow.cache_write_rate_per_1m}/M)
+                  </span>
+                  <span>
+                    $
+                    {(
+                      ((selectedRow.cache_write_long_tokens ?? 0) *
+                        (selectedRow.cache_write_long_rate_per_1m ?? selectedRow.cache_write_rate_per_1m)) /
+                      1e6
+                    ).toFixed(6)}
+                  </span>
+                </div>
+              )}
               <div className="flex justify-between text-[#0071E3]">
                 <span>Output ({selectedRow.output_tokens.toLocaleString()} × ${selectedRow.output_rate_per_1m}/M)</span>
                 <span>${((selectedRow.output_tokens * selectedRow.output_rate_per_1m) / 1e6).toFixed(6)}</span>

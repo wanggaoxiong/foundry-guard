@@ -743,7 +743,9 @@ def test_unified_3path_attribution_timeseries_multi_account_and_consent(client: 
     db = client.app.state.demo_bundle.db
     with db.connect() as conn:
         conn.execute(
-            "INSERT INTO cloud_direct_metrics VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO cloud_direct_metrics (bucket_id, bucket_timestamp, region, resource_name, deployment_name, "
+            "model_name, requests_count, prompt_tokens, cache_read_tokens, output_tokens, total_tokens, "
+            "estimated_cost_usd, synced_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 "bkt-direct-gpt6-astra",
                 now_iso,
@@ -917,7 +919,9 @@ def test_v36_strict_path_scope_4d_unit_rates_calibration_and_direct_ledger(clien
     db = client.app.state.demo_bundle.db
     with db.connect() as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO cloud_direct_metrics VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO cloud_direct_metrics (bucket_id, bucket_timestamp, region, resource_name, deployment_name, "
+            "model_name, requests_count, prompt_tokens, cache_read_tokens, output_tokens, total_tokens, "
+            "estimated_cost_usd, synced_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 "bkt-v36-direct-astra",
                 now_iso,

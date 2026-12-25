@@ -759,10 +759,20 @@ def test_foundry_model_metrics_claude_selected_without_double_counting_openai() 
 
     assert {"ModelRequests", "InputTokens", "OutputTokens"}.issubset(set(FOUNDRY_MODEL_METRICS))
 
-    claude_cell = {"reqs": 0, "prompt": 0, "output": 0, "cache_read": 900, "fm_reqs": 12, "fm_in": 3000, "fm_out": 9000, "fm_cache_write": 400}
+    claude_cell = {
+        "reqs": 0,
+        "prompt": 0,
+        "output": 0,
+        "cache_read": 900,
+        "fm_reqs": 12,
+        "fm_in": 3000,
+        "fm_out": 9000,
+        "fm_cache_write_short": 400,
+        "fm_cache_write_long": 150,
+    }
     use_fm, fm = select_foundry_model_series(claude_cell)
     assert use_fm is True
-    assert fm == {"reqs": 12, "uncached_in": 3000, "output": 9000, "cache_write": 400}
+    assert fm == {"reqs": 12, "uncached_in": 3000, "output": 9000, "cache_write_short": 400, "cache_write_long": 150}
 
     openai_cell = {"reqs": 5, "prompt": 2000, "output": 300, "cache_read": 0, "fm_reqs": 5, "fm_in": 2000, "fm_out": 300}
     use_fm2, _ = select_foundry_model_series(openai_cell)

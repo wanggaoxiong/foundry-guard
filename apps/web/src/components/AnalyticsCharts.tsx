@@ -119,7 +119,11 @@ export const TrendTimeSeriesCard: React.FC<{
           shortLabel: "C-Write",
           color: "#F59E0B",
           dashed: "4 2",
-          getVal: (b) => (metric === "cost" ? b.cache_write_cost_usd ?? 0 : b.cache_write_tokens ?? 0),
+          // Both TTL tiers (short 5m/30m + long 1h/12h) are stacked into the single Cache Write dimension
+          getVal: (b) =>
+            metric === "cost"
+              ? (b.cache_write_cost_usd ?? 0) + (b.cache_write_long_cost_usd ?? 0)
+              : (b.cache_write_tokens ?? 0) + (b.cache_write_long_tokens ?? 0),
         },
         {
           key: "output",
@@ -435,7 +439,7 @@ export const TrendTimeSeriesCard: React.FC<{
             )}
           </div>
           <div className="mt-0.5 font-mono-tabular text-[11px] text-[#86868B] truncate">
-            In {formatNumber(w.uncached_input_tokens)} · CR {formatNumber(w.cache_read_tokens)} · CW {formatNumber(w.cache_write_tokens)} · Out {formatNumber(w.output_tokens)}
+            In {formatNumber(w.uncached_input_tokens)} · CR {formatNumber(w.cache_read_tokens)} · CW {formatNumber(w.cache_write_tokens + (w.cache_write_long_tokens ?? 0))} · Out {formatNumber(w.output_tokens)}
           </div>
         </div>
 
@@ -680,13 +684,16 @@ export const Model4DBreakdownCard: React.FC<{
     input_per_1m: string;
     cache_read_per_1m: string;
     cache_write_per_1m: string;
+    cache_write_long_per_1m: string;
     output_per_1m: string;
     cliff_k: string;
     long_mult: string;
+    long_out_mult: string;
   } | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
-  const total4d = Math.max(1, w.uncached_input_tokens + w.cache_read_tokens + w.cache_write_tokens + w.output_tokens);
+  const wCacheWriteAll = w.cache_write_tokens + (w.cache_write_long_tokens ?? 0);
+  const total4d = Math.max(1, w.uncached_input_tokens + w.cache_read_tokens + wCacheWriteAll + w.output_tokens);
 
   const openInspector = (m: ModelBreakdownRow) => {
     if (expandedModel === m.model_name) {
@@ -709,9 +716,11 @@ export const Model4DBreakdownCard: React.FC<{
       input_per_1m: String(r.input_per_1m),
       cache_read_per_1m: String(r.cache_read_per_1m),
       cache_write_per_1m: String(r.cache_write_per_1m),
+      cache_write_long_per_1m: String(r.cache_write_long_per_1m ?? 0),
       output_per_1m: String(r.output_per_1m),
       cliff_k: String(Math.round((r.context_cliff_tokens || 0) / 1000)),
       long_mult: String(r.long_context_multiplier || 1.0),
+      long_out_mult: String(r.long_context_output_multiplier ?? 0),
     });
   };
 
@@ -726,9 +735,13 @@ export const Model4DBreakdownCard: React.FC<{
         input_per_1m: Math.max(0, Number(editingRates.input_per_1m) || 0),
         cache_read_per_1m: Math.max(0, Number(editingRates.cache_read_per_1m) || 0),
         cache_write_per_1m: Math.max(0, Number(editingRates.cache_write_per_1m) || 0),
+        // 0 = long-tier (1h / 12h) writes are billed at the short write rate
+        cache_write_long_per_1m: Math.max(0, Number(editingRates.cache_write_long_per_1m) || 0),
         output_per_1m: Math.max(0, Number(editingRates.output_per_1m) || 0),
         context_cliff_tokens: cliffTok,
         long_context_multiplier: cliffTok > 0 ? longMult : 1.0,
+        // 0 = output multiplier derived from long_context_multiplier
+        long_context_output_multiplier: cliffTok > 0 ? Math.min(10, Math.max(0, Number(editingRates.long_out_mult) || 0)) : 0,
       }),
     });
     setSavedNotice(`已更新 ${editingRates.model_name} 阶梯单价并重算账单`);
@@ -772,7 +785,7 @@ export const Model4DBreakdownCard: React.FC<{
         <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-[#F5F5F7]">
           <div style={{ width: `${(w.uncached_input_tokens / total4d) * 100}%` }} className="bg-[#1D1D1F] transition-all" />
           <div style={{ width: `${(w.cache_read_tokens / total4d) * 100}%` }} className="bg-indigo-500 transition-all" />
-          <div style={{ width: `${(w.cache_write_tokens / total4d) * 100}%` }} className="bg-amber-500 transition-all" />
+          <div style={{ width: `${(wCacheWriteAll / total4d) * 100}%` }} className="bg-amber-500 transition-all" />
           <div style={{ width: `${(w.output_tokens / total4d) * 100}%` }} className="bg-[#0071E3] transition-all" />
         </div>
 
@@ -793,7 +806,12 @@ export const Model4DBreakdownCard: React.FC<{
             <span className="inline-flex items-center gap-1.5 text-[#515154]">
               <span className="h-2 w-2 rounded-full bg-amber-500" /> Cache Write
             </span>
-            <span className="font-mono-tabular font-semibold text-[#1D1D1F]">{formatNumber(w.cache_write_tokens)}</span>
+            <span
+              className="font-mono-tabular font-semibold text-[#1D1D1F]"
+              title={`短 (5m/30m) ${formatNumber(w.cache_write_tokens)} · 长 (1h/12h) ${formatNumber(w.cache_write_long_tokens ?? 0)}`}
+            >
+              {formatNumber(wCacheWriteAll)}
+            </span>
           </div>
           <div className="flex items-center justify-between rounded-xl bg-[#F5F5F7]/70 px-3 py-2">
             <span className="inline-flex items-center gap-1.5 text-[#515154]">
@@ -822,7 +840,7 @@ export const Model4DBreakdownCard: React.FC<{
                   Cache Write
                   <HelpTip
                     term="为什么 GPT 系列 Cache Write (CW) 为 0？"
-                    what="完全正常：OpenAI / Azure GPT 全系采用免费自动前缀缓存（无建库费，官方 API 不收也不返回 CW，命中后直接省钱记入 Cache Read）；仅 Anthropic Claude 模型会产生显式 1.25x 缓存写入费 (CW)。"
+                    what="多数 GPT 部署采用免费自动前缀缓存（不收也不返回 CW，命中记入 Cache Read）。Anthropic Claude 的缓存写入分 5 分钟 / 1 小时两档；GPT-5.6+ / GPT-6.x 的显式缓存写入分 30 分钟 / 12 小时两档。主数字为短档 (5m/30m)，下方「长」行为长档 (1h/12h)，按各自单价计费。"
                   />
                 </th>
                 <th className="px-3 py-2.5 font-medium text-right">Output 输出</th>
@@ -841,6 +859,11 @@ export const Model4DBreakdownCard: React.FC<{
                 const inCost = m.input_cost_usd ?? (m.uncached_input_tokens * r.input_per_1m) / 1_000_000;
                 const crCost = m.cache_read_cost_usd ?? (m.cache_read_tokens * r.cache_read_per_1m) / 1_000_000;
                 const cwCost = m.cache_write_cost_usd ?? (m.cache_write_tokens * r.cache_write_per_1m) / 1_000_000;
+                const cwlTokens = m.cache_write_long_tokens ?? 0;
+                const cwlRate =
+                  r.cache_write_long_per_1m !== undefined && r.cache_write_long_per_1m > 0 ? r.cache_write_long_per_1m : r.cache_write_per_1m;
+                const cwlCost = m.cache_write_long_cost_usd ?? (cwlTokens * cwlRate) / 1_000_000;
+                const showCwl = cwlTokens > 0 || (r.cache_write_long_per_1m ?? 0) > 0;
                 const outCost = m.output_cost_usd ?? (m.output_tokens * r.output_per_1m) / 1_000_000;
                 const badge = rateBadge(r.rate_source);
                 const isExp = expandedModel === m.model_name;
@@ -930,6 +953,16 @@ export const Model4DBreakdownCard: React.FC<{
                         <div className="text-[11px] text-[#86868B]">
                           {formatUsd(cwCost)} <span className="opacity-80">@ ${r.cache_write_per_1m}/M</span>
                         </div>
+                        {showCwl && (
+                          <div
+                            className={`text-[11px] ${cwlTokens > 0 ? "text-amber-700" : "text-[#86868B]"}`}
+                            title={`长档缓存写入 (Claude 1h / OpenAI 12h)：${cwlTokens.toLocaleString()} tokens · ${formatUsd(cwlCost)}${
+                              (r.cache_write_long_per_1m ?? 0) > 0 ? "" : "（未配置长档单价，按短档单价计）"
+                            }`}
+                          >
+                            长 {formatNumber(cwlTokens)} <span className="opacity-80">@ ${cwlRate}/M</span>
+                          </div>
+                        )}
                       </td>
 
                       <td className="px-3 py-3 text-right font-mono-tabular">
@@ -969,6 +1002,7 @@ export const Model4DBreakdownCard: React.FC<{
                                 ({m.uncached_input_tokens.toLocaleString()} × ${r.input_per_1m} +{" "}
                                 {m.cache_read_tokens.toLocaleString()} × ${r.cache_read_per_1m} +{" "}
                                 {m.cache_write_tokens.toLocaleString()} × ${r.cache_write_per_1m} +{" "}
+                                {cwlTokens.toLocaleString()} × ${cwlRate} (长档写入) +{" "}
                                 {m.output_tokens.toLocaleString()} × ${r.output_per_1m}) ÷ 1,000,000 ={" "}
                                 <span className="font-semibold text-[#1D1D1F]">{formatUsd(m.cost_usd)}</span>
                                 {(m.cache_savings_usd || 0) > 0 && (
@@ -989,7 +1023,8 @@ export const Model4DBreakdownCard: React.FC<{
                                   [
                                     ["input_per_1m", "Input"],
                                     ["cache_read_per_1m", "Cache Read"],
-                                    ["cache_write_per_1m", "Cache Write"],
+                                    ["cache_write_per_1m", "Cache Write 短 (5m/30m)"],
+                                    ["cache_write_long_per_1m", "Cache Write 长 (1h/12h)"],
                                     ["output_per_1m", "Output"],
                                   ] as const
                                 ).map(([field, lbl]) => (
@@ -1024,6 +1059,20 @@ export const Model4DBreakdownCard: React.FC<{
                                     min="1"
                                     value={editingRates.long_mult}
                                     onChange={(e) => setEditingRates({ ...editingRates, long_mult: e.target.value })}
+                                    className="w-15 rounded-lg border border-purple-500/25 bg-purple-50/50 px-2 py-1 text-[11px] font-mono-tabular"
+                                  />
+                                </label>
+                                <label
+                                  className="block"
+                                  title="可选：单次请求跨越长程阈值后的输出单价倍率（如 gpt-6.3-astra 输入 2.0x、输出 1.5x）；填 0 代表按长程倍率自动推导"
+                                >
+                                  <span className="block text-[11px] text-purple-700 font-medium">输出长程倍率</span>
+                                  <input
+                                    type="number"
+                                    step="0.1"
+                                    min="0"
+                                    value={editingRates.long_out_mult}
+                                    onChange={(e) => setEditingRates({ ...editingRates, long_out_mult: e.target.value })}
                                     className="w-15 rounded-lg border border-purple-500/25 bg-purple-50/50 px-2 py-1 text-[11px] font-mono-tabular"
                                   />
                                 </label>

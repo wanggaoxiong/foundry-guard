@@ -3265,6 +3265,7 @@ FG_CTL_EOF""",
         tot_u_in = 0
         tot_cr = 0
         tot_cw = 0
+        tot_cwl = 0
         tot_out = 0
         tot_cost = 0.0
         tot_saved = 0.0
@@ -3284,18 +3285,21 @@ FG_CTL_EOF""",
             m_nm = str(r["model_name"] or r["deployment_name"])
             slot = by_model.setdefault(
                 m_nm,
-                {"model_name": m_nm, "calls": 0, "uncached_input_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "cost_usd": 0.0},
+                {"model_name": m_nm, "calls": 0, "uncached_input_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "cache_write_long_tokens": 0, "output_tokens": 0, "cost_usd": 0.0},
             )
             slot["calls"] += 1
             slot["uncached_input_tokens"] += int(r["uncached_input_tokens"])
             slot["cache_read_tokens"] += int(r["cache_read_tokens"])
             slot["cache_write_tokens"] += int(r["cache_write_tokens"])
+            r_cwl = int(r.get("cache_write_long_tokens") or 0)
+            slot["cache_write_long_tokens"] += r_cwl
             slot["output_tokens"] += int(r["output_tokens"])
             slot["cost_usd"] = round(slot["cost_usd"] + float(r["cost_usd"]), 4)
 
             tot_u_in += int(r["uncached_input_tokens"])
             tot_cr += int(r["cache_read_tokens"])
             tot_cw += int(r["cache_write_tokens"])
+            tot_cwl += r_cwl
             tot_out += int(r["output_tokens"])
             tot_cost += float(r["cost_usd"])
             tot_saved += float(r["cache_savings_usd"])
@@ -3377,8 +3381,9 @@ FG_CTL_EOF""",
                 "uncached_input_tokens": tot_u_in,
                 "cache_read_tokens": tot_cr,
                 "cache_write_tokens": tot_cw,
+                "cache_write_long_tokens": tot_cwl,
                 "output_tokens": tot_out,
-                "total_tokens": tot_u_in + tot_cr + tot_cw + tot_out,
+                "total_tokens": tot_u_in + tot_cr + tot_cw + tot_cwl + tot_out,
                 "total_cost_usd": round(tot_cost, 4),
                 "cache_savings_usd": round(tot_saved, 4),
             },

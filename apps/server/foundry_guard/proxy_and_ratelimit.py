@@ -255,6 +255,8 @@ def finalize_stream_usage(
       - usage missing / lacks final output but text streamed   -> estimated (output ~= streamed chars / 4; keeps upstream input fields)
       - usage reported, nothing streamed                       -> upstream (or estimated if the stream was aborted)
       - nothing streamed and no usage                          -> missing ($0)
+    Nested upstream fields (Anthropic `cache_creation.ephemeral_5m/1h_input_tokens`, OpenAI `input_tokens_details.*`)
+    are passed through untouched so `extract_4d_tokens` can split SHORT vs LONG cache-write tiers at record time.
     """
     usage = {k: v for k, v in (merged_usage or {}).items() if v is not None}
     out_reported = _as_int(usage.get("output_tokens")) or _as_int(usage.get("completion_tokens"))
@@ -277,6 +279,7 @@ def finalize_stream_usage(
                 "uncached_input_tokens": int(est_prompt_tokens),
                 "cache_read_tokens": 0,
                 "cache_write_tokens": 0,
+                "cache_write_long_tokens": 0,
                 "output_tokens": est_out,
             },
             "estimated",

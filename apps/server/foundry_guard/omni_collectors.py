@@ -40,20 +40,30 @@ FOUNDRY_MODEL_METRICS: tuple[str, ...] = (
     "ephemeral1hInputTokens",
 )
 
+# Azure OpenAI two-tier prompt-cache WRITE metrics (GPT-5.6+ / GPT-6.x): default 30-minute TTL write (SHORT tier) and
+# `prompt_cache_options.ttl = "12h"` extended write (LONG tier). Fetched in their own call and merged by this allow-list
+# only, so a 400 (older regions / API versions without these metrics) never drops any other series.
+AOAI_CACHE_WRITE_METRICS: tuple[str, ...] = (
+    "AzureOpenAIContextTokensCachedWrite",
+    "AzureOpenAIContextTokensCachedWrite12h",
+)
+
 
 def select_foundry_model_series(cell: dict[str, Any]) -> tuple[bool, dict[str, int]]:
     """Decide per (deployment, bucket) whether to read the generic Foundry model metrics instead of AzureOpenAI*.
 
     Uses the Foundry series only when the bucket carries no AzureOpenAI* data at all, so OpenAI deployments (which may
     also appear in the generic series) are never double counted. Anthropic semantics: `InputTokens` is the uncached
-    input; cache reads (cacheReadInputTokens) and cache writes (ephemeral*) are reported separately.
+    input; cache reads (cacheReadInputTokens) and cache writes (ephemeral5m = SHORT tier, ephemeral1h = LONG tier) are
+    reported separately.
     """
     has_aoai = int(cell.get("reqs") or 0) > 0 or int(cell.get("prompt") or 0) > 0 or int(cell.get("output") or 0) > 0
     fm = {
         "reqs": int(cell.get("fm_reqs") or 0),
         "uncached_in": int(cell.get("fm_in") or 0),
         "output": int(cell.get("fm_out") or 0),
-        "cache_write": int(cell.get("fm_cache_write") or 0),
+        "cache_write_short": int(cell.get("fm_cache_write_short") or 0),
+        "cache_write_long": int(cell.get("fm_cache_write_long") or 0),
     }
     has_fm = fm["reqs"] > 0 or fm["uncached_in"] > 0 or fm["output"] > 0
     return (has_fm and not has_aoai), fm
@@ -284,6 +294,29 @@ class OmniTelemetryCollector:
                                 payload = {"value": list(payload.get("value", [])) + fm_series}
                         except Exception:
                             pass
+                        # Azure OpenAI 30m / 12h cache-write series (own call; allow-list merge; failures are ignored).
+                        try:
+                            resp_cw = http.get(
+                                url,
+                                headers={"Authorization": f"Bearer {arm_token}"},
+                                params={
+                                    "api-version": "2021-05-01",
+                                    "timespan": timespan,
+                                    "interval": "PT15M",
+                                    "metricnames": ",".join(AOAI_CACHE_WRITE_METRICS),
+                                    "aggregation": "Total",
+                                    "$filter": "ModelDeploymentName eq '*'",
+                                },
+                            )
+                            if resp_cw.status_code == 200:
+                                cw_series = [
+                                    m
+                                    for m in (resp_cw.json().get("value", []) or [])
+                                    if ((m.get("name") or {}).get("value", "")) in AOAI_CACHE_WRITE_METRICS
+                                ]
+                                payload = {"value": list(payload.get("value", [])) + cw_series}
+                        except Exception:
+                            pass
                     except httpx.HTTPError as exc:
                         self.last_collector_note = f"monitor_timeout:{r_name}:{exc.__class__.__name__}"
                         logger.warning("Azure Monitor metrics fetch skipped on %s (%s)", r_name, exc.__class__.__name__)
@@ -340,8 +373,14 @@ class OmniTelemetryCollector:
                                     cell["fm_in"] = cell.get("fm_in", 0) + val
                                 elif m_name == "OutputTokens":
                                     cell["fm_out"] = cell.get("fm_out", 0) + val
-                                elif m_name in ("ephemeral5mInputTokens", "ephemeral1hInputTokens"):
-                                    cell["fm_cache_write"] = cell.get("fm_cache_write", 0) + val
+                                elif m_name == "ephemeral5mInputTokens":
+                                    cell["fm_cache_write_short"] = cell.get("fm_cache_write_short", 0) + val
+                                elif m_name == "ephemeral1hInputTokens":
+                                    cell["fm_cache_write_long"] = cell.get("fm_cache_write_long", 0) + val
+                                elif m_name == "AzureOpenAIContextTokensCachedWrite":
+                                    cell["aoai_cw_short"] = cell.get("aoai_cw_short", 0) + val
+                                elif m_name == "AzureOpenAIContextTokensCachedWrite12h":
+                                    cell["aoai_cw_long"] = cell.get("aoai_cw_long", 0) + val
 
                     for (dep_name, norm_ts), vals in buckets.items():
                         reqs_i = int(vals["reqs"])
@@ -349,24 +388,32 @@ class OmniTelemetryCollector:
                         max_prompt_i = int(vals.get("max_prompt") or 0)
                         cache_read_i = int(vals["cache_read"])
                         output_i = int(vals["output"])
-                        cache_write_i = 0
+                        # OpenAI semantics: ProcessedPromptTokens INCLUDES cache reads and both cache-write tiers.
+                        cache_write_i = int(vals.get("aoai_cw_short") or 0)
+                        cache_write_long_i = int(vals.get("aoai_cw_long") or 0)
                         uncached_override: int | None = None
                         use_fm, fm_vals = select_foundry_model_series(vals)
                         if use_fm:
                             # Per-deployment exclusive choice: a bucket is read EITHER from AzureOpenAI* OR from the
                             # generic Foundry model metrics, never both, so OpenAI deployments can't be double counted.
+                            # Claude semantics: InputTokens = uncached only; prompt = uncached + read + 5m + 1h writes.
                             reqs_i = fm_vals["reqs"]
                             uncached_override = fm_vals["uncached_in"]
-                            cache_write_i = fm_vals["cache_write"]
+                            cache_write_i = fm_vals["cache_write_short"]
+                            cache_write_long_i = fm_vals["cache_write_long"]
                             output_i = fm_vals["output"]
-                            prompt_i = uncached_override + cache_read_i + cache_write_i
+                            prompt_i = uncached_override + cache_read_i + cache_write_i + cache_write_long_i
                         if reqs_i == 0 and prompt_i == 0 and output_i == 0:
                             continue
                         if not use_fm and cache_read_i == 0 and prompt_i > 0 and vals["cache_rate_cnt"] > 0:
                             match_pct = vals["cache_rate_sum"] / vals["cache_rate_cnt"]
                             cache_read_i = min(prompt_i, int(round(prompt_i * (match_pct / 100.0))))
                         model_name = dep_models.get((r_name, dep_name), dep_name)
-                        uncached_in = uncached_override if uncached_override is not None else max(0, prompt_i - cache_read_i)
+                        uncached_in = (
+                            uncached_override
+                            if uncached_override is not None
+                            else max(0, prompt_i - cache_read_i - cache_write_i - cache_write_long_i)
+                        )
                         eff_calls = max(1, reqs_i)
                         cost_res = self.telemetry.calculate_cost(
                             model_name,
@@ -374,6 +421,7 @@ class OmniTelemetryCollector:
                                 "uncached_input_tokens": uncached_in,
                                 "cache_read_tokens": cache_read_i,
                                 "cache_write_tokens": cache_write_i,
+                                "cache_write_long_tokens": cache_write_long_i,
                                 "output_tokens": output_i,
                             },
                             avg_prompt_per_call=prompt_i / eff_calls,
@@ -397,6 +445,8 @@ class OmniTelemetryCollector:
                                 prompt_i + output_i,
                                 cost_res["cost_usd"],
                                 synced_iso,
+                                cache_write_i,
+                                cache_write_long_i,
                             )
                         )
 
@@ -414,8 +464,9 @@ class OmniTelemetryCollector:
                             INSERT OR REPLACE INTO cloud_direct_metrics (
                                 bucket_id, bucket_timestamp, region, resource_name, deployment_name,
                                 model_name, requests_count, prompt_tokens, cache_read_tokens,
-                                output_tokens, total_tokens, estimated_cost_usd, synced_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                output_tokens, total_tokens, estimated_cost_usd, synced_at,
+                                cache_write_tokens, cache_write_long_tokens
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             upserted_rows,
                         )

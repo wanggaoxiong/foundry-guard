@@ -6,7 +6,13 @@ from typing import Any
 
 from .crypto_and_redaction import redact_sensitive_text
 from .database import Database, utc_now_iso
-from .pricing_and_telemetry import TelemetryEngine, deduplicate_bridge_ledger_rows
+from .pricing_and_telemetry import (
+    TelemetryEngine,
+    add_ledger_row_to_direct_dedup,
+    deduplicate_bridge_ledger_rows,
+    net_direct_bucket_tokens,
+    new_direct_dedup_slot,
+)
 
 
 def is_simulated_row(row: dict[str, Any]) -> bool:
@@ -209,6 +215,7 @@ class UnifiedLedgerAndTopologyEngine:
                         "uncached_input_tokens": int(r["uncached_input_tokens"]),
                         "cache_read_tokens": int(r["cache_read_tokens"]),
                         "cache_write_tokens": int(r["cache_write_tokens"]),
+                        "cache_write_long_tokens": int(r.get("cache_write_long_tokens") or 0),
                         "output_tokens": int(r["output_tokens"]),
                     },
                     sku=sku,
@@ -220,6 +227,7 @@ class UnifiedLedgerAndTopologyEngine:
                     "input_cost_usd": 0.0,
                     "cache_read_cost_usd": 0.0,
                     "cache_write_cost_usd": 0.0,
+                    "cache_write_long_cost_usd": 0.0,
                     "output_cost_usd": 0.0,
                     "cost_usd": 0.0,
                     "baseline_cost_usd": 0.0,
@@ -227,6 +235,7 @@ class UnifiedLedgerAndTopologyEngine:
                     "input_rate_per_1m": rates_i["input_per_1m"],
                     "cache_read_rate_per_1m": rates_i["cache_read_per_1m"],
                     "cache_write_rate_per_1m": rates_i["cache_write_per_1m"],
+                    "cache_write_long_rate_per_1m": rates_i["cache_write_long_effective_per_1m"],
                     "output_rate_per_1m": rates_i["output_per_1m"],
                     "rate_source": rates_i["rate_source"],
                 }
@@ -240,11 +249,9 @@ class UnifiedLedgerAndTopologyEngine:
             is_ext = r["client_tool"] in ("litellm-proxy", "newapi-gateway") and r["resource_name"] in resources
             if (is_live_b or is_ext) and int(r["status_code"]) < 400:
                 hk = str(r["timestamp"])[:13]
-                slot = dedup_map.setdefault((r["resource_name"], r["deployment_name"], hk), {"reqs": 0, "prompt": 0, "cr": 0, "out": 0})
-                slot["reqs"] += 1
-                slot["prompt"] += int(r["uncached_input_tokens"]) + int(r["cache_read_tokens"]) + int(r["cache_write_tokens"])
-                slot["cr"] += int(r["cache_read_tokens"])
-                slot["out"] += int(r["output_tokens"])
+                add_ledger_row_to_direct_dedup(
+                    dedup_map.setdefault((r["resource_name"], r["deployment_name"], hk), new_direct_dedup_slot()), r
+                )
 
         net_direct: list[dict[str, Any]] = []
         for d in raw_direct:
@@ -256,27 +263,12 @@ class UnifiedLedgerAndTopologyEngine:
                 continue
             hk = str(d["bucket_timestamp"])[:13]
             ded = dedup_map.get((d["resource_name"], d["deployment_name"], hk))
-            reqs = int(d["requests_count"])
-            p_tok = int(d["prompt_tokens"])
-            cr_tok = int(d["cache_read_tokens"])
-            out_tok = int(d["output_tokens"])
-            if ded:
-                sr = min(reqs, ded["reqs"])
-                sp = min(p_tok, ded["prompt"])
-                scr = min(cr_tok, ded["cr"])
-                so = min(out_tok, ded["out"])
-                reqs -= sr
-                p_tok -= sp
-                cr_tok -= scr
-                out_tok -= so
-                ded["reqs"] -= sr
-                ded["prompt"] -= sp
-                ded["cr"] -= scr
-                ded["out"] -= so
+            nt = net_direct_bucket_tokens(d, ded)
+            reqs, p_tok, out_tok = nt["reqs"], nt["prompt"], nt["out"]
+            u_in, cr_tok, cw_tok, cwl_tok = nt["uncached"], nt["cr"], nt["cw"], nt["cwl"]
             if reqs <= 0 and p_tok <= 0 and out_tok <= 0:
                 continue
-            u_in = max(0, p_tok - cr_tok)
-            if u_in + cr_tok + out_tok <= 0:
+            if u_in + cr_tok + cw_tok + cwl_tok + out_tok <= 0:
                 empty_probes_excluded += max(1, reqs)
                 continue
             sku = dep_sku_map.get((d["resource_name"], d["deployment_name"]), "GlobalStandard")
@@ -284,7 +276,13 @@ class UnifiedLedgerAndTopologyEngine:
             d_tier, d_max_p = direct_tier_map.get(d["bucket_id"], ("default", 0))
             c_calc = self.telemetry.calculate_cost(
                 d["model_name"],
-                {"uncached_input_tokens": u_in, "cache_read_tokens": cr_tok, "cache_write_tokens": 0, "output_tokens": out_tok},
+                {
+                    "uncached_input_tokens": u_in,
+                    "cache_read_tokens": cr_tok,
+                    "cache_write_tokens": cw_tok,
+                    "cache_write_long_tokens": cwl_tok,
+                    "output_tokens": out_tok,
+                },
                 sku=sku,
                 service_tier=d_tier,
                 avg_prompt_per_call=p_tok / eff_r,
@@ -297,9 +295,10 @@ class UnifiedLedgerAndTopologyEngine:
                     "requests_count": max(1, reqs),
                     "uncached_input_tokens": u_in,
                     "cache_read_tokens": cr_tok,
-                    "cache_write_tokens": 0,
+                    "cache_write_tokens": cw_tok,
+                    "cache_write_long_tokens": cwl_tok,
                     "output_tokens": out_tok,
-                    "total_tokens": u_in + cr_tok + out_tok,
+                    "total_tokens": u_in + cr_tok + cw_tok + cwl_tok + out_tok,
                     **c_calc,
                 }
             )
@@ -325,7 +324,12 @@ class UnifiedLedgerAndTopologyEngine:
                 if res_auth == "entra_rbac"
                 else ("Key Vault 托管密钥" if res_auth == "key_vault" else "双槽轮换密钥")
             )
-            single_p = int(r["uncached_input_tokens"]) + int(r["cache_read_tokens"]) + int(r["cache_write_tokens"])
+            single_p = (
+                int(r["uncached_input_tokens"])
+                + int(r["cache_read_tokens"])
+                + int(r["cache_write_tokens"])
+                + int(r.get("cache_write_long_tokens") or 0)
+            )
             unified_stream.append(
                 {
                     "id": r["id"],
@@ -352,6 +356,7 @@ class UnifiedLedgerAndTopologyEngine:
                     "uncached_input_tokens": int(r["uncached_input_tokens"]),
                     "cache_read_tokens": int(r["cache_read_tokens"]),
                     "cache_write_tokens": int(r["cache_write_tokens"]),
+                    "cache_write_long_tokens": int(r.get("cache_write_long_tokens") or 0),
                     "output_tokens": int(r["output_tokens"]),
                     "reasoning_tokens": int(r["reasoning_tokens"]),
                     "total_tokens": int(r["total_tokens"]),
@@ -362,6 +367,7 @@ class UnifiedLedgerAndTopologyEngine:
                     "input_rate_per_1m": r["input_rate_per_1m"],
                     "cache_read_rate_per_1m": r["cache_read_rate_per_1m"],
                     "cache_write_rate_per_1m": r["cache_write_rate_per_1m"],
+                    "cache_write_long_rate_per_1m": r.get("cache_write_long_rate_per_1m", r["cache_write_rate_per_1m"]),
                     "output_rate_per_1m": r["output_rate_per_1m"],
                     "cost_usd": round(float(r["cost_usd"]), 6),
                     "cache_savings_usd": round(float(r["cache_savings_usd"]), 6),
@@ -403,7 +409,8 @@ class UnifiedLedgerAndTopologyEngine:
                     "latency_ms": 0,
                     "uncached_input_tokens": int(nd["uncached_input_tokens"]),
                     "cache_read_tokens": int(nd["cache_read_tokens"]),
-                    "cache_write_tokens": 0,
+                    "cache_write_tokens": int(nd.get("cache_write_tokens") or 0),
+                    "cache_write_long_tokens": int(nd.get("cache_write_long_tokens") or 0),
                     "output_tokens": int(nd["output_tokens"]),
                     "reasoning_tokens": 0,
                     "total_tokens": int(nd["total_tokens"]),
@@ -414,6 +421,7 @@ class UnifiedLedgerAndTopologyEngine:
                     "input_rate_per_1m": nd["input_rate_per_1m"],
                     "cache_read_rate_per_1m": nd["cache_read_rate_per_1m"],
                     "cache_write_rate_per_1m": nd["cache_write_rate_per_1m"],
+                    "cache_write_long_rate_per_1m": nd.get("cache_write_long_rate_per_1m", nd["cache_write_rate_per_1m"]),
                     "output_rate_per_1m": nd["output_rate_per_1m"],
                     "cost_usd": round(float(nd["cost_usd"]), 6),
                     "cache_savings_usd": round(float(nd["cache_savings_usd"]), 6),
@@ -442,6 +450,7 @@ class UnifiedLedgerAndTopologyEngine:
                     "uncached_input_tokens": 0,
                     "cache_read_tokens": 0,
                     "cache_write_tokens": 0,
+                    "cache_write_long_tokens": 0,
                     "output_tokens": 0,
                     "total_tokens": 0,
                     "cost_usd": 0.0,
@@ -458,6 +467,7 @@ class UnifiedLedgerAndTopologyEngine:
             slot["uncached_input_tokens"] += row["uncached_input_tokens"]
             slot["cache_read_tokens"] += row["cache_read_tokens"]
             slot["cache_write_tokens"] += row["cache_write_tokens"]
+            slot["cache_write_long_tokens"] += row["cache_write_long_tokens"]
             slot["output_tokens"] += row["output_tokens"]
             slot["total_tokens"] += row["total_tokens"]
             slot["cost_usd"] += row["cost_usd"]
@@ -532,6 +542,7 @@ class UnifiedLedgerAndTopologyEngine:
                     "uncached_input_tokens": int(ws.get("uncached_input_tokens") or 0),
                     "cache_read_tokens": int(ws.get("cache_read_tokens") or 0),
                     "cache_write_tokens": int(ws.get("cache_write_tokens") or 0),
+                    "cache_write_long_tokens": int(ws.get("cache_write_long_tokens") or 0),
                     "output_tokens": int(ws.get("output_tokens") or 0),
                     "total_tokens": int(ws.get("total_tokens") or 0),
                     "cost_usd": round(float(ws.get("cost_usd") or 0.0), 4),
@@ -572,6 +583,7 @@ class UnifiedLedgerAndTopologyEngine:
                     "uncached_input_tokens": ws["uncached_input_tokens"],
                     "cache_read_tokens": ws["cache_read_tokens"],
                     "cache_write_tokens": ws["cache_write_tokens"],
+                    "cache_write_long_tokens": ws["cache_write_long_tokens"],
                     "output_tokens": ws["output_tokens"],
                     "total_tokens": ws["total_tokens"],
                     "cost_usd": round(ws["cost_usd"], 4),
@@ -600,6 +612,7 @@ class UnifiedLedgerAndTopologyEngine:
                     "uncached_input_tokens": 0,
                     "cache_read_tokens": 0,
                     "cache_write_tokens": 0,
+                    "cache_write_long_tokens": 0,
                     "output_tokens": 0,
                     "total_tokens": 0,
                     "cost_usd": 0.0,
@@ -618,6 +631,7 @@ class UnifiedLedgerAndTopologyEngine:
             slot["uncached_input_tokens"] += row["uncached_input_tokens"]
             slot["cache_read_tokens"] += row["cache_read_tokens"]
             slot["cache_write_tokens"] += row["cache_write_tokens"]
+            slot["cache_write_long_tokens"] += row["cache_write_long_tokens"]
             slot["output_tokens"] += row["output_tokens"]
             slot["total_tokens"] += row["total_tokens"]
             slot["cost_usd"] += row["cost_usd"]
@@ -627,7 +641,7 @@ class UnifiedLedgerAndTopologyEngine:
         for m in model_agg.values():
             ttfts_s = sorted(m["ttfts"])
             p50 = ttfts_s[len(ttfts_s) // 2] if ttfts_s else 0
-            prompt_sum = m["uncached_input_tokens"] + m["cache_read_tokens"] + m["cache_write_tokens"]
+            prompt_sum = m["uncached_input_tokens"] + m["cache_read_tokens"] + m["cache_write_tokens"] + m["cache_write_long_tokens"]
             avg_p = int(round(prompt_sum / max(1, m["calls"])))
             cliff_tok = int(m["rates"].get("context_cliff_tokens") or 0)
             l_mult = float(m["rates"].get("long_context_multiplier") or 1.0)
@@ -655,6 +669,7 @@ class UnifiedLedgerAndTopologyEngine:
                     "uncached_input_tokens": m["uncached_input_tokens"],
                     "cache_read_tokens": m["cache_read_tokens"],
                     "cache_write_tokens": m["cache_write_tokens"],
+                    "cache_write_long_tokens": m["cache_write_long_tokens"],
                     "output_tokens": m["output_tokens"],
                     "total_tokens": m["total_tokens"],
                     "cache_hit_pct": round((m["cache_read_tokens"] / max(1, prompt_sum)) * 100.0, 1) if prompt_sum > 0 else 0.0,
@@ -694,6 +709,7 @@ class UnifiedLedgerAndTopologyEngine:
                     "uncached_input_tokens": 0,
                     "cache_read_tokens": 0,
                     "cache_write_tokens": 0,
+                    "cache_write_long_tokens": 0,
                     "output_tokens": 0,
                     "total_tokens": 0,
                     "cost_usd": 0.0,
@@ -704,6 +720,7 @@ class UnifiedLedgerAndTopologyEngine:
             ts["uncached_input_tokens"] += row["uncached_input_tokens"]
             ts["cache_read_tokens"] += row["cache_read_tokens"]
             ts["cache_write_tokens"] += row["cache_write_tokens"]
+            ts["cache_write_long_tokens"] += row["cache_write_long_tokens"]
             ts["output_tokens"] += row["output_tokens"]
             ts["total_tokens"] += row["total_tokens"]
             ts["cost_usd"] += row["cost_usd"]
@@ -737,6 +754,7 @@ class UnifiedLedgerAndTopologyEngine:
                     "uncached_input_tokens": 0,
                     "cache_read_tokens": 0,
                     "cache_write_tokens": 0,
+                    "cache_write_long_tokens": 0,
                     "output_tokens": 0,
                     "total_tokens": 0,
                     "cost_usd": 0.0,
@@ -751,6 +769,7 @@ class UnifiedLedgerAndTopologyEngine:
             oslot["uncached_input_tokens"] += row["uncached_input_tokens"]
             oslot["cache_read_tokens"] += row["cache_read_tokens"]
             oslot["cache_write_tokens"] += row["cache_write_tokens"]
+            oslot["cache_write_long_tokens"] += row["cache_write_long_tokens"]
             oslot["output_tokens"] += row["output_tokens"]
             oslot["total_tokens"] += row["total_tokens"]
             oslot["cost_usd"] += row["cost_usd"]
@@ -777,6 +796,7 @@ class UnifiedLedgerAndTopologyEngine:
                 "uncached_input_tokens": sum(r["uncached_input_tokens"] for r in unified_stream),
                 "cache_read_tokens": sum(r["cache_read_tokens"] for r in unified_stream),
                 "cache_write_tokens": sum(r["cache_write_tokens"] for r in unified_stream),
+                "cache_write_long_tokens": sum(r["cache_write_long_tokens"] for r in unified_stream),
                 "output_tokens": sum(r["output_tokens"] for r in unified_stream),
                 "total_tokens": sum(r["total_tokens"] for r in unified_stream),
                 "foundry_cost_usd": foundry_total_usd,
@@ -843,7 +863,7 @@ class UnifiedLedgerAndTopologyEngine:
             raw_topo_ledger = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT principal_email, timestamp, resource_name, deployment_name, model_name, client_tool, uncached_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, total_tokens, cost_usd, status_code, prompt_preview FROM request_ledger WHERE timestamp >= ?",
+                    "SELECT principal_email, timestamp, resource_name, deployment_name, model_name, client_tool, uncached_input_tokens, cache_read_tokens, cache_write_tokens, cache_write_long_tokens, output_tokens, total_tokens, cost_usd, status_code, prompt_preview FROM request_ledger WHERE timestamp >= ?",
                     (cutoff_iso,),
                 ).fetchall()
                 if int(r["status_code"]) < 400 and int(r["total_tokens"]) > 0
@@ -880,14 +900,10 @@ class UnifiedLedgerAndTopologyEngine:
                 ms["cost_usd"] += float(lr["cost_usd"])
                 if str(lr["prompt_preview"] or "").startswith("[Live ") or p_kind in ("litellm", "newapi"):
                     dk = (r_name, str(lr["deployment_name"]), str(lr["timestamp"])[:13])
-                    dslot = topo_direct_dedup.setdefault(dk, {"reqs": 0, "prompt": 0, "cr": 0, "out": 0})
-                    dslot["reqs"] += 1
-                    dslot["prompt"] += int(lr["uncached_input_tokens"]) + int(lr["cache_read_tokens"]) + int(lr["cache_write_tokens"])
-                    dslot["cr"] += int(lr["cache_read_tokens"])
-                    dslot["out"] += int(lr["output_tokens"])
+                    add_ledger_row_to_direct_dedup(topo_direct_dedup.setdefault(dk, new_direct_dedup_slot()), lr)
 
             for dr in conn.execute(
-                "SELECT bucket_id, bucket_timestamp, resource_name, deployment_name, model_name, requests_count, prompt_tokens, cache_read_tokens, output_tokens, total_tokens FROM cloud_direct_metrics WHERE bucket_timestamp >= ?",
+                "SELECT bucket_id, bucket_timestamp, resource_name, deployment_name, model_name, requests_count, prompt_tokens, cache_read_tokens, cache_write_tokens, cache_write_long_tokens, output_tokens, total_tokens FROM cloud_direct_metrics WHERE bucket_timestamp >= ?",
                 (cutoff_iso,),
             ).fetchall():
                 r_name = str(dr["resource_name"])
@@ -897,28 +913,13 @@ class UnifiedLedgerAndTopologyEngine:
                 )
                 dk = (r_name, str(dr["deployment_name"]), str(dr["bucket_timestamp"])[:13])
                 dslot = topo_direct_dedup.get(dk)
-                reqs_raw = int(dr["requests_count"])
-                p_raw = int(dr["prompt_tokens"])
-                cr_raw = int(dr["cache_read_tokens"])
-                out_raw = int(dr["output_tokens"])
-                if dslot:
-                    sr = min(reqs_raw, dslot["reqs"])
-                    sp = min(p_raw, dslot["prompt"])
-                    scr = min(cr_raw, dslot["cr"])
-                    so = min(out_raw, dslot["out"])
-                    reqs_raw -= sr
-                    p_raw -= sp
-                    cr_raw -= scr
-                    out_raw -= so
-                    dslot["reqs"] -= sr
-                    dslot["prompt"] -= sp
-                    dslot["cr"] -= scr
-                    dslot["out"] -= so
+                nt = net_direct_bucket_tokens(dict(dr), dslot)
+                reqs_raw, p_raw, out_raw = nt["reqs"], nt["prompt"], nt["out"]
+                u_in, cr_raw, cw_raw, cwl_raw = nt["uncached"], nt["cr"], nt["cw"], nt["cwl"]
                 if reqs_raw <= 0 and p_raw <= 0 and out_raw <= 0:
                     continue
                 eff_net = max(1, reqs_raw)
-                u_in = max(0, p_raw - cr_raw)
-                net_tot_tok = u_in + cr_raw + out_raw
+                net_tot_tok = u_in + cr_raw + cw_raw + cwl_raw + out_raw
                 if net_tot_tok <= 0:
                     continue
                 d_tier, d_max_p = topo_tier_map.get(dr["bucket_id"], ("default", 0))
@@ -927,7 +928,8 @@ class UnifiedLedgerAndTopologyEngine:
                     {
                         "uncached_input_tokens": u_in,
                         "cache_read_tokens": cr_raw,
-                        "cache_write_tokens": 0,
+                        "cache_write_tokens": cw_raw,
+                        "cache_write_long_tokens": cwl_raw,
                         "output_tokens": out_raw,
                     },
                     service_tier=d_tier,

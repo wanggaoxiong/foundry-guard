@@ -51,6 +51,10 @@ class PricingUpsertRequest(BaseModel):
     output_per_1m: float = Field(ge=0.0)
     context_cliff_tokens: int | None = Field(default=None, ge=0, le=5000000)
     long_context_multiplier: float | None = Field(default=None, ge=1.0, le=10.0)
+    # LONG-tier cache write rate (Anthropic 1h / Azure OpenAI 12h); None = keep stored value, 0 = bill at the short write rate
+    cache_write_long_per_1m: float | None = Field(default=None, ge=0.0)
+    # Output multiplier above the context cliff; None = keep stored value, 0 = derive from long_context_multiplier
+    long_context_output_multiplier: float | None = Field(default=None, ge=0.0, le=10.0)
 
 
 class SecurityModeUpdateRequest(BaseModel):

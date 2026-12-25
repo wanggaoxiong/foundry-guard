@@ -189,7 +189,11 @@ def extract_4d_tokens(usage: dict[str, Any]) -> dict[str, int]:
       1) OpenAI / Azure Foundry Responses API (`input_tokens`, `input_tokens_details.cached_tokens`, `output_tokens`)
       2) OpenAI Chat Completions (`prompt_tokens`, `prompt_tokens_details.cached_tokens`, `completion_tokens`)
       3) Anthropic Claude on Foundry (`input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens`)
-      4) Explicit telemetry fields (`uncached_input_tokens`, `cache_read_tokens`, `cache_write_tokens`)
+      4) Explicit telemetry fields (`uncached_input_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cache_write_long_tokens`)
+
+    Two-tier cache writes (generic model, provider-agnostic):
+      - `cache_write_tokens`      = SHORT tier (Anthropic 5-minute write / Azure OpenAI 30-minute default-TTL write)
+      - `cache_write_long_tokens` = LONG tier  (Anthropic 1-hour write   / Azure OpenAI 12-hour `prompt_cache_options.ttl`)
     """
     if not isinstance(usage, dict):
         usage = {}
@@ -207,56 +211,155 @@ def extract_4d_tokens(usage: dict[str, Any]) -> dict[str, int]:
     def _d(val: Any) -> dict[str, Any]:
         return val if isinstance(val, dict) else {}
 
-    if "uncached_input_tokens" in usage or "cache_read_tokens" in usage or "cache_write_tokens" in usage:
-        uncached_in = _n(usage.get("uncached_input_tokens"))
-        cache_read = _n(usage.get("cache_read_tokens"))
-        cache_write = _n(usage.get("cache_write_tokens"))
-        output = _n(usage.get("output_tokens") if usage.get("output_tokens") is not None else usage.get("completion_tokens"))
+    if (
+        "uncached_input_tokens" in usage
+        or "cache_read_tokens" in usage
+        or "cache_write_tokens" in usage
+        or "cache_write_long_tokens" in usage
+    ):
+        uncached_in = max(0, _n(usage.get("uncached_input_tokens")))
+        cache_read = max(0, _n(usage.get("cache_read_tokens")))
+        cache_write = max(0, _n(usage.get("cache_write_tokens")))
+        cache_write_long = max(0, _n(usage.get("cache_write_long_tokens")))
+        output = max(0, _n(usage.get("output_tokens") if usage.get("output_tokens") is not None else usage.get("completion_tokens")))
         reasoning = _n(usage.get("reasoning_tokens"))
         return {
-            "uncached_input_tokens": max(0, uncached_in),
-            "cache_read_tokens": max(0, cache_read),
-            "cache_write_tokens": max(0, cache_write),
-            "output_tokens": max(0, output),
+            "uncached_input_tokens": uncached_in,
+            "cache_read_tokens": cache_read,
+            "cache_write_tokens": cache_write,
+            "cache_write_long_tokens": cache_write_long,
+            "output_tokens": output,
             "reasoning_tokens": max(0, reasoning),
-            "total_tokens": max(0, uncached_in + cache_read + cache_write + output),
+            "total_tokens": uncached_in + cache_read + cache_write + cache_write_long + output,
         }
 
-    # Anthropic style
-    if "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage:
-        uncached_in = _n(usage.get("input_tokens"))
-        cache_read = _n(usage.get("cache_read_input_tokens"))
-        cache_write = _n(usage.get("cache_creation_input_tokens"))
-        output = _n(usage.get("output_tokens"))
+    # Anthropic style: `input_tokens` already EXCLUDES cache reads and cache writes (they are reported side by side).
+    if "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage or "cache_creation" in usage:
+        uncached_in = max(0, _n(usage.get("input_tokens")))
+        cache_read = max(0, _n(usage.get("cache_read_input_tokens")))
+        write_total = max(0, _n(usage.get("cache_creation_input_tokens")))
+        cc = _d(usage.get("cache_creation"))
+        if "ephemeral_5m_input_tokens" in cc or "ephemeral_1h_input_tokens" in cc:
+            w_5m = max(0, _n(cc.get("ephemeral_5m_input_tokens")))
+            w_1h = max(0, _n(cc.get("ephemeral_1h_input_tokens")))
+            # If the flat total exceeds the TTL split (older/partial frames), attribute the remainder to the default 5m tier.
+            cache_write = w_5m + max(0, write_total - (w_5m + w_1h))
+            cache_write_long = w_1h
+        else:
+            # Only the flat `cache_creation_input_tokens` -> all writes are the default 5-minute tier.
+            cache_write = write_total
+            cache_write_long = 0
+        output = max(0, _n(usage.get("output_tokens")))
         return {
-            "uncached_input_tokens": max(0, uncached_in),
-            "cache_read_tokens": max(0, cache_read),
-            "cache_write_tokens": max(0, cache_write),
-            "output_tokens": max(0, output),
+            "uncached_input_tokens": uncached_in,
+            "cache_read_tokens": cache_read,
+            "cache_write_tokens": cache_write,
+            "cache_write_long_tokens": cache_write_long,
+            "output_tokens": output,
             "reasoning_tokens": 0,
-            "total_tokens": max(0, uncached_in + cache_read + cache_write + output),
+            "total_tokens": uncached_in + cache_read + cache_write + cache_write_long + output,
         }
 
-    # OpenAI Responses & Chat Completions style (total prompt/input includes cached_tokens)
+    # OpenAI Responses & Chat Completions style (total prompt/input INCLUDES cached reads and cache writes)
     raw_input = _n(usage.get("input_tokens") if usage.get("input_tokens") is not None else usage.get("prompt_tokens"))
     in_details = _d(usage.get("input_tokens_details")) or _d(usage.get("prompt_tokens_details"))
-    cached_read = _n(
-        in_details.get("cached_tokens") if in_details.get("cached_tokens") is not None else usage.get("prompt_cache_hit_tokens")
+    cached_read = max(
+        0,
+        _n(in_details.get("cached_tokens") if in_details.get("cached_tokens") is not None else usage.get("prompt_cache_hit_tokens")),
     )
-    cache_write = _n(in_details.get("cache_creation_tokens"))
-    uncached_in = max(0, raw_input - cached_read - cache_write)
+    # NOTE: unverified field names. Azure OpenAI GPT-5.6+ / GPT-6.x bill 30-minute (default TTL) and 12-hour
+    # (`prompt_cache_options.ttl = "12h"`) cache writes separately, but the per-response usage field names are not yet
+    # documented. Parse defensively:
+    #   - short tier (30m): first present of `cache_write_tokens` / `cached_write_tokens` / `cache_creation_tokens`
+    #   - long tier (12h):  any details key containing "12h" or "extended" AND "write"/"creation"
+    # Only the first matching key per tier is used so aliases reported side by side are never double counted.
+    long_key_hits = [
+        k
+        for k in in_details
+        if isinstance(k, str)
+        and ("12h" in k.lower() or "extended" in k.lower())
+        and ("write" in k.lower() or "creation" in k.lower())
+    ]
+    cache_write = 0
+    for s_key in ("cache_write_tokens", "cached_write_tokens", "cache_creation_tokens"):
+        if s_key in in_details and s_key not in long_key_hits and in_details.get(s_key) is not None:
+            cache_write = max(0, _n(in_details.get(s_key)))
+            break
+    cache_write_long = max(0, _n(in_details.get(long_key_hits[0]))) if long_key_hits else 0
+    uncached_in = max(0, raw_input - cached_read - cache_write - cache_write_long)
 
     out_details = _d(usage.get("output_tokens_details")) or _d(usage.get("completion_tokens_details"))
-    output = _n(usage.get("output_tokens") if usage.get("output_tokens") is not None else usage.get("completion_tokens"))
+    output = max(0, _n(usage.get("output_tokens") if usage.get("output_tokens") is not None else usage.get("completion_tokens")))
     reasoning = _n(out_details.get("reasoning_tokens"))
 
     return {
         "uncached_input_tokens": uncached_in,
-        "cache_read_tokens": max(0, cached_read),
-        "cache_write_tokens": max(0, cache_write),
-        "output_tokens": max(0, output),
+        "cache_read_tokens": cached_read,
+        "cache_write_tokens": cache_write,
+        "cache_write_long_tokens": cache_write_long,
+        "output_tokens": output,
         "reasoning_tokens": max(0, reasoning),
-        "total_tokens": uncached_in + max(0, cached_read) + max(0, cache_write) + max(0, output),
+        "total_tokens": uncached_in + cached_read + cache_write + cache_write_long + output,
+    }
+
+
+def new_direct_dedup_slot() -> dict[str, int]:
+    """Accumulator of gateway-forwarded tokens used to net out Azure Monitor direct buckets (same resource/deployment/hour)."""
+    return {"reqs": 0, "prompt": 0, "cr": 0, "cw": 0, "cwl": 0, "out": 0}
+
+
+def add_ledger_row_to_direct_dedup(slot: dict[str, int], row: dict[str, Any]) -> None:
+    """Adds one successful gateway ledger row (both cache-write tiers count towards the prompt) to a dedup slot."""
+    u_in = int(row.get("uncached_input_tokens") or 0)
+    cr = int(row.get("cache_read_tokens") or 0)
+    cw = int(row.get("cache_write_tokens") or 0)
+    cwl = int(row.get("cache_write_long_tokens") or 0)
+    slot["reqs"] = int(slot.get("reqs") or 0) + 1
+    slot["prompt"] = int(slot.get("prompt") or 0) + u_in + cr + cw + cwl
+    slot["cr"] = int(slot.get("cr") or 0) + cr
+    slot["cw"] = int(slot.get("cw") or 0) + cw
+    slot["cwl"] = int(slot.get("cwl") or 0) + cwl
+    slot["out"] = int(slot.get("out") or 0) + int(row.get("output_tokens") or 0)
+
+
+def net_direct_bucket_tokens(d: dict[str, Any], ded: dict[str, int] | None = None) -> dict[str, int]:
+    """
+    Nets one `cloud_direct_metrics` row against gateway-forwarded traffic (mutates `ded` so the same gateway tokens are
+    never subtracted twice). `prompt_tokens` INCLUDES cache reads and both cache-write tiers for every provider (the
+    collector stores Claude buckets as uncached + read + 5m + 1h), so uncached = prompt - read - short - long (floor 0).
+    Old rows without the cache-write columns read as 0.
+    """
+    reqs = int(d.get("requests_count") or 0)
+    p_tok = int(d.get("prompt_tokens") or 0)
+    cr_tok = int(d.get("cache_read_tokens") or 0)
+    cw_tok = int(d.get("cache_write_tokens") or 0)
+    cwl_tok = int(d.get("cache_write_long_tokens") or 0)
+    out_tok = int(d.get("output_tokens") or 0)
+    if ded:
+        for key, cur in (("reqs", reqs), ("prompt", p_tok), ("cr", cr_tok), ("cw", cw_tok), ("cwl", cwl_tok), ("out", out_tok)):
+            sub = min(cur, int(ded.get(key) or 0))
+            ded[key] = int(ded.get(key) or 0) - sub
+            if key == "reqs":
+                reqs -= sub
+            elif key == "prompt":
+                p_tok -= sub
+            elif key == "cr":
+                cr_tok -= sub
+            elif key == "cw":
+                cw_tok -= sub
+            elif key == "cwl":
+                cwl_tok -= sub
+            else:
+                out_tok -= sub
+    uncached_in = max(0, p_tok - cr_tok - cw_tok - cwl_tok)
+    return {
+        "reqs": reqs,
+        "prompt": p_tok,
+        "uncached": uncached_in,
+        "cr": cr_tok,
+        "cw": cw_tok,
+        "cwl": cwl_tok,
+        "out": out_tok,
     }
 
 
@@ -268,6 +371,8 @@ MODEL_PRICE_ALIASES: dict[str, str] = {
     "anthropic.claude-sonnet-4-5": "claude-sonnet-4.5",
     "deepseek-v4pro": "DeepSeek-V4-Pro",
     "deepseek-reasoner": "deepseek-r1",
+    "claude-opus-5.5": "claude-opus-5-5",
+    "claude-opus-5.6": "claude-opus-5-6",
 }
 
 _MODEL_VERSION_SUFFIX_RE = re.compile(
@@ -321,37 +426,49 @@ class TelemetryEngine:
     def __init__(self, db: Database) -> None:
         self.db = db
 
+    _PRICING_COLS = (
+        "model_name, input_per_1m, cache_read_per_1m, cache_write_per_1m, output_per_1m, context_cliff_tokens, "
+        "long_context_multiplier, cache_write_long_per_1m, long_context_output_multiplier"
+    )
+
+    @staticmethod
+    def _rates_from_row(row: Any, rate_source: str) -> dict[str, Any]:
+        keys = set(row.keys()) if hasattr(row, "keys") else set()
+        cw_short = float(row["cache_write_per_1m"])
+        cw_long_raw = float(row["cache_write_long_per_1m"] or 0.0) if "cache_write_long_per_1m" in keys else 0.0
+        out_lmult = float(row["long_context_output_multiplier"] or 0.0) if "long_context_output_multiplier" in keys else 0.0
+        return {
+            "input_per_1m": float(row["input_per_1m"]),
+            "cache_read_per_1m": float(row["cache_read_per_1m"]),
+            "cache_write_per_1m": cw_short,
+            # Raw stored long-tier (Claude 1h / OpenAI 12h) write rate; 0 = not configured -> billed at the short write rate.
+            "cache_write_long_per_1m": cw_long_raw,
+            "cache_write_long_effective_per_1m": cw_long_raw if cw_long_raw > 0 else cw_short,
+            "cache_write_long_rate_note": "catalog" if cw_long_raw > 0 else "fallback_short_write_rate",
+            "output_per_1m": float(row["output_per_1m"]),
+            "context_cliff_tokens": int(row["context_cliff_tokens"] or 0),
+            "long_context_multiplier": float(row["long_context_multiplier"] or 1.0),
+            # 0 = derive from long_context_multiplier (legacy rule: 1 + (m - 1) * 0.5, i.e. 2.0x input -> 1.5x output)
+            "long_context_output_multiplier": out_lmult,
+            "rate_source": rate_source,
+        }
+
     def get_model_rates_info(self, model_name: str) -> dict[str, Any]:
         custom_models = set((self.db.get_setting("custom_priced_models") or {}).get("models", []))
         with self.db.connect() as conn:
             row = conn.execute(
-                "SELECT input_per_1m, cache_read_per_1m, cache_write_per_1m, output_per_1m, context_cliff_tokens, long_context_multiplier FROM model_pricing WHERE model_name = ?",
+                f"SELECT {self._PRICING_COLS} FROM model_pricing WHERE model_name = ?",
                 (model_name,),
             ).fetchone()
             if row:
-                return {
-                    "input_per_1m": float(row[0]),
-                    "cache_read_per_1m": float(row[1]),
-                    "cache_write_per_1m": float(row[2]),
-                    "output_per_1m": float(row[3]),
-                    "context_cliff_tokens": int(row[4] or 0),
-                    "long_context_multiplier": float(row[5] or 1.0),
-                    "rate_source": "custom" if model_name in custom_models else "catalog",
-                }
-            all_rows = conn.execute(
-                "SELECT model_name, input_per_1m, cache_read_per_1m, cache_write_per_1m, output_per_1m, context_cliff_tokens, long_context_multiplier FROM model_pricing"
-            ).fetchall()
+                return self._rates_from_row(row, "custom" if model_name in custom_models else "catalog")
+            all_rows = conn.execute(f"SELECT {self._PRICING_COLS} FROM model_pricing").fetchall()
         matched_row, match_src = match_model_price_row(model_name, all_rows)
         if matched_row is not None:
-            return {
-                "input_per_1m": float(matched_row["input_per_1m"]),
-                "cache_read_per_1m": float(matched_row["cache_read_per_1m"]),
-                "cache_write_per_1m": float(matched_row["cache_write_per_1m"]),
-                "output_per_1m": float(matched_row["output_per_1m"]),
-                "context_cliff_tokens": int(matched_row["context_cliff_tokens"] or 0),
-                "long_context_multiplier": float(matched_row["long_context_multiplier"] or 1.0),
-                "rate_source": "custom" if (match_src == "catalog" and str(matched_row["model_name"]) in custom_models) else match_src,
-            }
+            return self._rates_from_row(
+                matched_row,
+                "custom" if (match_src == "catalog" and str(matched_row["model_name"]) in custom_models) else match_src,
+            )
         low = (model_name or "").lower()
         # Unpriced model: NEVER borrow a sibling's price (e.g. gpt-4.1 must not get gpt-4.1-mini rates).
         # Conservative default rates, explicitly labelled so the UI/ledger can flag them for calibration.
@@ -360,18 +477,26 @@ class TelemetryEngine:
                 "input_per_1m": 0.35,
                 "cache_read_per_1m": 0.035,
                 "cache_write_per_1m": 0.35,
+                "cache_write_long_per_1m": 0.0,
+                "cache_write_long_effective_per_1m": 0.35,
+                "cache_write_long_rate_note": "fallback_short_write_rate",
                 "output_per_1m": 1.40,
                 "context_cliff_tokens": 0,
                 "long_context_multiplier": 1.0,
+                "long_context_output_multiplier": 0.0,
                 "rate_source": "fallback_unpriced",
             }
         return {
             "input_per_1m": 2.00,
             "cache_read_per_1m": 0.20,
             "cache_write_per_1m": 2.50,
+            "cache_write_long_per_1m": 0.0,
+            "cache_write_long_effective_per_1m": 2.50,
+            "cache_write_long_rate_note": "fallback_short_write_rate",
             "output_per_1m": 8.00,
             "context_cliff_tokens": 272000 if ("gpt-" in low or "astra" in low or "sol" in low) else (200000 if "claude" in low else 0),
             "long_context_multiplier": 2.0 if ("gpt-" in low or "astra" in low or "sol" in low or "claude" in low) else 1.0,
+            "long_context_output_multiplier": 0.0,
             "rate_source": "fallback_unpriced",
         }
 
@@ -407,11 +532,12 @@ class TelemetryEngine:
         else:
             sku_tier_mult = 1.0
 
-        u_in = tokens_4d["uncached_input_tokens"]
-        c_read = tokens_4d["cache_read_tokens"]
-        c_write = tokens_4d["cache_write_tokens"]
-        out_t = tokens_4d["output_tokens"]
-        tot_prompt = u_in + c_read + c_write
+        u_in = int(tokens_4d.get("uncached_input_tokens") or 0)
+        c_read = int(tokens_4d.get("cache_read_tokens") or 0)
+        c_write = int(tokens_4d.get("cache_write_tokens") or 0)  # SHORT tier (5m / 30m)
+        c_write_long = int(tokens_4d.get("cache_write_long_tokens") or 0)  # LONG tier (1h / 12h)
+        out_t = int(tokens_4d.get("output_tokens") or 0)
+        tot_prompt = u_in + c_read + c_write + c_write_long
 
         eff_calls = max(1, int(calls_count or 1))
         avg_p = float(avg_prompt_per_call) if avg_prompt_per_call is not None else (float(tot_prompt) / eff_calls)
@@ -419,7 +545,9 @@ class TelemetryEngine:
 
         cliff = int(info.get("context_cliff_tokens") or 0)
         long_mult = float(info.get("long_context_multiplier") or 1.0)
-        out_long_mult = 1.0 + (long_mult - 1.0) * 0.5
+        # Optional per-model output multiplier (e.g. gpt-6.3-astra: input x2 but output x1.5). 0 = legacy derived rule.
+        cfg_out_mult = float(info.get("long_context_output_multiplier") or 0.0)
+        out_long_mult = cfg_out_mult if cfg_out_mult > 0 else 1.0 + (long_mult - 1.0) * 0.5
 
         # Official OpenAI / Azure Foundry rule: Long-Context pricing applies strictly PER SINGLE REQUEST whose total input > cliff!
         long_share = 0.0
@@ -451,13 +579,20 @@ class TelemetryEngine:
         in_r = round(info["input_per_1m"] * sku_tier_mult * blended_in_mult, 6)
         cr_r = round(info["cache_read_per_1m"] * sku_tier_mult * blended_in_mult, 6)
         cw_r = round(info["cache_write_per_1m"] * sku_tier_mult * blended_in_mult, 6)
+        # Long-tier write rate: explicit `cache_write_long_per_1m`, or (when 0 / unset) the SHORT write rate.
+        cwl_base = float(info.get("cache_write_long_per_1m") or 0.0)
+        cwl_note = "catalog" if cwl_base > 0 else "fallback_short_write_rate"
+        if cwl_base <= 0:
+            cwl_base = float(info["cache_write_per_1m"])
+        cwl_r = round(cwl_base * sku_tier_mult * blended_in_mult, 6)
         out_r = round(info["output_per_1m"] * sku_tier_mult * blended_out_mult, 6)
 
         in_cost = (u_in * in_r) / 1_000_000.0
         cr_cost = (c_read * cr_r) / 1_000_000.0
         cw_cost = (c_write * cw_r) / 1_000_000.0
+        cwl_cost = (c_write_long * cwl_r) / 1_000_000.0
         out_cost = (out_t * out_r) / 1_000_000.0
-        actual_cost = in_cost + cr_cost + cw_cost + out_cost
+        actual_cost = in_cost + cr_cost + cw_cost + cwl_cost + out_cost
         baseline_cost = (
             tot_prompt * (info["input_per_1m"] * blended_in_mult) + out_t * (info["output_per_1m"] * blended_out_mult)
         ) / 1_000_000.0
@@ -481,6 +616,7 @@ class TelemetryEngine:
             "input_cost_usd": round(in_cost, 6),
             "cache_read_cost_usd": round(cr_cost, 6),
             "cache_write_cost_usd": round(cw_cost, 6),
+            "cache_write_long_cost_usd": round(cwl_cost, 6),
             "output_cost_usd": round(out_cost, 6),
             "cost_usd": round(actual_cost, 6),
             "baseline_cost_usd": round(baseline_cost, 6),
@@ -488,6 +624,8 @@ class TelemetryEngine:
             "input_rate_per_1m": in_r,
             "cache_read_rate_per_1m": cr_r,
             "cache_write_rate_per_1m": cw_r,
+            "cache_write_long_rate_per_1m": cwl_r,
+            "cache_write_long_rate_note": cwl_note,
             "output_rate_per_1m": out_r,
             "rate_source": rate_src,
             "sku": sku or "GlobalStandard",
@@ -524,6 +662,7 @@ class TelemetryEngine:
         usage_source: str | None = None,
         is_probe: bool = False,
         rate_source: str | None = None,
+        cache_write_long_tokens: int | None = None,
     ) -> dict[str, Any]:
         """
         v6.6 provenance kwargs (all optional, old callers unaffected):
@@ -531,10 +670,16 @@ class TelemetryEngine:
           - usage_source: `upstream` | `estimated` | `missing` (inferred from token totals when omitted)
           - is_probe: synthetic `X-FG-Probe: 1` traffic (still real spend; display/analytics flag only)
           - rate_source: override persisted pricing provenance (defaults to the pricing engine's match source)
+          - cache_write_long_tokens: explicit LONG-tier (Anthropic 1h / Azure OpenAI 12h) cache-write count; when
+            omitted (None) the value parsed from `usage` by `extract_4d_tokens` is used (0 if absent).
         """
         if not isinstance(usage, dict):
             usage = {}
         tokens_4d = extract_4d_tokens(usage)
+        if cache_write_long_tokens is not None:
+            cwl_override = max(0, int(cache_write_long_tokens or 0))
+            tokens_4d["total_tokens"] = int(tokens_4d["total_tokens"]) - int(tokens_4d.get("cache_write_long_tokens") or 0) + cwl_override
+            tokens_4d["cache_write_long_tokens"] = cwl_override
         eff_tier = str(service_tier or usage.get("service_tier") or "default").lower()
         eff_usage_source = str(usage_source or ("upstream" if tokens_4d["total_tokens"] > 0 else "missing"))
         eff_requested = str(requested_model if requested_model is not None else (model_name or deployment_name or ""))[:200]
@@ -569,8 +714,8 @@ class TelemetryEngine:
                     status_code, ttft_ms, latency_ms, uncached_input_tokens, cache_read_tokens,
                     cache_write_tokens, output_tokens, reasoning_tokens, total_tokens,
                     cost_usd, baseline_cost_usd, cache_savings_usd, prompt_preview, service_tier,
-                    requested_model, rate_source, usage_source, is_probe
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    requested_model, rate_source, usage_source, is_probe, cache_write_long_tokens
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     req_id,
@@ -604,6 +749,7 @@ class TelemetryEngine:
                     eff_rate_source,
                     eff_usage_source,
                     1 if is_probe else 0,
+                    int(tokens_4d.get("cache_write_long_tokens") or 0),
                 ),
             )
 
@@ -873,6 +1019,7 @@ class TelemetryEngine:
                         "uncached_input_tokens": int(r["uncached_input_tokens"]),
                         "cache_read_tokens": int(r["cache_read_tokens"]),
                         "cache_write_tokens": int(r["cache_write_tokens"]),
+                        "cache_write_long_tokens": int(r.get("cache_write_long_tokens") or 0),
                         "output_tokens": int(r["output_tokens"]),
                     },
                     sku=resolved_sku,
@@ -886,10 +1033,12 @@ class TelemetryEngine:
                     "input_cost_usd": 0.0,
                     "cache_read_cost_usd": 0.0,
                     "cache_write_cost_usd": 0.0,
+                    "cache_write_long_cost_usd": 0.0,
                     "output_cost_usd": 0.0,
                     "input_rate_per_1m": info["input_per_1m"],
                     "cache_read_rate_per_1m": info["cache_read_per_1m"],
                     "cache_write_rate_per_1m": info["cache_write_per_1m"],
+                    "cache_write_long_rate_per_1m": info["cache_write_long_effective_per_1m"],
                     "output_rate_per_1m": info["output_per_1m"],
                     "rate_source": info["rate_source"],
                 }
@@ -905,37 +1054,18 @@ class TelemetryEngine:
             if (is_live_builtin or is_external_gw) and int(r["status_code"]) < 400:
                 hr_key = str(r["timestamp"])[:13]
                 k = (r["resource_name"], r["deployment_name"], hr_key)
-                slot = live_forwarded_by_key.setdefault(k, {"reqs": 0, "prompt": 0, "cache_read": 0, "output": 0})
-                slot["reqs"] += 1
-                slot["prompt"] += int(r["uncached_input_tokens"]) + int(r["cache_read_tokens"]) + int(r["cache_write_tokens"])
-                slot["cache_read"] += int(r["cache_read_tokens"])
-                slot["output"] += int(r["output_tokens"])
+                add_ledger_row_to_direct_dedup(live_forwarded_by_key.setdefault(k, new_direct_dedup_slot()), r)
 
         net_direct_rows: list[dict[str, Any]] = []
         for d in direct_rows:
             hr_key = str(d["bucket_timestamp"])[:13]
             ded = live_forwarded_by_key.get((d["resource_name"], d["deployment_name"], hr_key))
-            reqs = int(d["requests_count"])
-            p_tok = int(d["prompt_tokens"])
-            cr_tok = int(d["cache_read_tokens"])
-            out_tok = int(d["output_tokens"])
-            if ded:
-                sub_r = min(reqs, ded["reqs"])
-                sub_p = min(p_tok, ded["prompt"])
-                sub_cr = min(cr_tok, ded["cache_read"])
-                sub_o = min(out_tok, ded["output"])
-                reqs -= sub_r
-                p_tok -= sub_p
-                cr_tok -= sub_cr
-                out_tok -= sub_o
-                ded["reqs"] -= sub_r
-                ded["prompt"] -= sub_p
-                ded["cache_read"] -= sub_cr
-                ded["output"] -= sub_o
+            nt = net_direct_bucket_tokens(d, ded)
+            reqs, p_tok, out_tok = nt["reqs"], nt["prompt"], nt["out"]
+            uncached_in, cr_tok, cw_tok, cwl_tok = nt["uncached"], nt["cr"], nt["cw"], nt["cwl"]
             if reqs <= 0 and p_tok <= 0 and out_tok <= 0:
                 continue
-            uncached_in = max(0, p_tok - cr_tok)
-            if uncached_in + cr_tok + out_tok <= 0:
+            if uncached_in + cr_tok + cw_tok + cwl_tok + out_tok <= 0:
                 probe_by_path["direct"] += max(1, reqs)
                 m_nm_d = str(d["model_name"])
                 probe_by_model[m_nm_d] = probe_by_model.get(m_nm_d, 0) + max(1, reqs)
@@ -948,7 +1078,8 @@ class TelemetryEngine:
                 {
                     "uncached_input_tokens": uncached_in,
                     "cache_read_tokens": cr_tok,
-                    "cache_write_tokens": 0,
+                    "cache_write_tokens": cw_tok,
+                    "cache_write_long_tokens": cwl_tok,
                     "output_tokens": out_tok,
                 },
                 sku=d_sku,
@@ -963,8 +1094,10 @@ class TelemetryEngine:
                     "requests_count": max(1, reqs),
                     "uncached_input_tokens": uncached_in,
                     "cache_read_tokens": cr_tok,
+                    "cache_write_tokens": cw_tok,
+                    "cache_write_long_tokens": cwl_tok,
                     "output_tokens": out_tok,
-                    "total_tokens": uncached_in + cr_tok + out_tok,
+                    "total_tokens": uncached_in + cr_tok + cw_tok + cwl_tok + out_tok,
                     **cost_calc,
                 }
             )
@@ -989,6 +1122,8 @@ class TelemetryEngine:
                     "uncached_input_tokens": 0,
                     "prompt_tokens": 0,
                     "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "cache_write_long_tokens": 0,
                     "output_tokens": 0,
                     "total_tokens": 0,
                     "cost_usd": 0.0,
@@ -997,8 +1132,12 @@ class TelemetryEngine:
             )
             item["calls"] += nd["requests_count"]
             item["uncached_input_tokens"] += nd["uncached_input_tokens"]
-            item["prompt_tokens"] += nd["uncached_input_tokens"] + nd["cache_read_tokens"]
+            item["prompt_tokens"] += (
+                nd["uncached_input_tokens"] + nd["cache_read_tokens"] + nd["cache_write_tokens"] + nd["cache_write_long_tokens"]
+            )
             item["cache_read_tokens"] += nd["cache_read_tokens"]
+            item["cache_write_tokens"] += nd["cache_write_tokens"]
+            item["cache_write_long_tokens"] += nd["cache_write_long_tokens"]
             item["output_tokens"] += nd["output_tokens"]
             item["total_tokens"] += nd["total_tokens"]
             item["cost_usd"] = round(item["cost_usd"] + nd["cost_usd"], 4)
@@ -1057,8 +1196,13 @@ class TelemetryEngine:
             "azure_monitor_direct": {
                 "calls": sum(nd["requests_count"] for nd in net_direct_rows),
                 "empty_probes": probe_by_path["direct"],
-                "prompt_tokens": sum(nd["uncached_input_tokens"] + nd["cache_read_tokens"] for nd in net_direct_rows),
+                "prompt_tokens": sum(
+                    nd["uncached_input_tokens"] + nd["cache_read_tokens"] + nd["cache_write_tokens"] + nd["cache_write_long_tokens"]
+                    for nd in net_direct_rows
+                ),
                 "cache_read_tokens": sum(nd["cache_read_tokens"] for nd in net_direct_rows),
+                "cache_write_tokens": sum(nd["cache_write_tokens"] for nd in net_direct_rows),
+                "cache_write_long_tokens": sum(nd["cache_write_long_tokens"] for nd in net_direct_rows),
                 "output_tokens": sum(nd["output_tokens"] for nd in net_direct_rows),
                 "total_tokens": sum(nd["total_tokens"] for nd in net_direct_rows),
                 "cost_usd": round(sum(nd["cost_usd"] for nd in net_direct_rows), 4),
@@ -1095,10 +1239,13 @@ class TelemetryEngine:
         )
         u_in = sum(int(r["uncached_input_tokens"]) for r in active_ledger) + sum(d["uncached_input_tokens"] for d in active_direct)
         c_read = sum(int(r["cache_read_tokens"]) for r in active_ledger) + sum(d["cache_read_tokens"] for d in active_direct)
-        c_write = sum(int(r["cache_write_tokens"]) for r in active_ledger)
+        c_write = sum(int(r["cache_write_tokens"]) for r in active_ledger) + sum(int(d.get("cache_write_tokens") or 0) for d in active_direct)
+        c_write_long = sum(int(r.get("cache_write_long_tokens") or 0) for r in active_ledger) + sum(
+            int(d.get("cache_write_long_tokens") or 0) for d in active_direct
+        )
         out_toks = sum(int(r["output_tokens"]) for r in active_ledger) + sum(d["output_tokens"] for d in active_direct)
         reas_toks = sum(int(r["reasoning_tokens"]) for r in active_ledger)
-        tot_toks = u_in + c_read + c_write + out_toks
+        tot_toks = u_in + c_read + c_write + c_write_long + out_toks
         tot_cost = round(sum(float(r["cost_usd"]) for r in active_ledger) + sum(float(d["cost_usd"]) for d in active_direct), 4)
         base_cost = round(sum(float(r["baseline_cost_usd"]) for r in active_ledger) + sum(float(d["baseline_cost_usd"]) for d in active_direct), 4)
         saved_cost = round(max(0.0, base_cost - tot_cost), 4)
@@ -1198,12 +1345,14 @@ class TelemetryEngine:
                     "uncached_input_tokens": 0,
                     "cache_read_tokens": 0,
                     "cache_write_tokens": 0,
+                    "cache_write_long_tokens": 0,
                     "output_tokens": 0,
                     "reasoning_tokens": 0,
                     "total_tokens": 0,
                     "input_cost_usd": 0.0,
                     "cache_read_cost_usd": 0.0,
                     "cache_write_cost_usd": 0.0,
+                    "cache_write_long_cost_usd": 0.0,
                     "output_cost_usd": 0.0,
                     "cost_usd": 0.0,
                     "baseline_cost_usd": 0.0,
@@ -1217,7 +1366,12 @@ class TelemetryEngine:
             mm["calls"] += 1
             if r.get("is_long_context"):
                 mm["long_context_calls"] += 1
-            r_single_p = int(r["uncached_input_tokens"]) + int(r["cache_read_tokens"]) + int(r["cache_write_tokens"])
+            r_single_p = (
+                int(r["uncached_input_tokens"])
+                + int(r["cache_read_tokens"])
+                + int(r["cache_write_tokens"])
+                + int(r.get("cache_write_long_tokens") or 0)
+            )
             if r_single_p > mm["max_single_prompt"]:
                 mm["max_single_prompt"] = r_single_p
             if int(r["total_tokens"]) == 0:
@@ -1232,12 +1386,14 @@ class TelemetryEngine:
             mm["uncached_input_tokens"] += int(r["uncached_input_tokens"])
             mm["cache_read_tokens"] += int(r["cache_read_tokens"])
             mm["cache_write_tokens"] += int(r["cache_write_tokens"])
+            mm["cache_write_long_tokens"] += int(r.get("cache_write_long_tokens") or 0)
             mm["output_tokens"] += int(r["output_tokens"])
             mm["reasoning_tokens"] += int(r["reasoning_tokens"])
             mm["total_tokens"] += int(r["total_tokens"])
             mm["input_cost_usd"] += float(r["input_cost_usd"])
             mm["cache_read_cost_usd"] += float(r["cache_read_cost_usd"])
             mm["cache_write_cost_usd"] += float(r["cache_write_cost_usd"])
+            mm["cache_write_long_cost_usd"] += float(r.get("cache_write_long_cost_usd") or 0.0)
             mm["output_cost_usd"] += float(r["output_cost_usd"])
             mm["cost_usd"] += float(r["cost_usd"])
             mm["baseline_cost_usd"] += float(r["baseline_cost_usd"])
@@ -1256,10 +1412,14 @@ class TelemetryEngine:
             mm["paths_set"].add("direct")
             mm["uncached_input_tokens"] += int(d["uncached_input_tokens"])
             mm["cache_read_tokens"] += int(d["cache_read_tokens"])
+            mm["cache_write_tokens"] += int(d.get("cache_write_tokens") or 0)
+            mm["cache_write_long_tokens"] += int(d.get("cache_write_long_tokens") or 0)
             mm["output_tokens"] += int(d["output_tokens"])
             mm["total_tokens"] += int(d["total_tokens"])
             mm["input_cost_usd"] += float(d["input_cost_usd"])
             mm["cache_read_cost_usd"] += float(d["cache_read_cost_usd"])
+            mm["cache_write_cost_usd"] += float(d.get("cache_write_cost_usd") or 0.0)
+            mm["cache_write_long_cost_usd"] += float(d.get("cache_write_long_cost_usd") or 0.0)
             mm["output_cost_usd"] += float(d["output_cost_usd"])
             mm["cost_usd"] += float(d["cost_usd"])
             mm["baseline_cost_usd"] += float(d["baseline_cost_usd"])
@@ -1269,7 +1429,7 @@ class TelemetryEngine:
         for v in model_map.values():
             cliff_tok = int(v["rates"].get("context_cliff_tokens") or 0)
             l_mult = float(v["rates"].get("long_context_multiplier") or 1.0)
-            prompt_sum = v["uncached_input_tokens"] + v["cache_read_tokens"] + v["cache_write_tokens"]
+            prompt_sum = v["uncached_input_tokens"] + v["cache_read_tokens"] + v["cache_write_tokens"] + v["cache_write_long_tokens"]
             avg_p = int(round(prompt_sum / max(1, v["calls"])))
             peak_p_k = max(1, int(round(v["max_single_prompt"] / 1000.0))) if v["max_single_prompt"] > 0 else 0
             std_calls = max(0, v["calls"] - v["long_context_calls"])
@@ -1296,12 +1456,14 @@ class TelemetryEngine:
                     "uncached_input_tokens": v["uncached_input_tokens"],
                     "cache_read_tokens": v["cache_read_tokens"],
                     "cache_write_tokens": v["cache_write_tokens"],
+                    "cache_write_long_tokens": v["cache_write_long_tokens"],
                     "output_tokens": v["output_tokens"],
                     "reasoning_tokens": v["reasoning_tokens"],
                     "total_tokens": v["total_tokens"],
                     "input_cost_usd": round(v["input_cost_usd"], 4),
                     "cache_read_cost_usd": round(v["cache_read_cost_usd"], 4),
                     "cache_write_cost_usd": round(v["cache_write_cost_usd"], 4),
+                    "cache_write_long_cost_usd": round(v["cache_write_long_cost_usd"], 4),
                     "output_cost_usd": round(v["output_cost_usd"], 4),
                     "cost_usd": round(v["cost_usd"], 4),
                     "baseline_cost_usd": round(v["baseline_cost_usd"], 4),
@@ -1418,10 +1580,12 @@ class TelemetryEngine:
                     "uncached_input_tokens": 0,
                     "cache_read_tokens": 0,
                     "cache_write_tokens": 0,
+                    "cache_write_long_tokens": 0,
                     "output_tokens": 0,
                     "input_cost_usd": 0.0,
                     "cache_read_cost_usd": 0.0,
                     "cache_write_cost_usd": 0.0,
+                    "cache_write_long_cost_usd": 0.0,
                     "output_cost_usd": 0.0,
                 }
             )
@@ -1437,10 +1601,12 @@ class TelemetryEngine:
             b_slot["uncached_input_tokens"] += int(row_obj.get("uncached_input_tokens") or 0)
             b_slot["cache_read_tokens"] += int(row_obj.get("cache_read_tokens") or 0)
             b_slot["cache_write_tokens"] += int(row_obj.get("cache_write_tokens") or 0)
+            b_slot["cache_write_long_tokens"] += int(row_obj.get("cache_write_long_tokens") or 0)
             b_slot["output_tokens"] += int(row_obj.get("output_tokens") or 0)
             b_slot["input_cost_usd"] += float(row_obj.get("input_cost_usd") or 0.0)
             b_slot["cache_read_cost_usd"] += float(row_obj.get("cache_read_cost_usd") or 0.0)
             b_slot["cache_write_cost_usd"] += float(row_obj.get("cache_write_cost_usd") or 0.0)
+            b_slot["cache_write_long_cost_usd"] += float(row_obj.get("cache_write_long_cost_usd") or 0.0)
             b_slot["output_cost_usd"] += float(row_obj.get("output_cost_usd") or 0.0)
 
         if inc_builtin:
@@ -1500,6 +1666,7 @@ class TelemetryEngine:
             b["input_cost_usd"] = round(b["input_cost_usd"], 4)
             b["cache_read_cost_usd"] = round(b["cache_read_cost_usd"], 4)
             b["cache_write_cost_usd"] = round(b["cache_write_cost_usd"], 4)
+            b["cache_write_long_cost_usd"] = round(b["cache_write_long_cost_usd"], 4)
             b["output_cost_usd"] = round(b["output_cost_usd"], 4)
             b["total_calls"] = b["direct_calls"] + b["builtin_calls"] + b["external_calls"]
             b["total_tokens"] = b["direct_tokens"] + b["builtin_tokens"] + b["external_tokens"]
@@ -1567,7 +1734,7 @@ class TelemetryEngine:
                     }
                 )
 
-        total_prompt = u_in + c_read + c_write
+        total_prompt = u_in + c_read + c_write + c_write_long
         cache_hit_rate = round((c_read / max(1, total_prompt)) * 100.0, 1)
 
         gov_cfg = self.db.get_setting("governance_stage")
@@ -1604,6 +1771,7 @@ class TelemetryEngine:
                 "uncached_input_tokens": u_in,
                 "cache_read_tokens": c_read,
                 "cache_write_tokens": c_write,
+                "cache_write_long_tokens": c_write_long,
                 "output_tokens": out_toks,
                 "reasoning_tokens": reas_toks,
                 "total_tokens": tot_toks,

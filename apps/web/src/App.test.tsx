@@ -43,10 +43,10 @@ describe("Foundry Guard formatting & security red-line iron gates", () => {
   it("wires 4-domain collapsible tree nav, animated SVG flowchart, alert auto-archive inbox, and ?dev=1-gated viewport switcher", () => {
     const appSource = RAW_TSX_MODULES["./App.tsx"] || "";
     expect(appSource).toContain("DOMAIN_TREE");
-    expect(appSource).toContain("全景与拓扑");
-    expect(appSource).toContain("接入与网关");
-    expect(appSource).toContain("模型与安全护栏");
-    expect(appSource).toContain("全链路一本账");
+    expect(appSource).toContain('label: "总览"');
+    expect(appSource).toContain('label: "接入"');
+    expect(appSource).toContain('label: "模型与安全"');
+    expect(appSource).toContain('label: "账本"');
     expect(appSource).toContain('window.location.search.includes("dev=1")');
     expect(appSource).not.toContain('window.location.hostname === "127.0.0.1"');
 

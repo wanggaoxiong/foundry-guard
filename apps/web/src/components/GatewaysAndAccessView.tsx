@@ -194,6 +194,29 @@ export const GatewaysBootstrapView: React.FC<{
     }
   };
 
+  // GET /credentials is read-only (no implicit self-heal). Password calibration is an explicit admin action.
+  const reconcileGatewayRootPassword = async (gw: GatewayNode) => {
+    const force = window.confirm(
+      `校准 ${gw.name} 网页登录密码：\n\n「确定」= 强制重置为 Foundry Guard 记录的密码（会覆盖你在网关后台手动改过的密码）\n「取消」= 仅校验，不强制覆盖`
+    );
+    try {
+      const res = await apiFetch<{ status?: string; message?: string; verified?: boolean; changed?: boolean }>(
+        `/api/v1/gateways/${gw.id}/reconcile-root-password`,
+        { method: "POST", body: JSON.stringify({ force }) }
+      );
+      setProbeMsg(
+        `已校准 ${gw.name} 网页登录密码：${res.message || res.status || (res.verified ? "已与容器登录态对齐" : "已完成")}${
+          res.changed ? "（已重置）" : ""
+        }`
+      );
+    } catch (e) {
+      const msg = (e as Error).message || "";
+      setProbeMsg(
+        /501|not implemented|not supported|未实现|不支持/i.test(msg) ? "当前服务端版本暂不支持校准登录密码。" : `校准 ${gw.name} 登录密码失败：${msg}`
+      );
+    }
+  };
+
   const copyGatewayWebLoginPassword = async (gw: GatewayNode) => {
     const cred = await apiFetch<{
       admin_key: string;
@@ -447,7 +470,7 @@ export const GatewaysBootstrapView: React.FC<{
 
             <div>
               <label className="block text-[11px] font-medium text-[#515154] mb-1.5">② 部署或纳管方式</label>
-              <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#F5F5F7] p-1 text-[11.5px]">
+              <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#F5F5F7] p-1 text-[12px]">
                 <button
                   type="button"
                   onClick={() => {
@@ -493,7 +516,7 @@ export const GatewaysBootstrapView: React.FC<{
                 />
               </label>
               <div className="space-y-1.5">
-                <div className="grid grid-cols-2 gap-1 rounded-xl bg-[#F5F5F7] p-1 text-[11.5px]">
+                <div className="grid grid-cols-2 gap-1 rounded-xl bg-[#F5F5F7] p-1 text-[12px]">
                   <button
                     type="button"
                     onClick={() => setDeploySelectedRes([])}
@@ -675,7 +698,7 @@ export const GatewaysBootstrapView: React.FC<{
                     spellCheck={false}
                     value={fgBridgeUrl}
                     onChange={(e) => setFgBridgeUrl(e.target.value)}
-                    className="w-full rounded-xl border border-black/10 bg-white px-2.5 py-1.5 font-mono-tabular text-[11.5px]"
+                    className="w-full rounded-xl border border-black/10 bg-white px-2.5 py-1.5 font-mono-tabular text-[12px]"
                   />
                 </div>
               )}
@@ -700,7 +723,7 @@ export const GatewaysBootstrapView: React.FC<{
                     value={imageRegistry}
                     onChange={(e) => setImageRegistry(e.target.value)}
                     placeholder="私有镜像前缀 (公网留空)"
-                    className="w-full rounded-xl border border-black/10 bg-white px-2.5 py-1.5 font-mono-tabular text-[11.5px]"
+                    className="w-full rounded-xl border border-black/10 bg-white px-2.5 py-1.5 font-mono-tabular text-[12px]"
                   />
                   {engine === "litellm" && (
                     <input
@@ -709,10 +732,10 @@ export const GatewaysBootstrapView: React.FC<{
                       value={callbackBase}
                       onChange={(e) => setCallbackBase(e.target.value)}
                       placeholder="Webhook 回调地址 (可留空自动 Pull)"
-                      className="w-full rounded-xl border border-black/10 bg-white px-2.5 py-1.5 font-mono-tabular text-[11.5px]"
+                      className="w-full rounded-xl border border-black/10 bg-white px-2.5 py-1.5 font-mono-tabular text-[12px]"
                     />
                   )}
-                  <label className="inline-flex items-center gap-1.5 text-[11.5px] text-[#515154] pt-0.5">
+                  <label className="inline-flex items-center gap-1.5 text-[12px] text-[#515154] pt-0.5">
                     <input type="checkbox" checked={dryRun} onChange={(e) => setDryRun(e.target.checked)} />
                     安全预演模式（仅生成配置，不启动容器）
                   </label>
@@ -970,7 +993,7 @@ export const GatewaysBootstrapView: React.FC<{
                       )}
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11.5px] font-mono-tabular text-[#86868B]">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[12px] font-mono-tabular text-[#86868B]">
                       <span>{gw.endpoint}</span>
                       <span>
                         ·{" "}
@@ -1088,7 +1111,7 @@ export const GatewaysBootstrapView: React.FC<{
                           await apiFetch(`/api/v1/gateways/${gw.id}/unarchive`, { method: "POST" });
                           await onRefreshGateways();
                         }}
-                        className="rounded-full border border-[#0071E3]/30 bg-white px-3 py-1.5 text-[11.5px] font-medium text-[#0071E3] hover:bg-[#0071E3]/10"
+                        className="rounded-full border border-[#0071E3]/30 bg-white px-3 py-1.5 text-[12px] font-medium text-[#0071E3] hover:bg-[#0071E3]/10"
                       >
                         恢复纳管
                       </button>
@@ -1120,6 +1143,19 @@ export const GatewaysBootstrapView: React.FC<{
                               >
                                 <KeyRound className="h-3.5 w-3.5 shrink-0 text-[#0071E3]" />{" "}
                                 {gw.engine === "litellm" ? "盲复制后台登录密码 (Master Key)" : "盲复制 root 网页登录密码"}
+                              </button>
+                            )}
+
+                            {Boolean(gw.has_admin_key) && gw.engine === "newapi" && !isDryRunNode && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  setOpenMenuGwId(null);
+                                  await reconcileGatewayRootPassword(gw);
+                                }}
+                                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[#1D1D1F] hover:bg-[#F5F5F7]"
+                              >
+                                <RotateCw className="h-3.5 w-3.5 shrink-0 text-[#0071E3]" /> 校准登录密码
                               </button>
                             )}
 
@@ -1365,7 +1401,7 @@ export const GatewaysBootstrapView: React.FC<{
                               ) : (
                                 <>
                                   登录用户名填 <code className="font-mono-tabular font-semibold">root</code>，点击下方按钮复制{" "}
-                                  <strong>网页登录密码</strong>（自动与容器校准；注意 <code className="font-mono-tabular">sk-fg-</code> 接口令牌不能登录网页）。
+                                  <strong>网页登录密码</strong>（登录失败时点「校准登录密码」；注意 <code className="font-mono-tabular">sk-fg-</code> 接口令牌不能登录网页）。
                                 </>
                               )}
                               {isLocalOnlyBind && isRemoteBrowser && !isDomainHost && (
@@ -1383,6 +1419,15 @@ export const GatewaysBootstrapView: React.FC<{
                                 >
                                   <KeyRound className="h-3 w-3" />{" "}
                                   {gw.engine === "litellm" ? "盲复制后台登录密码 (Master Key)" : "盲复制 root 网页登录密码"}
+                                </button>
+                              )}
+                              {Boolean(gw.has_admin_key) && gw.engine === "newapi" && (
+                                <button
+                                  type="button"
+                                  onClick={() => void reconcileGatewayRootPassword(gw)}
+                                  className="inline-flex items-center gap-1 rounded-full border border-[#0071E3]/30 bg-white px-2.5 py-1 text-[11px] font-medium text-[#0071E3]"
+                                >
+                                  <RotateCw className="h-3 w-3" /> 校准登录密码
                                 </button>
                               )}
                               {isDomainHost ? (
@@ -1438,7 +1483,7 @@ export const GatewaysBootstrapView: React.FC<{
                       <button
                         type="button"
                         onClick={() => setDraftUpstreamRes([])}
-                        className={`rounded-full border px-3 py-1 text-[11.5px] font-medium transition ${
+                        className={`rounded-full border px-3 py-1 text-[12px] font-medium transition ${
                           draftUpstreamRes.length === 0
                             ? "border-[#1D1D1F] bg-[#1D1D1F] text-white shadow-2xs"
                             : "border-black/12 bg-white text-[#515154] hover:text-[#1D1D1F]"
@@ -1454,7 +1499,7 @@ export const GatewaysBootstrapView: React.FC<{
                           return (
                             <label
                               key={r.id}
-                              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] font-mono-tabular cursor-pointer transition ${
+                              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[12px] font-mono-tabular cursor-pointer transition ${
                                 checked
                                   ? "border-[#0071E3] bg-[#0071E3]/12 text-[#0071E3] font-semibold"
                                   : "border-black/10 bg-white text-[#1D1D1F] hover:border-[#0071E3]/40"
@@ -1560,7 +1605,7 @@ export const GatewaysBootstrapView: React.FC<{
 
                 {testRes && (
                   <div
-                    className={`rounded-xl border px-3.5 py-2 text-[11.5px] font-mono-tabular flex flex-wrap items-center justify-between gap-2 ${
+                    className={`rounded-xl border px-3.5 py-2 text-[12px] font-mono-tabular flex flex-wrap items-center justify-between gap-2 ${
                       testRes.ok
                         ? "border-emerald-500/30 bg-emerald-50/80 text-emerald-950"
                         : "border-red-500/25 bg-red-50/80 text-red-800"
@@ -1616,7 +1661,7 @@ export const GatewaysBootstrapView: React.FC<{
               （仅当网关装在另一台无界面的服务器时在目标机运行；本机部署直接点上方按钮即可）
             </span>
           </div>
-          <code className="block truncate font-mono-tabular text-[11.5px] text-[#515154]">{standaloneCliCmd}</code>
+          <code className="block truncate font-mono-tabular text-[12px] text-[#515154]">{standaloneCliCmd}</code>
         </div>
         <button
           type="button"
@@ -2265,7 +2310,7 @@ export const AccessAndKeysView: React.FC<{
                           {r.name}
                         </span>
                         <span
-                          className={`shrink-0 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[9.5px] font-semibold ${
+                          className={`shrink-0 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] font-semibold ${
                             isClassicOpenAi
                               ? "bg-slate-500/12 text-slate-700"
                               : "bg-[#0071E3]/10 text-[#0071E3]"
@@ -2282,17 +2327,17 @@ export const AccessAndKeysView: React.FC<{
                       <div className="text-[11px] font-mono-tabular text-[#86868B] truncate">
                         {r.subscription_name ? `${r.subscription_name} · ` : ""}Region: {r.region} · RG: {r.resource_group}
                       </div>
-                      <div className="mt-0.5 text-[10px] font-mono-tabular text-[#86868B] w-full truncate" title={r.endpoint}>
+                      <div className="mt-0.5 text-[11px] font-mono-tabular text-[#86868B] w-full truncate" title={r.endpoint}>
                         {r.endpoint}
                       </div>
                     </div>
-                    <span className={`shrink-0 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${st.badgeBg}`}>
+                    <span className={`shrink-0 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${st.badgeBg}`}>
                       {st.badgeText}
                     </span>
                   </div>
 
                   {/* Active Client Tools & Recommended Active Model Sniffer */}
-                  <div className="rounded-xl bg-[#F5F5F7]/85 px-3 py-2 text-[10.5px] space-y-1">
+                  <div className="rounded-xl bg-[#F5F5F7]/85 px-3 py-2 text-[11px] space-y-1">
                     <div className="flex items-center justify-between text-[#86868B]">
                       <span>活跃工具与在用模型感知</span>
                       <HelpTip
@@ -2307,7 +2352,7 @@ export const AccessAndKeysView: React.FC<{
                       ).map((toolLabel) => (
                         <span
                           key={toolLabel}
-                          className={`rounded-md px-2 py-0.5 text-[10px] font-medium ${
+                          className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
                             r.active_client_tools && r.active_client_tools.length > 0
                               ? "bg-[#0071E3]/10 text-[#0071E3]"
                               : "bg-black/[0.04] text-[#86868B]"
@@ -2317,11 +2362,11 @@ export const AccessAndKeysView: React.FC<{
                         </span>
                       ))}
                       {r.recommended_probe_model ? (
-                        <span className="rounded-md bg-emerald-500/10 px-2 py-0.5 text-[10px] font-mono-tabular font-medium text-emerald-800">
+                        <span className="rounded-md bg-emerald-500/10 px-2 py-0.5 text-[11px] font-mono-tabular font-medium text-emerald-800">
                           在用模型: {r.recommended_probe_model}
                         </span>
                       ) : (
-                        <span className="rounded-md bg-black/[0.04] px-2 py-0.5 text-[10px] text-[#86868B]">
+                        <span className="rounded-md bg-black/[0.04] px-2 py-0.5 text-[11px] text-[#86868B]">
                           暂无模型部署 (支持数据面探针)
                         </span>
                       )}
@@ -2384,7 +2429,7 @@ export const AccessAndKeysView: React.FC<{
                       <div className="font-semibold text-[#1D1D1F] flex items-center justify-between gap-1">
                         <span>{r.key_vault_name ? "密钥托管于 Azure Key Vault" : "云端静态 API Key 开启（尚未托管 Key Vault）"}</span>
                         {r.disable_local_auth === 0 && (
-                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] text-amber-900">云端静态Key开启</span>
+                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-900">云端静态Key开启</span>
                         )}
                       </div>
                       {r.key_vault_name ? (
@@ -2428,7 +2473,7 @@ export const AccessAndKeysView: React.FC<{
                         {quickProbe.status_code} ({quickProbe.latency_ms}ms)
                       </div>
                       {quickProbe.detail && (
-                        <div className="font-sans text-[10.5px] opacity-90 break-words">{quickProbe.detail}</div>
+                        <div className="font-sans text-[11px] opacity-90 break-words">{quickProbe.detail}</div>
                       )}
                     </div>
                   )}
@@ -2489,14 +2534,14 @@ export const AccessAndKeysView: React.FC<{
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <div className="flex items-center gap-2">
-                  <span className="rounded-full bg-[#0071E3] px-2.5 py-0.5 text-[10.5px] font-semibold text-white">
+                  <span className="rounded-full bg-[#0071E3] px-2.5 py-0.5 text-[11px] font-semibold text-white">
                     事务级自动回滚保护已开启
                   </span>
                   <h4 className="text-[14px] font-semibold text-[#1D1D1F]">
                     {wizardResource.name} · 鉴权无损改造与前后模型连通性实测台
                   </h4>
                 </div>
-                <p className="mt-0.5 text-[11.5px] text-[#515154]">
+                <p className="mt-0.5 text-[12px] text-[#515154]">
                   自动执行「Step 1 改前在用模型实测 → Step 2 目标凭据预检 → Step 3 云端 ARM/KeyVault 切换 → Step 4 改后模型实测」；任一步骤异常立即自动回滚至原状态并验证恢复。
                 </p>
               </div>
@@ -2504,7 +2549,7 @@ export const AccessAndKeysView: React.FC<{
                 <button
                   type="button"
                   onClick={() => setShowZshHelper((v) => !v)}
-                  className="rounded-full border border-black/12 bg-white px-3 py-1 text-[11.5px] font-medium text-[#1D1D1F] hover:bg-white/80"
+                  className="rounded-full border border-black/12 bg-white px-3 py-1 text-[12px] font-medium text-[#1D1D1F] hover:bg-white/80"
                 >
                   {showZshHelper ? "隐藏 Codex 免密脚本" : "生成 Codex 免密脚本 (.zsh)"}
                 </button>
@@ -2606,7 +2651,7 @@ export const AccessAndKeysView: React.FC<{
             {/* Codex Entra STS Token Helper Script Drawer */}
             {showZshHelper && (
               <div className="rounded-2xl bg-[#1D1D1F] p-4 text-white space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
                   <span className="font-semibold text-emerald-400">
                     本机 Codex 免密短期令牌获取脚本 (`get-foundry-entra-token.zsh` · 已自动填入当前租户 ID)
                   </span>
@@ -2638,7 +2683,7 @@ export const AccessAndKeysView: React.FC<{
                   migrationReceipt.rolled_back ? "border-amber-500/40" : "border-emerald-500/35"
                 }`}
               >
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
                   <span
                     className={`font-semibold ${
                       migrationReceipt.rolled_back ? "text-amber-900" : "text-emerald-900"
@@ -2648,14 +2693,14 @@ export const AccessAndKeysView: React.FC<{
                       ? "↺ 检测到新鉴权未就绪 · 已自动无损回滚至原策略并验证原链路 200 OK 恢复！"
                       : `✓ 鉴权改造成功 (${migrationReceipt.from_mode} → ${migrationReceipt.to_mode}) · 前后在用模型实测全部 200 OK！`}
                   </span>
-                  <span className="rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[10.5px] font-mono-tabular text-[#515154]">
+                  <span className="rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[11px] font-mono-tabular text-[#515154]">
                     模式: {migrationReceipt.execution_mode} · 实测目标: {migrationReceipt.probe_model}
                   </span>
                 </div>
 
-                <div className="grid grid-cols-1 gap-3 lg:grid-cols-3 text-[11.5px]">
+                <div className="grid grid-cols-1 gap-3 lg:grid-cols-3 text-[12px]">
                   <div className="rounded-xl border border-black/[0.06] bg-[#F5F5F7]/60 p-3 space-y-1">
-                    <div className="text-[10.5px] font-semibold text-[#86868B]">① 改造前基线实测 (Before)</div>
+                    <div className="text-[11px] font-semibold text-[#86868B]">① 改造前基线实测 (Before)</div>
                     <div className="font-mono-tabular font-semibold text-[#1D1D1F]">
                       {migrationReceipt.pre_probe.auth_kind} · HTTP {migrationReceipt.pre_probe.status_code} (
                       {migrationReceipt.pre_probe.latency_ms}ms)
@@ -2664,10 +2709,10 @@ export const AccessAndKeysView: React.FC<{
                   </div>
 
                   <div className="rounded-xl border border-black/[0.06] bg-[#F5F5F7]/60 p-3 space-y-1">
-                    <div className="text-[10.5px] font-semibold text-[#86868B]">② 云端切换与门禁流水线</div>
+                    <div className="text-[11px] font-semibold text-[#86868B]">② 云端切换与门禁流水线</div>
                     <div className="space-y-1">
                       {migrationReceipt.steps.map((s) => (
-                        <div key={s.step} className="text-[10.5px] text-[#1D1D1F] flex items-start gap-1">
+                        <div key={s.step} className="text-[11px] text-[#1D1D1F] flex items-start gap-1">
                           <span
                             className={
                               s.status === "failed"
@@ -2694,7 +2739,7 @@ export const AccessAndKeysView: React.FC<{
                         : "border-emerald-500/25 bg-emerald-50/60"
                     }`}
                   >
-                    <div className="text-[10.5px] font-semibold text-emerald-900">
+                    <div className="text-[11px] font-semibold text-emerald-900">
                       {migrationReceipt.rolled_back ? "③ 自动回滚后恢复实测 (Recovered)" : "③ 改造后新鉴权验收 (After)"}
                     </div>
                     {migrationReceipt.rolled_back && migrationReceipt.rollback_probe ? (
@@ -2713,7 +2758,7 @@ export const AccessAndKeysView: React.FC<{
                         </div>
                         <div className="text-[11px] text-emerald-800">{migrationReceipt.post_probe.detail}</div>
                         {migrationReceipt.post_probe.legacy_key_rejected && (
-                          <div className="text-[10.5px] font-semibold text-emerald-700">
+                          <div className="text-[11px] font-semibold text-emerald-700">
                             ✓ 反向核验通过：旧静态 API Key 请求已被云端拒绝 (HTTP {migrationReceipt.post_probe.legacy_key_status_code})
                           </div>
                         )}
@@ -2731,12 +2776,12 @@ export const AccessAndKeysView: React.FC<{
                         onClick={async () => {
                           if (await copyTextSafely(migrationReceipt.remediation_cli)) setCopiedSnippet("rem");
                         }}
-                        className="rounded-full bg-white/15 px-2.5 py-0.5 text-[10.5px] hover:bg-white/25"
+                        className="rounded-full bg-white/15 px-2.5 py-0.5 text-[11px] hover:bg-white/25"
                       >
                         {copiedSnippet === "rem" ? "已复制命令" : "复制修复命令"}
                       </button>
                     </div>
-                    <pre className="overflow-x-auto text-[10.5px] font-mono-tabular text-white/90">
+                    <pre className="overflow-x-auto text-[11px] font-mono-tabular text-white/90">
                       {migrationReceipt.remediation_cli}
                     </pre>
                   </div>
@@ -2757,14 +2802,14 @@ export const AccessAndKeysView: React.FC<{
                 <h3 className="text-[15px] font-semibold text-[#1D1D1F]">
                   已纳管网关底座主密钥保险箱（LiteLLM / NewAPI · 全程掩码防截屏泄密）
                 </h3>
-                <p className="text-[11.5px] text-[#86868B]">
+                <p className="text-[12px] text-[#86868B]">
                   集中纳管各网关的 Master/Root Key、默认客户端调用 Key 与上游 FG 桥接键；支持盲复制与无停机热轮换
                 </p>
               </div>
             </div>
 
             {gateways.length === 0 ? (
-              <div className="rounded-xl bg-[#F5F5F7]/70 p-6 text-center text-[12.5px] text-[#86868B]">
+              <div className="rounded-xl bg-[#F5F5F7]/70 p-6 text-center text-[13px] text-[#86868B]">
                 尚未纳管 LiteLLM 或 NewAPI 外部网关（当前仅使用内置 :8787 受控网关与 Azure Foundry 源头授信）。
               </div>
             ) : (
@@ -2782,11 +2827,11 @@ export const AccessAndKeysView: React.FC<{
                       <div className="min-w-[240px] flex-1 space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-[14px] font-semibold text-[#1D1D1F]">{gw.name}</span>
-                          <span className="rounded-full bg-white px-2.5 py-0.5 text-[10.5px] font-mono-tabular text-[#515154] border border-black/[0.06]">
+                          <span className="rounded-full bg-white px-2.5 py-0.5 text-[11px] font-mono-tabular text-[#515154] border border-black/[0.06]">
                             {gw.endpoint}
                           </span>
                           {cs?.using_dedicated_client_key && (
-                            <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-800">
+                            <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
                               ✓ 管理键与调用键已分离
                             </span>
                           )}
@@ -2906,7 +2951,7 @@ export const AccessAndKeysView: React.FC<{
           <div className="space-y-3">
             <h3 className="text-[15px] font-semibold text-[#1D1D1F]">6 步零停机双 Key 轮换审计归档（自动保留最近 50 次）</h3>
             {rotations.length === 0 ? (
-              <div className="rounded-xl bg-[#F5F5F7]/70 p-6 text-center text-[12.5px] text-[#86868B]">
+              <div className="rounded-xl bg-[#F5F5F7]/70 p-6 text-center text-[13px] text-[#86868B]">
                 暂无静态 Key 轮换记录（若资源处于 Entra 免密模式则无需轮换静态密钥）。
               </div>
             ) : (
@@ -2925,7 +2970,7 @@ export const AccessAndKeysView: React.FC<{
                           <div className="font-semibold text-[#1D1D1F] flex items-center gap-1">
                             <Check className="h-3 w-3 text-emerald-600" /> {s.step}. {s.name}
                           </div>
-                          <div className="mt-0.5 text-[10px] text-[#515154] line-clamp-2">{s.detail}</div>
+                          <div className="mt-0.5 text-[11px] text-[#515154] line-clamp-2">{s.detail}</div>
                         </div>
                       ))}
                     </div>
@@ -2984,7 +3029,7 @@ export const AccessAndKeysView: React.FC<{
                 what="无论调用方走 :8787 直连、LiteLLM 还是 NewAPI，均可在此一次性签发绑定到具体人员的受控子密钥（自动写入网关并建立人员归因映射），支持 0h 紧急吊销与彻底删除。"
               />
             </h3>
-            <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[11.5px]">
+            <div className="inline-flex rounded-xl bg-[#F5F5F7] p-0.5 text-[12px]">
               <button
                 type="button"
                 onClick={() => {
@@ -3063,7 +3108,7 @@ export const AccessAndKeysView: React.FC<{
 
         <div className="space-y-3">
           {pagedPrincipals.length === 0 ? (
-            <div className="rounded-xl bg-[#F5F5F7]/60 py-8 text-center text-[12.5px] text-[#86868B]">
+            <div className="rounded-xl bg-[#F5F5F7]/60 py-8 text-center text-[13px] text-[#86868B]">
               {principalStatusFilter === "active" ? "当前暂无活跃子密钥，可在右上角签发新凭证。" : "当前没有已冻结归档的账号。"}
             </div>
           ) : (
@@ -3092,11 +3137,11 @@ export const AccessAndKeysView: React.FC<{
                       </span>
                       <span className="font-mono-tabular text-[12px] text-[#86868B]">{p.email}</span>
                       <span className="rounded-full bg-[#F5F5F7] px-2.5 py-0.5 text-[11px] text-[#515154]">{p.team}</span>
-                      <span className="rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[10.5px] font-medium text-[#0071E3]">
+                      <span className="rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[11px] font-medium text-[#0071E3]">
                         {channelBadge}
                       </span>
                       {p.status === "frozen" && (
-                        <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-[10px] text-slate-600">已冻结归档</span>
+                        <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-[11px] text-slate-600">已冻结归档</span>
                       )}
                     </div>
                     <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono-tabular text-[#515154]">
@@ -3111,14 +3156,14 @@ export const AccessAndKeysView: React.FC<{
                       <button
                         type="button"
                         onClick={() => openPrincipalQuotaEditor(p)}
-                        className="rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 py-0.5 font-sans text-[10.5px] font-medium text-[#1D1D1F] hover:bg-black/5"
+                        className="rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 py-0.5 font-sans text-[11px] font-medium text-[#1D1D1F] hover:bg-black/5"
                       >
                         {editingPrincipalId === p.id ? "收起限额 ▴" : "限额/IP"}
                       </button>
                       <button
                         type="button"
                         onClick={() => setExpandedPrincipalMatrixId(isMatrixExpanded ? null : p.id)}
-                        className="rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 py-0.5 font-sans text-[10.5px] font-medium text-[#0071E3] hover:bg-[#0071E3]/10"
+                        className="rounded-full border border-black/10 bg-[#F5F5F7] px-2.5 py-0.5 font-sans text-[11px] font-medium text-[#0071E3] hover:bg-[#0071E3]/10"
                       >
                         {isMatrixExpanded
                           ? "收起模型微隔离 ▴"
@@ -3177,9 +3222,9 @@ export const AccessAndKeysView: React.FC<{
                 </div>
 
                 {editingPrincipalId === p.id && (
-                  <div className="mt-3 rounded-xl border border-[#0071E3]/20 bg-[#F5F5F7]/80 p-3 grid grid-cols-1 gap-2.5 sm:grid-cols-4 text-[11.5px]">
+                  <div className="mt-3 rounded-xl border border-[#0071E3]/20 bg-[#F5F5F7]/80 p-3 grid grid-cols-1 gap-2.5 sm:grid-cols-4 text-[12px]">
                     <div>
-                      <label className="block text-[10px] text-[#86868B] mb-0.5">日预算上限 (USD)</label>
+                      <label className="block text-[11px] text-[#86868B] mb-0.5">日预算上限 (USD)</label>
                       <input
                         type="number"
                         step="0.5"
@@ -3189,7 +3234,7 @@ export const AccessAndKeysView: React.FC<{
                       />
                     </div>
                     <div>
-                      <label className="block text-[10px] text-[#86868B] mb-0.5">每分钟请求上限 (RPM)</label>
+                      <label className="block text-[11px] text-[#86868B] mb-0.5">每分钟请求上限 (RPM)</label>
                       <input
                         type="number"
                         value={editRpm}
@@ -3198,7 +3243,7 @@ export const AccessAndKeysView: React.FC<{
                       />
                     </div>
                     <div>
-                      <label className="block text-[10px] text-[#86868B] mb-0.5">允许 Regions (留空=不限区域)</label>
+                      <label className="block text-[11px] text-[#86868B] mb-0.5">允许 Regions (留空=不限区域)</label>
                       <input
                         value={editRegionsText}
                         onChange={(e) => setEditRegionsText(e.target.value)}
@@ -3207,7 +3252,7 @@ export const AccessAndKeysView: React.FC<{
                       />
                     </div>
                     <div>
-                      <label className="block text-[10px] text-[#86868B] mb-0.5">IP / CIDR 白名单 (留空=不限)</label>
+                      <label className="block text-[11px] text-[#86868B] mb-0.5">IP / CIDR 白名单 (留空=不限)</label>
                       <div className="flex items-center gap-1.5">
                         <input
                           value={editIpsText}
@@ -3263,7 +3308,7 @@ export const AccessAndKeysView: React.FC<{
                               : "border-dashed border-black/10 bg-black/[0.02] opacity-60"
                           }`}
                         >
-                          <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
                             <div className="truncate">
                               <span className="font-semibold text-[#1D1D1F]">{grp.resourceName}</span>
                               <span className="text-[#86868B] font-mono-tabular">
@@ -3276,7 +3321,7 @@ export const AccessAndKeysView: React.FC<{
                                 <button
                                   type="button"
                                   onClick={() => void togglePrincipalResourceIsolation(p, grp.resourceName)}
-                                  className={`rounded-md px-1.5 py-0.5 text-[9.5px] font-medium ${
+                                  className={`rounded-md px-1.5 py-0.5 text-[11px] font-medium ${
                                     isResScoped && isThisResPermitted
                                       ? "bg-emerald-600 text-white"
                                       : "bg-white border border-black/10 text-[#515154] hover:text-[#1D1D1F]"
@@ -3289,14 +3334,14 @@ export const AccessAndKeysView: React.FC<{
                               <button
                                 type="button"
                                 onClick={() => void toggleResourceGroupModels(p, grp.models)}
-                                className="text-[10px] font-medium text-[#0071E3] hover:underline"
+                                className="text-[11px] font-medium text-[#0071E3] hover:underline"
                               >
                                 {allGroupGranted ? "取消本组" : "整组授权"}
                               </button>
                             </div>
                           </div>
                           {grp.endpoint && (
-                            <div className="text-[9.5px] font-mono-tabular text-[#86868B] truncate">{grp.endpoint}</div>
+                            <div className="text-[11px] font-mono-tabular text-[#86868B] truncate">{grp.endpoint}</div>
                           )}
                           <div className="flex flex-wrap gap-1.5 pt-0.5">
                             {grp.models.map((m) => {

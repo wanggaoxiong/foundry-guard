@@ -150,7 +150,7 @@ HARNESS_CATALOG: list[dict[str, Any]] = [
         "supported_os": ["macos", "linux", "windows"],
         "region_group": "global",
         "adapter_family": "anthropic_messages_bridge",
-        "protocol": "Anthropic Messages (/v1/messages) + apiKeyHelper",
+        "protocol": "Microsoft Foundry 模式 (CLAUDE_CODE_USE_FOUNDRY=1 → <origin>/anthropic/v1/messages) + 本机注入受控子密钥",
         "binary_candidates": ["claude"],
         "npm_pkg": "@anthropic-ai/claude-code",
         "app_paths_mac": [],
@@ -438,6 +438,64 @@ def build_codex_model_catalog(
     return {"models": entries}
 
 
+FG_VIRTUAL_KEY_PLACEHOLDER = "__FG_VIRTUAL_KEY__"
+CLAUDE_CODE_REMOVED_ENV_KEYS = ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_FOUNDRY_RESOURCE", "ANTHROPIC_MODEL")
+
+
+def pick_claude_tier_models(model_ids: list[str]) -> dict[str, str]:
+    """Maps governed Claude deployments onto Claude Code's opus / sonnet / haiku tiers (haiku falls back to sonnet)."""
+    claude_ids = [m for m in model_ids if "claude" in m.lower()]
+
+    def _first(tag: str) -> str:
+        return next((m for m in claude_ids if tag in m.lower()), "")
+
+    opus = _first("opus")
+    sonnet = _first("sonnet")
+    haiku = _first("haiku")
+    if not sonnet:
+        sonnet = opus or (claude_ids[0] if claude_ids else "")
+    if not opus:
+        opus = sonnet
+    if not haiku:
+        haiku = sonnet
+    out: dict[str, str] = {}
+    if opus:
+        out["ANTHROPIC_DEFAULT_OPUS_MODEL"] = opus
+    if sonnet:
+        out["ANTHROPIC_DEFAULT_SONNET_MODEL"] = sonnet
+    if haiku:
+        out["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = haiku
+    return out
+
+
+def build_claude_code_foundry_settings(existing: dict[str, Any], origin_url: str, model_ids: list[str]) -> dict[str, Any]:
+    """
+    Claude Code `~/.claude/settings.json` in **Microsoft Foundry mode** pointed at Foundry Guard:
+      env.CLAUDE_CODE_USE_FOUNDRY = "1"
+      env.ANTHROPIC_FOUNDRY_BASE_URL = "<origin>/anthropic"   (-> <origin>/anthropic/v1/messages)
+      env.ANTHROPIC_FOUNDRY_API_KEY = "__FG_VIRTUAL_KEY__"   (placeholder; replaced ON THE CLIENT by `fg-ctl sync`
+                                                              from ~/.foundry-guard/credentials.env, file chmod 0600)
+      env.ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL from governed Claude deployments.
+    The raw Virtual Key therefore never appears in server-rendered text. Unrelated user settings are preserved; legacy
+    first-party keys (ANTHROPIC_BASE_URL / AUTH_TOKEN / FOUNDRY_RESOURCE / MODEL) and FG's old apiKeyHelper are removed.
+    """
+    base = dict(existing or {})
+    env_map = {str(k): v for k, v in dict(base.get("env") or {}).items()}
+    for k in CLAUDE_CODE_REMOVED_ENV_KEYS:
+        env_map.pop(k, None)
+    for k in ("ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"):
+        env_map.pop(k, None)
+    env_map["CLAUDE_CODE_USE_FOUNDRY"] = "1"
+    env_map["ANTHROPIC_FOUNDRY_BASE_URL"] = f"{origin_url.rstrip('/')}/anthropic"
+    env_map["ANTHROPIC_FOUNDRY_API_KEY"] = FG_VIRTUAL_KEY_PLACEHOLDER
+    env_map.update(pick_claude_tier_models(model_ids))
+    base["env"] = env_map
+    if "get-governed-key" in str(base.get("apiKeyHelper") or ""):
+        base.pop("apiKeyHelper", None)
+    base["foundryGuardSyncedModels"] = [m for m in model_ids if "claude" in m.lower()] or model_ids
+    return base
+
+
 def _normalize_harness_id(hid: str) -> str:
     h = (hid or "").strip()
     return "codex" if h == "codex-cli" else h
@@ -502,6 +560,12 @@ class EcosystemHarnessAndOnboardingEngine:
         canon = str(dom_cfg.get("canonical_public_url") or "").strip()
         if canon and bool(dom_cfg.get("prefer_canonical_domain", True)):
             return canon.rstrip("/").removesuffix("/v1")
+        env_public = (os.environ.get("FG_PUBLIC_ORIGIN") or "").strip()
+        if env_public:
+            try:
+                return self._validate_clean_origin_url(env_public, "FG_PUBLIC_ORIGIN")
+            except ValueError:
+                pass
         if validated_explicit:
             return validated_explicit
         port = int(os.environ.get("FG_PORT", "8787"))
@@ -515,7 +579,9 @@ class EcosystemHarnessAndOnboardingEngine:
         cf_enabled = bool(dom_cfg.get("cloudflare_tunnel_enabled", False))
         rev = int(dom_cfg.get("endpoint_revision") or 1)
         port = int(os.environ.get("FG_PORT", "8787"))
-        suggested_domain = canon or "https://fg.listingworker.com"
+        env_public = (os.environ.get("FG_PUBLIC_ORIGIN") or "").strip().rstrip("/").removesuffix("/v1")
+        req_public = request_origin.strip().rstrip("/") if request_origin.strip().startswith("https://") else ""
+        suggested_domain = canon or env_public or req_public or "https://fg.example.com"
         return {
             "issuer_id": self._issuer_id(),
             "canonical_public_url": canon,
@@ -702,7 +768,6 @@ class EcosystemHarnessAndOnboardingEngine:
         chat_models = [m["deployment_name"] for m in models if is_chat_capable_model(m["deployment_name"])]
         model_ids = chat_models or [m["deployment_name"] for m in models] or ["gpt-5.4"]
         primary_model = model_ids[0]
-        claude_model = next((m for m in model_ids if "claude" in m.lower()), primary_model)
 
         if norm_id in ("codex", "codex-app"):
             codex_cat = build_codex_model_catalog(models)
@@ -756,14 +821,7 @@ class EcosystemHarnessAndOnboardingEngine:
                     base = json.loads(existing_text)
                 except Exception:
                     base = {}
-            env_map = dict(base.get("env") or {})
-            env_map["ANTHROPIC_BASE_URL"] = origin_url
-            env_map["ANTHROPIC_MODEL"] = claude_model
-            env_map.pop("ANTHROPIC_AUTH_TOKEN", None)
-            base["apiKeyHelper"] = "~/.foundry-guard/get-governed-key.sh"
-            base["env"] = env_map
-            base["foundryGuardSyncedModels"] = model_ids
-            return json.dumps(base, ensure_ascii=False, indent=2) + "\n"
+            return json.dumps(build_claude_code_foundry_settings(base, origin_url, model_ids), ensure_ascii=False, indent=2) + "\n"
 
         if norm_id == "opencode":
             base_oc: dict[str, Any] = {"$schema": "https://opencode.ai/config.json"}
@@ -1841,7 +1899,7 @@ install_npm_cli_rootless() {
             ],
             "consent_pledges": [
                 "零 Root 免提权安装：自动安装至 ~/.local/bin（已安装自动跳过，绝不触碰 /usr/lib 系统目录），配置无损合并并自动备份。",
-                "为您签发个人受控子密钥与 30 天免密个人看板会话（支持直接收藏 /?portal=me 随时回看 5W1H 账单）。",
+                "个人受控子密钥不会在网页上显示：仅由您在本机终端运行的安装命令（30 分钟内有效、绑定本机）直接写入 ~/.foundry-guard/credentials.env (0600)；同时开通 30 天个人看板会话（/?portal=me）。",
                 "全程 100% 不读取任何业务源代码或对话正文；支持端侧本地脱敏安全体检 (fg-ctl doctor)。",
             ],
         }
@@ -1977,6 +2035,7 @@ install_npm_cli_rootless() {
             chosen_harnesses=chosen_h,
             origin=origin,
         )
+        del raw_vk  # never returned over HTTP: delivered only to the device via bootstrap -> device-bound lease
         me_portal_sess = self.mint_me_portal_session(principal_id)
         self.db.log_business_event("onboarding_link_redeemed", entity_id=d["id"], detail=f"email={d['email']},harnesses={','.join(chosen_h)}")
         return {
@@ -1984,7 +2043,7 @@ install_npm_cli_rootless() {
             "email": d["email"],
             "display_name": d["display_name"],
             "virtual_key_masked": vk_masked,
-            "me_session_token_once": raw_vk,
+            "key_delivery": "device_bound_lease",
             "me_portal_session_token": me_portal_sess,
             "selected_harnesses": chosen_h,
             "bootstrap_command_macos_linux": lease_info["bootstrap_command_macos_linux"],
@@ -2024,6 +2083,7 @@ install_npm_cli_rootless() {
             "bootstrap_command_macos_linux": lease_info["bootstrap_command_macos_linux"],
             "bootstrap_command_windows_ps1": lease_info["bootstrap_command_windows_ps1"],
             "expires_at": lease_info["expires_at"],
+            "key_delivery": "device_bound_lease",
         }
 
     def _load_active_redeem_lease(self, raw_code: str) -> tuple[str, dict[str, Any], dict[str, Any]]:
@@ -2321,10 +2381,58 @@ def _apply_top_level_codex_switch(toml_txt: str, model_slug: str, cat_abs: str) 
             head = line_val + "\\n" + head
     return head.rstrip() + "\\n\\n" + tail.lstrip()
 
+_local_vk = ""
+_cred_f = home / ".foundry-guard" / "credentials.env"
+if _cred_f.is_file():
+    for _ln in _cred_f.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if _ln.startswith("FG_VIRTUAL_KEY="):
+            _local_vk = _ln.split("=", 1)[1].strip()
+
 for rel_p, raw_content in (m.get("rendered_configs") or {}).items():
     content = raw_content.replace("__FG_HOME__", home_str)
     tp = home / rel_p
     tp.parent.mkdir(parents=True, exist_ok=True)
+    if rel_p.endswith(".claude/settings.json"):
+        # Claude Code Microsoft Foundry mode: lossless JSON merge (preserve unrelated user settings) and inject the
+        # governed key from the LOCAL 0600 credentials.env into env.ANTHROPIC_FOUNDRY_API_KEY (never server-rendered).
+        try:
+            rendered_obj = json.loads(content)
+        except Exception:
+            rendered_obj = {}
+        existing_obj = {}
+        if tp.is_file():
+            try:
+                existing_obj = json.loads(tp.read_text(encoding="utf-8", errors="ignore") or "{}")
+            except Exception:
+                existing_obj = {}
+        if not isinstance(existing_obj, dict):
+            existing_obj = {}
+        env_new = dict(existing_obj.get("env") or {})
+        for k_old in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_FOUNDRY_RESOURCE", "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"):
+            env_new.pop(k_old, None)
+        env_new.update(dict(rendered_obj.get("env") or {}))
+        if _local_vk:
+            env_new["ANTHROPIC_FOUNDRY_API_KEY"] = _local_vk
+        else:
+            env_new.pop("ANTHROPIC_FOUNDRY_API_KEY", None)
+        existing_obj["env"] = env_new
+        if "get-governed-key" in str(existing_obj.get("apiKeyHelper") or ""):
+            existing_obj.pop("apiKeyHelper", None)
+        if rendered_obj.get("foundryGuardSyncedModels"):
+            existing_obj["foundryGuardSyncedModels"] = rendered_obj["foundryGuardSyncedModels"]
+        if tp.is_file():
+            try:
+                os.chmod(tp, 0o600)
+            except OSError:
+                pass
+        fd = os.open(str(tp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(existing_obj, ensure_ascii=False, indent=2) + "\\n")
+        try:
+            os.chmod(tp, 0o600)
+        except OSError:
+            pass
+        continue
     if tp.is_file() and rel_p.endswith("config.toml"):
         old = tp.read_text(encoding="utf-8", errors="ignore")
         cleaned = re.sub(r"# >>> foundry-guard managed >>>.*?# <<< foundry-guard managed <<<\\n?", "", old, flags=re.S).rstrip()
@@ -2422,7 +2530,7 @@ try:
             (td_p / "config.toml").write_text(
                 f'model = "{target_model}"\\nmodel_provider = "foundry_guard"\\n'
                 + (f'model_catalog_json = "{td_p / "models.json"}"\\n\\n' if (td_p / "models.json").is_file() else "\\n")
-                + f'[model_providers.foundry_guard]\\nname = "Foundry Guard"\\nbase_url = "{origin}/v1"\\nwire_api = "responses"\\n\\n'
+                + f'[model_providers.foundry_guard]\\nname = "Foundry Guard"\\nbase_url = "{origin}/v1"\\nwire_api = "responses"\\nhttp_headers = {{ "X-FG-Probe" = "1" }}\\n\\n'
                 + f'[model_providers.foundry_guard.auth]\\ncommand = "{helper_sh}"\\nargs = []\\ntimeout_ms = 5000\\n',
                 encoding="utf-8",
             )
@@ -2439,7 +2547,7 @@ try:
         r_req = urllib.request.Request(
             f"{origin}/v1/responses",
             data=r_body,
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {vk}", "User-Agent": "codex-cli/fg-verify"},
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {vk}", "User-Agent": "codex-cli/fg-verify", "X-FG-Probe": "1"},
             method="POST",
         )
         resp_raw = opener.open(r_req, timeout=35).read().decode("utf-8")

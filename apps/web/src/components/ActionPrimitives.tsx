@@ -158,7 +158,7 @@ export const HelpTip: React.FC<{
           setOpen((v) => !v);
         }}
         aria-label={`了解 ${term}`}
-        className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-black/[0.05] text-[#515154] hover:bg-[#0071E3]/15 hover:text-[#0071E3] transition text-[10px] font-semibold"
+        className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-black/[0.05] text-[#515154] hover:bg-[#0071E3]/15 hover:text-[#0071E3] transition text-[11px] font-semibold"
       >
         ?
       </button>
@@ -182,13 +182,13 @@ export const HelpTip: React.FC<{
           </div>
           <p className="text-[11px] leading-relaxed text-[#515154]">{what}</p>
           {basis && (
-            <div className="rounded-lg bg-[#F5F5F7] px-2.5 py-1.5 text-[10px] text-[#515154]">
+            <div className="rounded-lg bg-[#F5F5F7] px-2.5 py-1.5 text-[11px] text-[#515154]">
               <span className="font-semibold text-[#1D1D1F]">依据：</span>
               {basis}
             </div>
           )}
           {tip && (
-            <div className="text-[10px] text-[#0071E3]">
+            <div className="text-[11px] text-[#0071E3]">
               <span className="font-semibold">建议：</span>
               {tip}
             </div>
@@ -239,7 +239,7 @@ export const ModuleGuideBanner: React.FC<{
                 <HelpCircle className="h-4 w-4 text-[#0071E3] shrink-0" />
                 <div>
                   <div className="text-[13px] font-semibold text-[#1D1D1F]">{title}</div>
-                  <div className="text-[11.5px] text-[#515154] mt-0.5">{summary}</div>
+                  <div className="text-[12px] text-[#515154] mt-0.5">{summary}</div>
                 </div>
               </div>
               <button
@@ -264,6 +264,22 @@ export const ModuleGuideBanner: React.FC<{
     </div>
   );
 };
+
+/**
+ * Shared "估算" marker for every Foundry cost value computed by Foundry Guard from its price sheet
+ * (as opposed to Azure Cost Management / GitHub billing actuals). Keep it subtle and consistent.
+ */
+export const ESTIMATE_TOOLTIP = "由 Foundry Guard 按价目表估算，非 Azure 账单";
+
+export const EstimateBadge: React.FC<{ className?: string; title?: string }> = ({ className = "", title = ESTIMATE_TOOLTIP }) => (
+  <span
+    title={title}
+    aria-label={`估算：${title}`}
+    className={`ml-1 inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-black/[0.05] px-1.5 py-px align-middle font-sans text-[11px] font-medium leading-4 text-[#86868B] ${className}`}
+  >
+    估算
+  </span>
+);
 
 /**
  * Data Provenance & SWR Cache Freshness Pill with Cooldown Force-Sync Button.

@@ -678,15 +678,36 @@ export interface GitHubCopilotLocalUsage {
   }>;
 }
 
+/** Deprecated since v6.6: invented PRU/credit conversions were removed server-side. */
 export interface GitHubCopilotShadowEval {
-  observed_ai_credits: number;
-  observed_classic_pru: number;
-  internal_actual_overage_usd: number;
-  external_enterprise_1seat_usd: number;
-  external_enterprise_overage_usd: number;
-  external_business_1seat_usd: number;
-  self_hosted_foundry_cached_usd: number;
-  verdict: string;
+  available: boolean;
+  deprecated?: boolean;
+  reason?: string;
+}
+
+export interface GitHubCopilotDualPriceRow {
+  model: string;
+  product: string;
+  sku: string;
+  tokens: { input: number; output: number; cache_read: number; cache_write: number; total: number };
+  github_net_usd: number;
+  github_confidence: "actual";
+  foundry_equivalent_usd: number | null;
+  foundry_confidence: "estimate";
+  foundry_status: "ok" | "no_equivalent";
+  foundry_rate_source: string;
+}
+
+export interface GitHubCopilotDualPriceComparison {
+  available: boolean;
+  source: "github_billing_api" | "none";
+  scope: { type: "org" | "enterprise" | "user" | ""; slug: string };
+  period: { year: number; month: number } | null;
+  reason: string;
+  currency: "USD";
+  rows: GitHubCopilotDualPriceRow[];
+  totals: { github_net_usd: number; foundry_equivalent_usd: number; models_without_equivalent: number };
+  legacy_note: string;
 }
 
 export interface GitHubCopilotAccountView {
@@ -727,6 +748,8 @@ export interface GitHubCopilotSummary {
   personal_seat_quota?: GitHubCopilotQuotaSnapshot | null;
   local_client_usage?: GitHubCopilotLocalUsage;
   commercial_shadow_eval?: GitHubCopilotShadowEval;
+  dual_price_comparison?: GitHubCopilotDualPriceComparison;
+  quota_data_label?: string;
   api_status_note?: string;
   boundary_explanation: string;
   plan_tier: "business" | "enterprise";
@@ -757,6 +780,8 @@ export interface GitHubCopilotSummary {
     assigned_seats_override?: number;
     azure_acr_subscription_id?: string;
     monthly_overage_cap_usd?: number;
+    billing_org?: string;
+    billing_enterprise?: string;
   };
   pat_helper_commands?: {
     macos_linux_copy_pat_cmd: string;
@@ -947,3 +972,53 @@ export interface AlertRetentionPolicy {
   max_benchmark_runs_keep: number;
 }
 
+
+export interface FinOpsReconciliationRow {
+  date: string;
+  resource_name: string;
+  subscription_id: string;
+  actual: number | null;
+  actual_currency: string;
+  estimated_usd: number;
+  delta_pct: number | null;
+  currency_mismatch: boolean;
+}
+
+export interface FinOpsReconciliation {
+  available: boolean;
+  days: number;
+  from: string;
+  to: string;
+  rows: FinOpsReconciliationRow[];
+  totals: { actual_by_currency: Record<string, number>; estimated_usd: number; delta_pct: number | null };
+  errors: Array<{ subscription_id: string; status: number; message: string }>;
+  latency_note: string;
+  subscriptions_queried: number;
+}
+
+/** Onboarding redeem (v6.6): the raw Virtual Key is never returned; it is delivered via device-bound lease. */
+export interface OnboardingRedeemResponse {
+  principal_id: string;
+  email: string;
+  display_name: string;
+  virtual_key_masked: string;
+  me_portal_session_token: string;
+  selected_harnesses: string[];
+  bootstrap_command_macos_linux: string;
+  bootstrap_command_windows_ps1: string;
+  personal_portal_url: string;
+  redeem_code_expires_at: string;
+  key_delivery?: "device_bound_lease";
+}
+
+export interface MeRotateKeyResponse {
+  principal_id: string;
+  email: string;
+  virtual_key_masked: string;
+  prev_key_expires_at: string;
+  me_portal_session_token: string;
+  bootstrap_command_macos_linux: string;
+  bootstrap_command_windows_ps1: string;
+  expires_at: string;
+  key_delivery?: "device_bound_lease";
+}

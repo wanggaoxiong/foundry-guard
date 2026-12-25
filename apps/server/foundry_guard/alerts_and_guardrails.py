@@ -389,6 +389,9 @@ class AlertAndGuardrailEngine:
             if rule["metric_type"] == "multi_ip_anomaly":
                 if email.endswith("@gateway-bridge.local") or (principal and principal["role"] == "service-principal"):
                     continue
+                # Client-asserted (unverified) gateway identities are spoofable free text -> never drive theft alerts/freezes
+                if str(email).startswith("unverified:"):
+                    continue
                 if _ip_in_allowlist(invocation["client_ip"], allowed_ips):
                     continue
                 with self.db.connect() as conn:
@@ -405,8 +408,12 @@ class AlertAndGuardrailEngine:
                             conn.execute("UPDATE principals SET status = 'frozen' WHERE email = ?", (email,))
                         action = f"auto_froze_principal:{email}"
                     if not observe_only and rule["auto_rotate_keys"] and resource:
-                        self.azure_engine.rotate_dual_keys_zero_downtime(resource["id"], trigger_source="guardrail_multi_ip")
-                        action += "+rotated_foundry_keys"
+                        try:
+                            rot_res = self.azure_engine.rotate_dual_keys_zero_downtime(resource["id"], trigger_source="guardrail_multi_ip")
+                            action += "+rotated_foundry_keys" if (rot_res or {}).get("slot_flipped") else "+rotation_attempted_slot_unchanged"
+                        except ValueError:
+                            # Another rotation is already running for this resource (per-resource lock).
+                            action += "+rotation_skipped_in_progress"
                     evt = self.dispatch_alert(
                         rule_name=rule["name"],
                         severity="critical",

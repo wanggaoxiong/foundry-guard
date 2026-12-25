@@ -15,7 +15,8 @@ def is_simulated_row(row: dict[str, Any]) -> bool:
     prev = str(row.get("prompt_preview") or "")
     if email == "canary-sim@sandbox.local" or rid.startswith("req-seed-"):
         return True
-    if any(tag in prev for tag in ("[Verified /v1/responses", "[Multi-Geo Burst Anomaly Probe]", "[Governed Sandbox Inference]")):
+    # `[Governed Sandbox Inference` also covers X-FG-Dry-Run rows (`[Governed Sandbox Inference] X-FG-Dry-Run simulated`)
+    if any(tag in prev for tag in ("[Verified /v1/responses", "[Multi-Geo Burst Anomaly Probe]", "[Governed Sandbox Inference")):
         return True
     return False
 
@@ -339,6 +340,11 @@ class UnifiedLedgerAndTopologyEngine:
                     "resource_name": r["resource_name"],
                     "deployment_name": r["deployment_name"],
                     "model_name": r["model_name"],
+                    # v6.6 provenance: client-requested model vs routed deployment, usage provenance, pricing source, probe flag
+                    "requested_model": str(r.get("requested_model") or r["deployment_name"]),
+                    "usage_source": str(r.get("usage_source") or ""),
+                    "rate_source": str(r.get("rate_source") or ""),
+                    "is_probe": bool(int(r.get("is_probe") or 0)),
                     "calls": 1,
                     "status_code": int(r["status_code"]),
                     "ttft_ms": int(r["ttft_ms"]),
@@ -387,6 +393,10 @@ class UnifiedLedgerAndTopologyEngine:
                     "resource_name": nd["resource_name"],
                     "deployment_name": nd["deployment_name"],
                     "model_name": nd["model_name"],
+                    "requested_model": nd["deployment_name"],
+                    "usage_source": "upstream",
+                    "rate_source": str(nd.get("rate_source") or ""),
+                    "is_probe": False,
                     "calls": int(nd["requests_count"]),
                     "status_code": 200,
                     "ttft_ms": 0,

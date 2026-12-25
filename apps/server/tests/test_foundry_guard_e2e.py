@@ -19,6 +19,11 @@ BOOTSTRAP_SH = REPO_ROOT / "packages" / "bootstrap" / "bootstrap-gateway.sh"
 CODEX_SYNC_PY = REPO_ROOT / "packages" / "codex-sync" / "foundry-codex-sync.py"
 
 
+def _bootstrap_code_from_cmd(cmd: str) -> str:
+    """Extracts the `fgr_*` redeem code from `curl -fsSL '<origin>/api/v1/onboarding/bootstrap.sh?code=fgr_...' | bash`."""
+    return cmd.split("code=", 1)[1].split("'", 1)[0].split('"', 1)[0].split(" ", 1)[0]
+
+
 @pytest.fixture()
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setenv("FG_AZURE_MODE", "twin")
@@ -76,16 +81,20 @@ def test_pulse_diagnostics_remediation_and_dual_key_rotation(client: TestClient)
     assert sts_resp.status_code == 200
     assert "expires_at" in sts_resp.json()
 
-    # Execute 6-step zero-downtime Key1 -> Key2 rotation
+    # Execute 6-step zero-downtime Key1 -> Key2 rotation (dry-run / twin: honest simulation, slot NEVER flips)
     rot1 = client.post("/api/v1/foundry/resources/res-eastus2-01/rotate-keys").json()
     assert rot1["previous_slot"] == "key1"
-    assert rot1["active_slot"] == "key2"
+    assert rot1["target_slot"] == "key2"
+    assert rot1["active_slot"] == rot1["previous_slot"]
+    assert rot1["slot_flipped"] is False
+    assert rot1["execution_mode"] == "simulated_dry_run"
     assert len(rot1["steps"]) == 6
 
-    # Rotate again -> flips cleanly back to key1
+    # Rotate again -> still a dry-run, active slot remains key1
     rot2 = client.post("/api/v1/foundry/resources/res-eastus2-01/rotate-keys").json()
-    assert rot2["previous_slot"] == "key2"
+    assert rot2["previous_slot"] == "key1"
     assert rot2["active_slot"] == "key1"
+    assert rot2["slot_flipped"] is False
 
 
 def test_smart_quota_auto_region_switch_and_scaling(client: TestClient) -> None:
@@ -115,6 +124,10 @@ def test_smart_quota_auto_region_switch_and_scaling(client: TestClient) -> None:
 
 
 def test_least_privilege_proxy_and_multi_ip_theft_auto_freeze(client: TestClient) -> None:
+    # v6.6: the multi-IP rule is seeded observe-only (auto_freeze=0) -> explicitly opt into auto-freeze for this scenario
+    with client.app.state.demo_bundle.db.connect() as conn:
+        conn.execute("UPDATE alert_rules SET auto_freeze = 1 WHERE metric_type = 'multi_ip_anomaly'")
+
     created = client.post(
         "/api/v1/principals",
         json={
@@ -206,7 +219,9 @@ def test_voice_copilot_l0_l1_l2_closed_loop(client: TestClient) -> None:
     exec_l2 = client.post("/api/v1/voice/execute-plan", json={"blueprint_id": r2["blueprint"]["id"]})
     assert exec_l2.status_code == 200
     assert exec_l2.json()["frozen_principal"] == "bob@contoso.com"
-    assert exec_l2.json()["rotation"] is not None
+    # v6.6 honest rotation: the plan is still reported, but in twin / dry-run the key slot never flips
+    rot_l2 = exec_l2.json()["rotation"]
+    assert rot_l2 is None or rot_l2.get("slot_flipped") is False
 
 
 def test_idempotent_bootstrap_adopt_vs_dry_run_provision(tmp_path: Path) -> None:
@@ -458,7 +473,11 @@ def test_sha256_virtual_key_zero_plaintext_streaming_and_429_limiter(client: Tes
     assert "Retry-After" in r3.headers
 
 
-def test_local_5d_security_scan_diff_vault_and_fg_cli_rollback(client: TestClient, tmp_path: Path) -> None:
+def test_local_5d_security_scan_diff_vault_and_fg_cli_rollback(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # v6.6: vault rollback only writes under $HOME / FG sandbox / FG_VAULT_EXTRA_ROOTS -> allow this test's tmp_path
+    monkeypatch.setenv("FG_VAULT_EXTRA_ROOTS", str(tmp_path))
     proj_dir = tmp_path / "messy-ai-project"
     (proj_dir / ".git").mkdir(parents=True)
     env_file = proj_dir / ".env"
@@ -1000,14 +1019,27 @@ def test_v40_console_auth_fail_closed_empty_passcode_expiry_and_rbac(tmp_path: P
 
     # 2. Set FG_ADMIN_PASSCODE -> verify login, RBAC (member blocked from mutating), and session expiry enforcement!
     monkeypatch.setenv("FG_ADMIN_PASSCODE", "prod-strong-pass-2026")
+    # v6.6: role is decided server-side by WHICH passcode matched (client `role` is ignored)
+    monkeypatch.setenv("FG_MEMBER_PASSCODE", "prod-member-pass-2026")
     app_sec = create_app(db_path=str(tmp_path / "sec_demo.db"))
     with TestClient(app_sec) as c_sec:
         assert c_sec.post("/api/v1/auth/login", json={"passcode": "wrong"}).status_code == 401
 
-        member_tok = c_sec.post(
+        # Admin passcode + client-asserted role=member still yields an ADMIN session (role not client-controlled)
+        spoof = c_sec.post(
             "/api/v1/auth/login",
             json={"email": "viewer@contoso.com", "passcode": "prod-strong-pass-2026", "role": "member"},
-        ).json()["session_token"]
+        )
+        assert spoof.status_code == 200
+        assert spoof.json()["role"] == "admin"
+
+        member_login = c_sec.post(
+            "/api/v1/auth/login",
+            json={"email": "viewer@contoso.com", "passcode": "prod-member-pass-2026"},
+        )
+        assert member_login.status_code == 200
+        assert member_login.json()["role"] == "member"
+        member_tok = member_login.json()["session_token"]
         assert c_sec.get("/api/v1/pulse", headers={"X-FG-Session": member_tok}).status_code == 200
         # Member cannot execute mutating admin endpoints!
         assert (
@@ -1586,6 +1618,8 @@ def test_v47_long_context_cliff_service_tier_and_zero_config_copilot_mega_credit
         }
 
     monkeypatch.setattr(eng, "_probe_copilot_user_quota", _fake_probe)
+    # v6.6: dual price comparison queries the GitHub AI Credits billing API -> keep the test hermetic (no network)
+    monkeypatch.setattr(eng, "fetch_ai_credit_usage", lambda *_a, **_kw: (0, None, "offline test"))
     live_summary = eng.get_summary(workspace_mode="azure_live", force_refresh=True)
 
     # Auto-selected the Enterprise 1M Mega-Pool account over the Free account!
@@ -1601,7 +1635,10 @@ def test_v47_long_context_cliff_service_tier_and_zero_config_copilot_mega_credit
     assert lu["totals"]["uncached_input_tokens"] == 40000
     assert lu["totals"]["cache_read_tokens"] == 160000
     assert lu["totals"]["ai_credits"] == 12.5
-    assert live_summary["commercial_shadow_eval"]["external_enterprise_1seat_usd"] >= 39.0
+    # v6.6: the PRU-conversion shadow estimate is deprecated (no numbers); the honest view is `dual_price_comparison`
+    assert live_summary["commercial_shadow_eval"].get("available") is False
+    assert "external_enterprise_1seat_usd" not in live_summary["commercial_shadow_eval"]
+    assert isinstance(live_summary.get("dual_price_comparison"), dict)
 
 
 def test_v48_separate_litellm_newapi_paths_and_single_request_max_prompt_cliff_accuracy(
@@ -2360,12 +2397,15 @@ def test_v51_ubuntu_imds_multiacct_isolation_gateway_idempotency_and_appsec(
 
     monkeypatch.setenv("FG_REQUIRE_CONSOLE_AUTH", "true")
     monkeypatch.setenv("FG_ADMIN_PASSCODE", "ubuntu-vm-pass-2026")
+    monkeypatch.setenv("FG_MEMBER_PASSCODE", "ubuntu-vm-member-pass-2026")
     app_vm = create_app(db_path=str(tmp_path / "vm_auth.db"))
     with TestClient(app_vm) as c_vm:
-        mem_tok = c_vm.post(
+        mem_login = c_vm.post(
             "/api/v1/auth/login",
-            json={"email": "viewer@contoso.com", "passcode": "ubuntu-vm-pass-2026", "role": "member"},
-        ).json()["session_token"]
+            json={"email": "viewer@contoso.com", "passcode": "ubuntu-vm-member-pass-2026"},
+        ).json()
+        assert mem_login["role"] == "member"
+        mem_tok = mem_login["session_token"]
         # Member can read preview_only=true, but MUST get 403 on preview_only=false (prevents Virtual Key theft!)
         assert c_vm.get("/api/v1/codex/profile?preview_only=true", headers={"X-FG-Session": mem_tok}).status_code == 200
         assert c_vm.get("/api/v1/codex/profile?preview_only=false", headers={"X-FG-Session": mem_tok}).status_code == 403
@@ -2916,18 +2956,22 @@ def test_v53_three_layer_key_lifecycle_zero_leak_hygiene_and_ubuntu_imds_shield(
     # Member RBAC check: `role="member"` MUST get 403 on `/principals/{id}/copy-key` and `/security/key-hygiene`!
     monkeypatch.setenv("FG_REQUIRE_CONSOLE_AUTH", "true")
     monkeypatch.setenv("FG_ADMIN_PASSCODE", "v53-test-passcode-9988")
+    monkeypatch.setenv("FG_MEMBER_PASSCODE", "v53-member-passcode-7766")
     auth_app = create_app(db_path=str(tmp_path / "rbac_v53.db"))
     with TestClient(auth_app) as ac:
-        m_tok = ac.post(
+        m_login = ac.post(
             "/api/v1/auth/login",
-            json={"email": "viewer@contoso.com", "passcode": "v53-test-passcode-9988", "role": "member"},
-        ).json()["session_token"]
+            json={"email": "viewer@contoso.com", "passcode": "v53-member-passcode-7766"},
+        ).json()
+        assert m_login["role"] == "member"
+        m_tok = m_login["session_token"]
         m_hdr = {"X-FG-Session": m_tok}
         p_items = ac.get("/api/v1/principals", headers=m_hdr).json()["items"]
         assert ac.get(f"/api/v1/principals/{p_items[0]['id']}/copy-key", headers=m_hdr).status_code == 403
         assert ac.get("/api/v1/security/key-hygiene", headers=m_hdr).status_code == 403
     monkeypatch.delenv("FG_REQUIRE_CONSOLE_AUTH", raising=False)
     monkeypatch.delenv("FG_ADMIN_PASSCODE", raising=False)
+    monkeypatch.delenv("FG_MEMBER_PASSCODE", raising=False)
 
     # 2. HITL Hygiene Age Guard: Brand-new 0-call key (<14d) MUST NOT be flagged, whereas >=14d unused key IS swept!
     fresh_emp = client.post(
@@ -3350,7 +3394,10 @@ def test_v540_multi_resource_gateways_pinned_proxy_and_copilot_multi_account_sco
     assert summary["account_views"]["gaoxiongwang_microsoft"]["local_client_usage"]["totals"]["calls"] == 1
     # Zero-usage Free account MUST NOT falsely claim Enterprise token-billed turns or a $39 seat charge!
     assert summary["account_views"]["wanggaoxiong"]["local_client_usage"]["totals"]["calls"] == 0
-    assert summary["account_views"]["wanggaoxiong"]["commercial_shadow_eval"]["external_enterprise_1seat_usd"] == 0.0
+    # v6.6: deprecated shadow estimate carries NO numbers at all (honest comparison lives in `dual_price_comparison`)
+    assert summary["account_views"]["wanggaoxiong"]["commercial_shadow_eval"].get("available") is False
+    assert "external_enterprise_1seat_usd" not in summary["account_views"]["wanggaoxiong"]["commercial_shadow_eval"]
+    assert isinstance(summary.get("dual_price_comparison"), dict)
 
     # Checking ONLY the Free account dynamically drops checked_aggregate to $0.00!
     from foundry_guard.schemas import GitHubCopilotConfigUpdate
@@ -3527,10 +3574,12 @@ def test_v600_harnesses_one_link_onboarding_personal_5w1h_and_ai_sentinel_tarpit
             "/api/v1/onboarding/redeem",
             json={"token": raw_join_tok, "selected_harnesses": ["codex", "claude-code"], "consent_confirmed": True},
         ).json()
-        bob_vk = redeemed["me_session_token_once"]
-        assert bob_vk.startswith("fg-vk-")
+        # v6.6: the raw Virtual Key is NEVER returned over HTTP by redeem -> only via the device-bound lease below
+        assert "me_session_token_once" not in redeemed
+        assert redeemed["key_delivery"] == "device_bound_lease"
+        assert redeemed["me_portal_session_token"].startswith("fgms_")
         boot_cmd = redeemed["bootstrap_command_macos_linux"]
-        code_param = boot_cmd.split("code=", 1)[1].split("'", 1)[0].split('"', 1)[0].split(" ", 1)[0]
+        code_param = _bootstrap_code_from_cmd(boot_cmd)
 
         # Two-phase device-bound bootstrap: retryable on same device before ack, and locked after ack!
         sh1 = lc.get(f"/api/v1/onboarding/bootstrap.sh?code={code_param}")
@@ -3538,7 +3587,8 @@ def test_v600_harnesses_one_link_onboarding_personal_5w1h_and_ai_sentinel_tarpit
         assert "FG_VIRTUAL_KEY=" in sh1.text
         lease1 = lc.post("/api/v1/onboarding/lease", json={"code": code_param, "device_fp": "devfp-bob-mac-001"})
         assert lease1.status_code == 200
-        assert lease1.json()["virtual_key"].startswith("fg-vk-")
+        bob_vk = lease1.json()["virtual_key"]
+        assert bob_vk.startswith("fg-vk-")
         ack1 = lc.post(
             "/api/v1/onboarding/ack",
             json={
@@ -3556,8 +3606,19 @@ def test_v600_harnesses_one_link_onboarding_personal_5w1h_and_ai_sentinel_tarpit
         # Self-service personal key rotation works cleanly without KeyError and preserves grace window!
         rot_me = lc.post("/api/v1/me/rotate-key", headers={"X-FG-Me-Token": bob_vk})
         assert rot_me.status_code == 200
-        bob_vk = rot_me.json()["virtual_key_once"]
-        assert bob_vk.startswith("fg-vk-")
+        rot_body = rot_me.json()
+        # v6.6: the rotated raw key is delivered ONLY through a fresh device-bound bootstrap lease
+        assert "virtual_key_once" not in rot_body
+        assert rot_body["key_delivery"] == "device_bound_lease"
+        rot_lease = lc.post(
+            "/api/v1/onboarding/lease",
+            json={"code": _bootstrap_code_from_cmd(rot_body["bootstrap_command_macos_linux"]), "device_fp": "devfp-bob-mac-001"},
+        )
+        assert rot_lease.status_code == 200
+        new_bob_vk = rot_lease.json()["virtual_key"]
+        assert new_bob_vk.startswith("fg-vk-")
+        assert new_bob_vk != bob_vk
+        bob_vk = new_bob_vk
 
         # Bob calls `/v1/chat/completions` once, then checks `/api/v1/me/dashboard`
         inf_r = lc.post(
@@ -3605,10 +3666,16 @@ def test_v600_harnesses_one_link_onboarding_personal_5w1h_and_ai_sentinel_tarpit
         assert chk_ok.json()["llm_invoked"] is True
 
         # 3. Platform Self-Defense AI Sentinel: Canary Honeypot -> Trap Key Harvest -> $0 Honey-Stream Tarpit -> Budget-Capped L2
+        # v6.6: IP auto-tarpit on canary hits is opt-in (default OFF) -> this scenario explicitly enables it first
+        pol_up = lc.put("/api/v1/sentinel/policy", headers=adm_hdr, json={"auto_tarpit_on_canary": True})
+        assert pol_up.status_code == 200
+        assert pol_up.json()["auto_tarpit_on_canary"] is True
         canary_env = lc.get("/.env", headers={"X-Forwarded-For": "198.51.100.77", "User-Agent": "RogueReconAgent/1.0"})
         assert canary_env.status_code == 200
         harvested_key = [ln.split("=", 1)[1] for ln in canary_env.text.splitlines() if ln.startswith("OPENAI_API_KEY=")][0]
         assert harvested_key.startswith("fg-vk-canary-trap-")
+        ov_tarpit = lc.get("/api/v1/sentinel/overview", headers=adm_hdr).json()
+        assert any(c["target_value"] == "198.51.100.77" for c in ov_tarpit["countermeasures"])
 
         # Attacker replays harvested canary key -> intercepted by $0 Honey-Stream Tarpit!
         trapped = lc.post(
@@ -3744,7 +3811,8 @@ def test_v610_jml_lifecycle_rootless_bootstrap_burst_hitl_and_6surface_offboard(
                 "public_base_url": "http://127.0.0.1:18787",
             },
         ).json()
-        lin_vk = red["me_session_token_once"]
+        # v6.6: redeem never returns the raw VK; it is obtained below through the device-bound lease
+        assert "me_session_token_once" not in red
         lin_portal_sess = red["me_portal_session_token"]
         assert lin_portal_sess.startswith("fgms_")
         code_p = red["bootstrap_command_macos_linux"].split("code=", 1)[1].split("'", 1)[0].split('"', 1)[0].split(" ", 1)[0]
@@ -3761,7 +3829,10 @@ def test_v610_jml_lifecycle_rootless_bootstrap_burst_hitl_and_6surface_offboard(
         subprocess.run(["bash", "-n", str(tmp_sh)], check=True)
 
         # Device A leases -> succeeds; Device A retries -> succeeds; Device B steals code -> 409 blocked!
-        assert lc.post("/api/v1/onboarding/lease", json={"code": code_p, "device_fp": "ubuntu-devbox-lin-01"}).status_code == 200
+        lease_a = lc.post("/api/v1/onboarding/lease", json={"code": code_p, "device_fp": "ubuntu-devbox-lin-01"})
+        assert lease_a.status_code == 200
+        lin_vk = lease_a.json()["virtual_key"]
+        assert lin_vk.startswith("fg-vk-")
         assert lc.post("/api/v1/onboarding/lease", json={"code": code_p, "device_fp": "ubuntu-devbox-lin-01"}).status_code == 200
         assert lc.post("/api/v1/onboarding/lease", json={"code": code_p, "device_fp": "attacker-rogue-host-99"}).status_code == 409
 
@@ -4065,9 +4136,14 @@ def test_v612_mac_m2_bundle_sniffer_anti_alpha_npm_and_fg_ctl_rollback(
             "consent_confirmed": True,
         },
     ).json()
-    m2_vk = red["me_session_token_once"]
+    # v6.6: redeem never returns the raw VK -> obtain it the way `bootstrap.sh` does (device-bound lease)
+    assert "me_session_token_once" not in red
     code_p = red["bootstrap_command_macos_linux"].split("code=", 1)[1].split("'", 1)[0].split('"', 1)[0].split(" ", 1)[0]
     boot_sh = client.get(f"/api/v1/onboarding/bootstrap.sh?code={code_p}").text
+    lease_m2 = client.post("/api/v1/onboarding/lease", json={"code": code_p, "device_fp": "mac-m2-devbox-v612"})
+    assert lease_m2.status_code == 200
+    m2_vk = lease_m2.json()["virtual_key"]
+    assert m2_vk.startswith("fg-vk-")
     assert "ChatGPT.app/Contents/Resources/codex-cli/bin/codex" in boot_sh
     assert "resolve_safe_npm_spec" in boot_sh
     assert 'elif [ "$CMD" = "rollback" ]; then' in boot_sh
@@ -4168,7 +4244,15 @@ def test_v620_codex_command_auth_honest_catalog_cloudflare_domain_migrate_and_4g
             "consent_confirmed": True,
         },
     ).json()
-    emp_vk = red["me_session_token_once"]
+    # v6.6: redeem never returns the raw VK -> obtain it via the device-bound lease (as `bootstrap.sh` does)
+    assert "me_session_token_once" not in red
+    emp_lease = client.post(
+        "/api/v1/onboarding/lease",
+        json={"code": _bootstrap_code_from_cmd(red["bootstrap_command_macos_linux"]), "device_fp": "eric-mac-v620"},
+    )
+    assert emp_lease.status_code == 200
+    emp_vk = emp_lease.json()["virtual_key"]
+    assert emp_vk.startswith("fg-vk-")
     me_hdr = {"X-FG-Me-Token": emp_vk}
 
     # Verify Honest Codex Model Catalog (`FG Authorized ∩ Responses+Tool Compatible`)
@@ -4628,7 +4712,10 @@ def test_v630_empty_probe_isolation_multi_granularity_and_web_remote_rollback(
                 "public_base_url": base_url,
             },
         ).json()
-        me_sess = red["me_session_token_once"]
+        # v6.6: redeem no longer returns the raw VK; `/me` access uses the persistent portal session. The raw key is
+        # delivered to the device only by the real `bootstrap.sh` run below (device-bound lease).
+        assert "me_session_token_once" not in red
+        me_sess = red["me_portal_session_token"]
         boot_code = red["bootstrap_command_macos_linux"].split("code=", 1)[1].split("'", 1)[0].split('"', 1)[0].split(" ", 1)[0]
         import httpx
 
@@ -5030,10 +5117,22 @@ def test_v641_hostnet_recreate_loopback_bridge_newapi_cookie_and_gateway_unarchi
             {"gw-coloc-ll": {"status": "unreachable:ConnectError", "polled_at": "2026-12-04T03:04:00Z"}},
         )
 
-        # `list_gateways` self-heals the `ConnectError`-archived co-located gateway back into `items`!
-        gws_after = client.get("/api/v1/gateways").json()["items"]
-        healed_ll = next(g for g in gws_after if g["id"] == "gw-coloc-ll")
-        assert healed_ll["last_poll_status"] == "ready"
+        # v6.6: `GET /gateways` is READ-ONLY: the `ConnectError`-archived co-located gateway STAYS archived, and is only
+        # reported via the `local_compose_present` hint (persisted poll status untouched) ...
+        gws_after = client.get("/api/v1/gateways").json()
+        assert all(g["id"] != "gw-coloc-ll" for g in gws_after["items"])
+        still_archived = next(g for g in gws_after["archived_items"] if g["id"] == "gw-coloc-ll")
+        assert still_archived["archived_at"]
+        assert still_archived["local_compose_present"] is True
+        assert still_archived["last_poll_status"] == "unreachable:ConnectError"
+        assert bundle.db.get_setting("gateway_poll_status")["gw-coloc-ll"]["status"] == "unreachable:ConnectError"
+
+        # ... and the operator restores it explicitly via POST /gateways/{id}/unarchive
+        unarch = client.post("/api/v1/gateways/gw-coloc-ll/unarchive")
+        assert unarch.status_code == 200
+        assert unarch.json()["archived"] is False
+        restored_ll = next(g for g in client.get("/api/v1/gateways").json()["items"] if g["id"] == "gw-coloc-ll")
+        assert not restored_ll["archived_at"]
 
         # And even if `gateway_poll_status` goes temporarily unreachable, `archive-unreachable` refuses to archive a provisioned local compose gateway!
         bundle.db.set_setting(
@@ -5171,7 +5270,23 @@ def test_v642_gateway_web_login_password_unification_and_self_heal(client: TestC
         assert ll_cred["web_login_password"] == "sk-fg-master-live-001"
         assert ll_cred["web_login_password_verified"] is True
 
-        # 2. NewAPI credentials call auto-upgrades `'123456'` -> `'FgAdm_StrongPass!9'`, Read-After-Write verifies, and NEVER returns `sk-fg-newapi-api-tok-999` as `web_login_password`!
+        # 2. v6.6: GET credentials is READ-ONLY -> it never changes the NewAPI root password, it only reports that an
+        #    explicit reconcile is available for this FG-owned local node.
+        na_cred_ro = client.get("/api/v1/gateways/gw-v642-na/credentials").json()
+        assert newapi_state["root_pw"] == "123456"
+        assert na_cred_ro["web_login_password_verified"] is False
+        assert na_cred_ro["root_password_reconcile_available"] is True
+        assert na_cred_ro["root_password_reconcile_endpoint"] == "/api/v1/gateways/gw-v642-na/reconcile-root-password"
+
+        # Explicit (POST) self-heal upgrades `'123456'` -> `'FgAdm_StrongPass!9'` with Read-After-Write verification
+        rec = client.post("/api/v1/gateways/gw-v642-na/reconcile-root-password")
+        assert rec.status_code == 200
+        assert rec.json()["action"] == "upgraded_from_factory_default"
+        assert rec.json()["verified"] is True
+        assert rec.json()["password_changed"] is True
+        assert "FgAdm_StrongPass!9" not in json.dumps(rec.json())
+
+        # NewAPI credentials now verify the reconciled password, and NEVER return `sk-fg-newapi-api-tok-999` as `web_login_password`!
         na_cred = client.get("/api/v1/gateways/gw-v642-na/credentials").json()
         assert newapi_state["root_pw"] == "FgAdm_StrongPass!9"
         assert na_cred["web_login_username"] == "root"
@@ -5212,7 +5327,9 @@ def test_v650_clean_room_customer_appliance_delivery_pinned_guardian_and_copilot
     # --- 1. Clean-Room Customer Kit Tarball & Scripts Verification ---
     meta = client.get("/api/v1/system/appliance-kit-meta").json()
     assert meta["can_distribute_kit"] is True
-    assert meta["version"] == "6.5.0"
+    from foundry_guard import __version__ as fg_pkg_version
+
+    assert meta["version"] == fg_pkg_version == "6.6.0"
     assert "azure-rbac-bootstrap.sh" in meta["included_files"]
 
     kit_resp = client.get("/api/v1/system/appliance-kit.tar.gz?channel=pinned")
@@ -5324,6 +5441,7 @@ def test_v650_clean_room_customer_appliance_delivery_pinned_guardian_and_copilot
             self.active_id = "sha256:cust_v1_stable_0001"
             self.remote_id = "sha256:cust_v1_stable_0001"
             self.recreates = 0
+            self.pulls = 0
 
         def inspect_container(self, name: str) -> dict:
             return {"Id": "c1", "Image": self.active_id, "State": {"Running": True}, "Config": {"Labels": {}}, "HostConfig": {"NetworkMode": "host"}, "NetworkSettings": {"Networks": {"host": {}}}}
@@ -5332,7 +5450,12 @@ def test_v650_clean_room_customer_appliance_delivery_pinned_guardian_and_copilot
             return {"Id": self.remote_id}
 
         def pull_image(self, ref: str) -> bool:
+            self.pulls += 1
             return True
+
+        def inspect_remote_digest(self, image_ref: str) -> str:
+            # v6.6 pinned mode: registry manifest digest lookup WITHOUT pulling `:latest`
+            return self.remote_id
 
         def tag_image(self, src: str, repo: str, tag: str) -> None:
             return None
@@ -5355,6 +5478,7 @@ def test_v650_clean_room_customer_appliance_delivery_pinned_guardian_and_copilot
     p_docker.remote_id = "sha256:cust_v2_new_release_0002"
     st_pinned = p_ctrl.step_once(check_upstream=True)
     assert p_docker.recreates == 0
+    assert p_docker.pulls == 0  # pinned mode NEVER pulls `:latest` on a routine upstream check
     assert st_pinned["current_image_id"] == "sha256:cust_v1_stable_0001"
     assert st_pinned["available_upstream_id"] == "sha256:cust_v2_new_release_0002"
 

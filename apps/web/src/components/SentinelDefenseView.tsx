@@ -309,7 +309,7 @@ export const SentinelDefenseView: React.FC<{ availableModels?: string[] }> = ({ 
               </option>
             ))}
           </select>
-          <div className="mt-1 text-[10.5px] text-[#86868B]">仅输出固定枚举 JSON，禁调外部工具</div>
+          <div className="mt-1 text-[11px] text-[#86868B]">仅输出固定枚举 JSON，禁调外部工具</div>
         </div>
       </div>
 
@@ -333,18 +333,18 @@ export const SentinelDefenseView: React.FC<{ availableModels?: string[] }> = ({ 
                       <span className="font-mono-tabular font-semibold text-[#1D1D1F]">来源 IP: {v.source_ip}</span>
                       <div className="flex items-center gap-1.5">
                         {v.is_ai_agent_attack && (
-                          <span className="rounded-full bg-purple-500/15 px-2 py-0.5 text-[10px] font-semibold text-purple-900">
+                          <span className="rounded-full bg-purple-500/15 px-2 py-0.5 text-[11px] font-semibold text-purple-900">
                             🤖 识别为 AI 攻击代理 ({v.confidence_pct}%)
                           </span>
                         )}
-                        <span className="rounded-full bg-red-500/15 px-2 py-0.5 text-[10px] font-semibold text-red-800 uppercase">
+                        <span className="rounded-full bg-red-500/15 px-2 py-0.5 text-[11px] font-semibold text-red-800 uppercase">
                           {v.threat_level}
                         </span>
                       </div>
                     </div>
                     <div className="font-semibold text-[#1D1D1F]">{v.attack_classification}</div>
                     <div className="font-mono-tabular text-[11px] text-indigo-800">Kill-Chain: {v.kill_chain}</div>
-                    <div className="text-[11.5px] text-[#515154]">{v.ai_magic_rationale}</div>
+                    <div className="text-[12px] text-[#515154]">{v.ai_magic_rationale}</div>
                     <div className="flex flex-wrap items-center gap-2 pt-1">
                       <ActionButton
                         size="sm"
@@ -374,7 +374,7 @@ export const SentinelDefenseView: React.FC<{ availableModels?: string[] }> = ({ 
           {/* Active Countermeasures Table */}
           <div className="apple-card overflow-hidden">
             <div className="border-b border-black/[0.05] px-5 py-3 flex items-center justify-between">
-              <span className="text-[13.5px] font-semibold text-[#1D1D1F]">
+              <span className="text-[14px] font-semibold text-[#1D1D1F]">
                 当前生效的主动反制与蜜罐泥潭名单 (HITL 可一键解除)
               </span>
             </div>
@@ -404,7 +404,7 @@ export const SentinelDefenseView: React.FC<{ availableModels?: string[] }> = ({ 
                         </td>
                         <td className="px-3 py-2.5">
                           <span
-                            className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold ${
+                            className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
                               cm.mode === "tarpit_deception"
                                 ? "bg-indigo-500/15 text-indigo-900"
                                 : "bg-red-500/15 text-red-800"
@@ -453,7 +453,7 @@ export const SentinelDefenseView: React.FC<{ availableModels?: string[] }> = ({ 
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5">
                         <span
-                          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                          className={`rounded px-1.5 py-0.5 text-[11px] font-semibold ${
                             ev.severity === "critical"
                               ? "bg-red-500/15 text-red-800"
                               : ev.severity === "high"
@@ -465,7 +465,7 @@ export const SentinelDefenseView: React.FC<{ availableModels?: string[] }> = ({ 
                         </span>
                         <span className="font-mono-tabular font-semibold text-[#1D1D1F]">{ev.source_ip}</span>
                       </div>
-                      <span className="font-mono-tabular text-[10.5px] text-[#86868B]">
+                      <span className="font-mono-tabular text-[11px] text-[#86868B]">
                         {ev.timestamp.slice(0, 19).replace("T", " ")}
                       </span>
                     </div>
@@ -480,7 +480,7 @@ export const SentinelDefenseView: React.FC<{ availableModels?: string[] }> = ({ 
             <div className="border-b border-black/[0.05] px-4 py-3 text-[13px] font-semibold text-[#1D1D1F] flex items-center gap-1.5">
               <Activity className="h-4 w-4 text-[#0071E3]" /> 平台控制面访问 Trace 审计流
             </div>
-            <div className="divide-y divide-black/[0.05] max-h-96 overflow-auto text-[11.5px] font-mono-tabular">
+            <div className="divide-y divide-black/[0.05] max-h-96 overflow-auto text-[12px] font-mono-tabular">
               {data.recent_platform_traces.length === 0 ? (
                 <div className="p-8 text-center font-sans text-[#86868B]">暂无变更 Trace 记录</div>
               ) : (

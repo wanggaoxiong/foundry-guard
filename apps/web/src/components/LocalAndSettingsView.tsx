@@ -17,6 +17,7 @@ import {
 import { apiFetch } from "../lib/api";
 import type { CloudAccount, FoundryProject, FoundryResource, Watermark, WorkspaceMode } from "../types/api";
 import { ActionButton, HelpTip, MaskedSecretInput, ModuleGuideBanner, UndoToastBar } from "./ActionPrimitives";
+import { DeploymentStatusPill } from "./DeploymentStatusPill";
 
 interface ScanFinding {
   id: string;
@@ -276,7 +277,7 @@ export const LocalRadarAndVaultView: React.FC = () => {
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <span
-                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                          className={`rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase ${
                             f.severity === "critical"
                               ? "bg-red-600 text-white"
                               : f.severity === "high"
@@ -363,7 +364,7 @@ export const LocalRadarAndVaultView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setShowAllVaultVersions((v) => !v)}
-                className="w-full rounded-xl bg-[#F5F5F7] py-2 text-[11.5px] font-medium text-[#515154] hover:text-[#1D1D1F]"
+                className="w-full rounded-xl bg-[#F5F5F7] py-2 text-[12px] font-medium text-[#515154] hover:text-[#1D1D1F]"
               >
                 {showAllVaultVersions ? "收起较早历史快照" : `展开其余 ${report.vault_versions.length - 4} 个归档快照`}
               </button>
@@ -592,6 +593,9 @@ export const SettingsAndOnboardingView: React.FC<{
               <p className="text-[12px] text-[#86868B]">
                 真实云资产 (`foundry_guard_live.db`) 与演示沙箱 (`foundry_guard_demo.db`) 100% 物理分库隔离，告别冗长瀑布流单页堆砌
               </p>
+              <div className="mt-1">
+                <DeploymentStatusPill variant="about" />
+              </div>
             </div>
           </div>
 
@@ -668,7 +672,7 @@ export const SettingsAndOnboardingView: React.FC<{
               </span>
             </div>
 
-            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 rounded-xl bg-[#F5F5F7] p-1 text-[11.5px]">
+            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 rounded-xl bg-[#F5F5F7] p-1 text-[12px]">
               {(
                 [
                   ["az_cli", "az CLI 登录"],
@@ -693,7 +697,7 @@ export const SettingsAndOnboardingView: React.FC<{
             {authMethod === "az_cli" ? (
               <div className="rounded-xl bg-[#F5F5F7]/70 p-4 space-y-3 text-[12px]">
                 {Boolean(azProbe?.az_logged_in) ? (
-                  <div className="rounded-xl border border-emerald-500/25 bg-emerald-50/80 p-3 text-[11.5px] text-emerald-950 space-y-1">
+                  <div className="rounded-xl border border-emerald-500/25 bg-emerald-50/80 p-3 text-[12px] text-emerald-950 space-y-1">
                     <div className="font-semibold flex items-center gap-1.5">
                       <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
                       <span>本机 Azure CLI 已登录</span>
@@ -707,7 +711,7 @@ export const SettingsAndOnboardingView: React.FC<{
                     </div>
                   </div>
                 ) : (
-                  <div className="rounded-xl border border-amber-500/25 bg-amber-50/75 p-3 text-[11.5px] text-amber-950 flex items-center justify-between">
+                  <div className="rounded-xl border border-amber-500/25 bg-amber-50/75 p-3 text-[12px] text-amber-950 flex items-center justify-between">
                     <span>尚未检测到 `az` 登录会话，请点击「唤起本机浏览器登录」。</span>
                     <HelpTip
                       term="企业账号为何优先用浏览器登录？"
@@ -721,28 +725,28 @@ export const SettingsAndOnboardingView: React.FC<{
                   <button
                     type="button"
                     onClick={() => void handleBrowserLogin()}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0071E3] px-3.5 py-2 text-[11.5px] font-medium text-white hover:bg-[#0062C4]"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0071E3] px-3.5 py-2 text-[12px] font-medium text-white hover:bg-[#0062C4]"
                   >
                     唤起本机浏览器登录 (推荐·兼容企业条件访问)
                   </button>
                   <button
                     type="button"
                     onClick={() => void handleDeviceCodeLogin()}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-black/15 bg-white px-3.5 py-2 text-[11.5px] font-medium text-[#1D1D1F] hover:bg-black/5"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-black/15 bg-white px-3.5 py-2 text-[12px] font-medium text-[#1D1D1F] hover:bg-black/5"
                   >
                     无头 Linux 服务器设备码登录
                   </button>
                   <button
                     type="button"
                     onClick={() => void handleAzInstall(false)}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#1D1D1F] px-3.5 py-2 text-[11.5px] font-medium text-white hover:bg-black"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#1D1D1F] px-3.5 py-2 text-[12px] font-medium text-white hover:bg-black"
                   >
                     <Download className="h-3.5 w-3.5" /> {azProbe?.az_installed ? "校验 az CLI (已装自动跳过)" : "一键安装 Azure CLI"}
                   </button>
                   <button
                     type="button"
                     onClick={() => void handleAzInstall(true)}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-black/15 bg-white px-3.5 py-2 text-[11.5px] font-medium text-[#515154] hover:bg-black/5"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-black/15 bg-white px-3.5 py-2 text-[12px] font-medium text-[#515154] hover:bg-black/5"
                   >
                     预演安装脚本 ({String(azProbe?.recommended_install_method || "auto")})
                   </button>
@@ -754,7 +758,7 @@ export const SettingsAndOnboardingView: React.FC<{
                       无头服务器设备码：<span className="font-mono-tabular text-[15px] text-[#0071E3]">{deviceLoginInfo.user_code}</span>
                     </div>
                     {deviceLoginInfo.message && (
-                      <div className="text-[10.5px] text-[#86868B]">{deviceLoginInfo.message}</div>
+                      <div className="text-[11px] text-[#86868B]">{deviceLoginInfo.message}</div>
                     )}
                     <a
                       href={deviceLoginInfo.verification_url || "https://microsoft.com/devicelogin"}
@@ -786,7 +790,7 @@ export const SettingsAndOnboardingView: React.FC<{
                   spellCheck={false}
                   value={clientId}
                   onChange={(e) => setClientId(e.target.value)}
-                  className="w-full rounded-xl border border-black/10 bg-white px-3 py-2 font-mono-tabular text-[11.5px]"
+                  className="w-full rounded-xl border border-black/10 bg-white px-3 py-2 font-mono-tabular text-[12px]"
                 />
               </div>
             ) : authMethod === "bearer_token" ? (
@@ -899,7 +903,7 @@ export const SettingsAndOnboardingView: React.FC<{
                         />
                         <span className="truncate font-medium text-[#1D1D1F]">{s.name}</span>
                       </div>
-                      <span className="shrink-0 font-mono-tabular text-[10px] text-[#86868B]">
+                      <span className="shrink-0 font-mono-tabular text-[11px] text-[#86868B]">
                         {s.is_default ? "Default · " : ""}{s.id.slice(0, 8)}...
                       </span>
                     </label>
@@ -961,7 +965,7 @@ export const SettingsAndOnboardingView: React.FC<{
             >
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-[#1D1D1F]">方案 A · 本机浏览器语音优先 + 确定性规则 ($0 推荐)</span>
-                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">默认免消耗</span>
+                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">默认免消耗</span>
               </div>
               <p className="mt-1.5 text-[11px] text-[#515154]">
                 顶部语音按钮直接调用 macOS/Chrome 原生 Web Speech API 在本机完成听写，90% 常见指令（查账单、切模式、冻结账号）由本地正则引擎 $0 毫秒级执行；仅当口音模糊（如“gpt 6.242”）时才调用下方云端小模型做语义纠偏。
@@ -979,7 +983,7 @@ export const SettingsAndOnboardingView: React.FC<{
             >
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-[#1D1D1F]">方案 B · 云端 Foundry 语音模型增强 (`gpt-realtime` / `transcribe`)</span>
-                <span className="rounded-full bg-[#0071E3]/12 px-2 py-0.5 text-[10px] font-semibold text-[#0071E3]">中英混说高精度</span>
+                <span className="rounded-full bg-[#0071E3]/12 px-2 py-0.5 text-[11px] font-semibold text-[#0071E3]">中英混说高精度</span>
               </div>
               <p className="mt-1.5 text-[11px] text-[#515154]">
                 适合嘈杂环境或大量中英文专业模型代号混说（如 `eastus2`、`entra rbac`、`terra`）。优先使用云端语音部署转写，若无语音部署则平滑回退本机语音。
@@ -1058,10 +1062,10 @@ export const SettingsAndOnboardingView: React.FC<{
                   <div className="flex flex-wrap items-center gap-2">
                     <span className={`h-2 w-2 rounded-full ${ac.enabled && ac.auth_ready !== false ? "bg-emerald-500" : "bg-amber-500"}`} />
                     <span className="text-[13px] font-semibold text-[#1D1D1F]">{ac.alias}</span>
-                    <span className="rounded bg-white px-2 py-0.5 text-[10px] font-mono-tabular border border-black/[0.05]">
+                    <span className="rounded bg-white px-2 py-0.5 text-[11px] font-mono-tabular border border-black/[0.05]">
                       {ac.cloud_env}
                     </span>
-                    <span className="rounded bg-[#0071E3]/10 px-2 py-0.5 text-[10px] font-mono-tabular text-[#0071E3]">
+                    <span className="rounded bg-[#0071E3]/10 px-2 py-0.5 text-[11px] font-mono-tabular text-[#0071E3]">
                       {ac.auth_type}
                     </span>
                   </div>
@@ -1094,7 +1098,7 @@ export const SettingsAndOnboardingView: React.FC<{
 
               {ac.discovered_subscriptions.length > 0 && ac.id !== "acct-host-default" && (
                 <div className="rounded-xl bg-white/80 border border-black/[0.05] p-2.5 space-y-1.5">
-                  <div className="flex items-center justify-between text-[10px] font-medium text-[#86868B]">
+                  <div className="flex items-center justify-between text-[11px] font-medium text-[#86868B]">
                     <span>勾选该账号需纳管与统计的订阅：</span>
                     <span className="inline-flex gap-1.5">
                       <button
@@ -1153,7 +1157,7 @@ export const SettingsAndOnboardingView: React.FC<{
                             />
                             <span className="truncate text-[#1D1D1F]">{ds.subscription_name}</span>
                           </span>
-                          <span className="font-mono-tabular text-[10px] text-[#86868B]">{ds.subscription_id.slice(0, 8)}</span>
+                          <span className="font-mono-tabular text-[11px] text-[#86868B]">{ds.subscription_id.slice(0, 8)}</span>
                         </label>
                       );
                     })}
@@ -1164,7 +1168,7 @@ export const SettingsAndOnboardingView: React.FC<{
               {ac.auth_type === "isolated_az_profile" && (
                 <div className="space-y-1.5 pt-1">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] font-mono-tabular text-[#86868B] truncate">
+                    <span className="text-[11px] font-mono-tabular text-[#86868B] truncate">
                       隔离目录: {ac.az_config_dir.split("/").slice(-2).join("/")}
                     </span>
                     <ActionButton
@@ -1182,7 +1186,7 @@ export const SettingsAndOnboardingView: React.FC<{
                     />
                   </div>
                   {ac.pkce_login_cli && (
-                    <div className="rounded-lg bg-white px-2.5 py-1.5 text-[10px] font-mono-tabular text-[#515154] truncate" title={ac.pkce_login_cli}>
+                    <div className="rounded-lg bg-white px-2.5 py-1.5 text-[11px] font-mono-tabular text-[#515154] truncate" title={ac.pkce_login_cli}>
                       企业 CA 兼容终端登录: {ac.pkce_login_cli}
                     </div>
                   )}
@@ -1423,7 +1427,7 @@ export const SettingsAndOnboardingView: React.FC<{
                   </button>
                 </div>
               </div>
-              <pre className="rounded-xl bg-[#1D1D1F] p-3.5 text-[10px] text-emerald-300 font-mono-tabular overflow-x-auto max-h-48">
+              <pre className="rounded-xl bg-[#1D1D1F] p-3.5 text-[11px] text-emerald-300 font-mono-tabular overflow-x-auto max-h-48">
                 {(() => {
                   const rows =
                     daemonLogFilter === "all"

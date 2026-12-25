@@ -50,6 +50,32 @@ REGION_ALIASES = {
 }
 
 
+# Menu "Spec Sheet" overrides a human may change at confirmation time, per blueprint intent.
+# NEVER overridable: `action`, `target_email` / principal, `resource_id`, `rotate_keys`, `execute_live_azure`
+# (switching dry-run -> live Azure mutation must be part of the reviewed blueprint, not a confirm-time patch).
+VOICE_OVERRIDE_ALLOWLIST: dict[str, frozenset[str]] = {
+    "provision_foundry_deployment": frozenset(
+        {
+            "region",
+            "resource_name",
+            "resource_group",
+            "subscription_id",
+            "project_name",
+            "model_name",
+            "model_version",
+            "deployment_name",
+            "sku",
+            "capacity_tpm_k",
+            "security_mode",
+            "enable_diagnostics",
+            "sync_gateway",
+            "sync_codex",
+        }
+    ),
+    "emergency_lockdown": frozenset(),
+}
+
+
 def _phonetic_normalize(raw: str) -> str:
     s = raw.lower().strip()
     # Handle common Mandarin-English ASR homophones (e.g. "gpt 6.242" -> "gpt-6.2-sol", "gpt 40" -> "gpt-4o")
@@ -393,8 +419,35 @@ class FoundryVoiceCopilot:
 
         # L2 CRITICAL: Emergency Freeze / Key Rotation
         if any(k in lower for k in ["冻结", "封禁", "拉黑", "freeze", "revoke", "紧急轮换", "emergency rotate"]):
-            email_match = re.search(r"[\w\.-]+@[\w\.-]+", text)
-            target_email = email_match.group(0) if email_match else "bob@contoso.com"
+            # re.ASCII: CJK characters adjacent to the address ("冻结bob@x.com的") must not be swallowed into it
+            email_match = re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", text, re.ASCII) or re.search(r"[\w.-]+@[\w.-]+", text, re.ASCII)
+            raw_target = email_match.group(0).strip(".,;:!?。，；：！？") if email_match else ""
+            target_row = None
+            if raw_target:
+                with self.db.connect() as conn:
+                    target_row = conn.execute(
+                        "SELECT email FROM principals WHERE LOWER(email) = LOWER(?) LIMIT 1",
+                        (raw_target,),
+                    ).fetchone()
+            if not target_row:
+                # NEVER fall back to a demo identity for a destructive freeze: refuse with a clear, actionable error.
+                reason = (
+                    f"未在身份目录中找到 {raw_target}，已拒绝生成冻结蓝图。"
+                    if raw_target
+                    else "未识别到要冻结的目标邮箱，已拒绝生成冻结蓝图。请说出完整邮箱，例如「冻结 alice@contoso.com」。"
+                )
+                return {
+                    "risk_tier": "L2_CRITICAL",
+                    "requires_confirmation": False,
+                    "blueprint": None,
+                    "error": {
+                        "code": "target_principal_not_found" if raw_target else "target_principal_missing",
+                        "message": reason,
+                        "target": raw_target,
+                    },
+                    "spoken_reply": reason,
+                }
+            target_email = str(target_row["email"])
             also_rotate = any(k in lower for k in ["轮换", "重置", "rotate", "key"])
             with self.db.connect() as conn:
                 first_res = conn.execute("SELECT id, name FROM foundry_resources LIMIT 1").fetchone()
@@ -643,10 +696,57 @@ class FoundryVoiceCopilot:
             if row["status"] == "executed":
                 return json.loads(row["result_json"])
             params = json.loads(row["params_json"])
+            # Atomic single-flight claim: only ONE caller can move pending_confirmation -> executing.
+            claimed = conn.execute(
+                "UPDATE execution_blueprints SET status = 'executing' WHERE id = ? AND status = 'pending_confirmation'",
+                (blueprint_id,),
+            ).rowcount
+        if claimed != 1:
+            raise ValueError(
+                f"Blueprint {blueprint_id} is not awaiting confirmation (status={row['status']}); it is already executing or has failed. Create a new command."
+            )
 
+        action = str(params.get("action") or "")
+        ignored_override_keys: list[str] = []
         if override_params:
-            params.update({k: v for k, v in override_params.items() if v is not None})
+            allowed_keys = VOICE_OVERRIDE_ALLOWLIST.get(action, frozenset())
+            for k, v in override_params.items():
+                if v is None:
+                    continue
+                if k in allowed_keys:
+                    params[k] = v
+                else:
+                    ignored_override_keys.append(str(k))
+            if ignored_override_keys:
+                self.db.log_business_event(
+                    "voice_override_rejected",
+                    actor_id=confirmed_by,
+                    entity_id=blueprint_id,
+                    detail=",".join(sorted(ignored_override_keys))[:200],
+                )
 
+        try:
+            outcome = self._run_blueprint_action(blueprint_id, confirmed_by, params)
+        except Exception as exc:
+            with self.db.connect() as conn:
+                conn.execute(
+                    "UPDATE execution_blueprints SET status = 'failed', result_json = ?, executed_at = ? WHERE id = ? AND status = 'executing'",
+                    (json.dumps({"status": "failed", "error": str(exc)[:300]}, ensure_ascii=False), utc_now_iso(), blueprint_id),
+                )
+            raise
+        if ignored_override_keys:
+            outcome["ignored_override_keys"] = sorted(ignored_override_keys)
+
+        with self.db.connect() as conn:
+            conn.execute(
+                "UPDATE execution_blueprints SET status = 'executed', result_json = ?, executed_at = ? WHERE id = ?",
+                (json.dumps(outcome, ensure_ascii=False), utc_now_iso(), blueprint_id),
+            )
+        self.db.log_business_event("voice_blueprint_executed", actor_id=confirmed_by, entity_id=blueprint_id, detail=action)
+        self.db.log_ops_reach(channel="voice_copilot", template_key=action, saved_seconds_est=180, acted=True)
+        return outcome
+
+    def _run_blueprint_action(self, blueprint_id: str, confirmed_by: str, params: dict[str, Any]) -> dict[str, Any]:
         if params["action"] == "provision_foundry_deployment":
             res = self.azure_engine.create_foundry_deployment(
                 DeploymentCreateRequest(
@@ -669,12 +769,19 @@ class FoundryVoiceCopilot:
             )
             outcome = {"status": "executed", "blueprint_id": blueprint_id, "confirmed_by": confirmed_by, "deployment": res}
         elif params["action"] == "emergency_lockdown":
-            target_email = params["target_email"]
+            target_email = str(params.get("target_email") or "").strip()
+            if not target_email:
+                raise ValueError("Emergency lockdown blueprint has no target principal; refusing to execute.")
             with self.db.connect() as conn:
-                conn.execute("UPDATE principals SET status = 'frozen' WHERE email = ?", (target_email,))
+                frozen_cnt = conn.execute("UPDATE principals SET status = 'frozen' WHERE email = ?", (target_email,)).rowcount
+            if frozen_cnt < 1:
+                raise ValueError(f"Target principal {target_email} not found; nothing was frozen.")
             rot = None
             if params.get("rotate_keys"):
-                rot = self.azure_engine.rotate_dual_keys_zero_downtime(params["resource_id"], trigger_source=f"voice_lockdown:{confirmed_by}")
+                try:
+                    rot = self.azure_engine.rotate_dual_keys_zero_downtime(params["resource_id"], trigger_source=f"voice_lockdown:{confirmed_by}")
+                except ValueError:
+                    rot = None  # rotation already in progress for this resource; the freeze above still applies
             alert_evt = self.alert_engine.dispatch_alert(
                 rule_name="Voice Copilot Emergency Lockdown",
                 severity="critical",
@@ -682,7 +789,7 @@ class FoundryVoiceCopilot:
                 detail=f"管理员 {confirmed_by} 通过语音指令确认冻结 {target_email}。",
                 principal_email=target_email,
                 channels=["teams", "sms", "email"],
-                auto_action_taken="principal_frozen" + ("+dual_key_rotated" if rot else ""),
+                auto_action_taken="principal_frozen" + ("+dual_key_rotated" if (rot and rot.get("slot_flipped")) else ""),
             )
             outcome = {
                 "status": "executed",
@@ -694,12 +801,4 @@ class FoundryVoiceCopilot:
             }
         else:
             raise ValueError(f"Unsupported blueprint action: {params['action']}")
-
-        with self.db.connect() as conn:
-            conn.execute(
-                "UPDATE execution_blueprints SET status = 'executed', result_json = ?, executed_at = ? WHERE id = ?",
-                (json.dumps(outcome, ensure_ascii=False), utc_now_iso(), blueprint_id),
-            )
-        self.db.log_business_event("voice_blueprint_executed", actor_id=confirmed_by, entity_id=blueprint_id, detail=params["action"])
-        self.db.log_ops_reach(channel="voice_copilot", template_key=params["action"], saved_seconds_est=180, acted=True)
         return outcome

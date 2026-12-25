@@ -55,44 +55,44 @@ const DOMAIN_TREE: Array<{
 }> = [
   {
     id: "overview",
-    label: "全景与拓扑",
+    label: "总览",
     icon: Activity,
     children: [
-      { id: "pulse", label: "实时态势与流向图" },
-      { id: "local", label: "本机算力与配置体检" },
+      { id: "pulse", label: "实时态势" },
+      { id: "local", label: "本机检查" },
     ],
   },
   {
     id: "connectivity",
-    label: "接入与网关",
+    label: "接入",
     icon: Server,
     children: [
-      { id: "settings", label: "云账号、订阅与语音" },
-      { id: "gateways", label: "LiteLLM / NewAPI 代理" },
-      { id: "harnesses", label: "全生态工具与一链入网" },
-      { id: "codex", label: "Codex 终端参数" },
+      { id: "settings", label: "云账号与订阅" },
+      { id: "gateways", label: "代理网关" },
+      { id: "harnesses", label: "工具与入网" },
+      { id: "codex", label: "Codex 配置" },
     ],
   },
   {
     id: "governance",
-    label: "模型与安全护栏",
+    label: "模型与安全",
     icon: Shield,
     children: [
-      { id: "studio", label: "模型目录与配额" },
-      { id: "benchmark", label: "测速与月费沙盘" },
-      { id: "access", label: "权限与密钥轮换" },
-      { id: "guardrails", label: "防盗刷与告警归档" },
-      { id: "sentinel", label: "AI 哨兵与蜜罐反制" },
+      { id: "studio", label: "模型与配额" },
+      { id: "benchmark", label: "测速与估算" },
+      { id: "access", label: "权限与密钥" },
+      { id: "guardrails", label: "告警" },
+      { id: "sentinel", label: "异常防护" },
     ],
   },
   {
     id: "finops",
-    label: "全链路一本账",
+    label: "账本",
     icon: ListOrdered,
     children: [
-      { id: "ledger", label: "五维 4D 精算总账" },
-      { id: "copilot_acr", label: "Copilot & ACR 专账" },
-      { id: "architecture", label: "架构与计费授权" },
+      { id: "ledger", label: "用量与成本" },
+      { id: "copilot_acr", label: "Copilot 成本" },
+      { id: "architecture", label: "架构与授权" },
     ],
   },
 ];
@@ -465,7 +465,7 @@ export const App: React.FC = () => {
             </div>
             <div>
               <div className="text-[14px] font-semibold tracking-tight text-[#1D1D1F]">Foundry Guard</div>
-              <div className="text-[10px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance</div>
+              <div className="text-[11px] text-[#86868B] hidden sm:block">Azure Foundry & Copilot Governance</div>
             </div>
           </div>
 
@@ -536,7 +536,7 @@ export const App: React.FC = () => {
 
             {/* Dev-Only Viewport Switcher (Shown strictly when ?dev=1 is present; normal UI auto-adapts responsively) */}
             {isDevViewportToggleEnabled && (
-              <div className="hidden md:inline-flex items-center gap-0.5 rounded-full border border-black/10 bg-[#F5F5F7] p-0.5 text-[10.5px]">
+              <div className="hidden md:inline-flex items-center gap-0.5 rounded-full border border-black/10 bg-[#F5F5F7] p-0.5 text-[11px]">
                 <button
                   type="button"
                   onClick={() => setDevViewport("desktop")}
@@ -661,7 +661,7 @@ export const App: React.FC = () => {
                       hasActiveChild ? "text-[#1D1D1F] font-semibold" : "text-[#515154] hover:text-[#1D1D1F] font-medium"
                     }`}
                   >
-                    <span className="flex items-center gap-2 text-[12.5px]">
+                    <span className="flex items-center gap-2 text-[13px]">
                       <Icon className={`h-4 w-4 shrink-0 ${hasActiveChild ? "text-[#0071E3]" : "text-[#86868B]"}`} />
                       <span>{domain.label}</span>
                     </span>
@@ -689,7 +689,7 @@ export const App: React.FC = () => {
                           >
                             <span className="truncate">{sub.label}</span>
                             {sub.id === "guardrails" && activeAlertsCount > 0 && (
-                              <span className="ml-1 rounded-full bg-red-600 px-1.5 py-0.2 text-[9.5px] font-mono-tabular font-semibold text-white">
+                              <span className="ml-1 rounded-full bg-red-600 px-1.5 py-0.2 text-[11px] font-mono-tabular font-semibold text-white">
                                 {activeAlertsCount}
                               </span>
                             )}

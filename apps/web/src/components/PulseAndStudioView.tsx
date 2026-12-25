@@ -28,7 +28,7 @@ import type {
   TimeWindowHours,
   Watermark,
 } from "../types/api";
-import { ActionButton, FreshnessBadge, HelpTip, ModuleGuideBanner } from "./ActionPrimitives";
+import { ActionButton, EstimateBadge, FreshnessBadge, HelpTip, ModuleGuideBanner } from "./ActionPrimitives";
 import { Model4DBreakdownCard, MultiDimensionBreakdownCard, TrendTimeSeriesCard } from "./AnalyticsCharts";
 import { LiveTopologyDiagram } from "./LiveTopologyDiagram";
 
@@ -375,7 +375,7 @@ export const PulseView: React.FC<{
                 <span>账本库 {pulse.daemon.host_health.sqlite_size_mb}MB</span>
               </div>
               <span
-                className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[10.5px] font-medium ${
+                className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
                   pulse.daemon.host_health.imds_docker_isolated
                     ? "bg-emerald-500/10 text-emerald-800"
                     : "bg-amber-500/15 text-amber-900"
@@ -442,7 +442,7 @@ export const PulseView: React.FC<{
                       {pc.title}
                     </span>
                     <span
-                      className={`shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                      className={`shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium ${
                         selected ? "bg-[#1D1D1F] text-white" : "bg-[#F5F5F7] text-[#86868B]"
                       }`}
                     >
@@ -450,16 +450,17 @@ export const PulseView: React.FC<{
                     </span>
                   </div>
 
-                  <div className="mt-2 font-mono-tabular text-[22px] font-semibold leading-tight tracking-tight text-[#1D1D1F]">
+                  <div className="mt-2 flex items-baseline tabular-nums text-[22px] font-semibold leading-tight tracking-tight text-[#1D1D1F]">
                     {formatUsd(pc.cost)}
+                    <EstimateBadge />
                   </div>
 
-                  <div className="mt-1 flex items-center justify-between gap-1 font-mono-tabular text-[11.5px] font-medium text-[#515154] whitespace-nowrap">
+                  <div className="mt-1 flex items-center justify-between gap-1 font-mono-tabular text-[12px] font-medium text-[#515154] whitespace-nowrap">
                     <span>{pc.calls} calls</span>
                     <span className="text-[#86868B]">· {formatNumber(pc.tokens)} tok</span>
                   </div>
 
-                  <div className="mt-1 text-[10.5px] text-[#86868B] truncate">{pc.subtitle}</div>
+                  <div className="mt-1 text-[11px] text-[#86868B] truncate">{pc.subtitle}</div>
                 </button>
               );
             })}
@@ -580,19 +581,19 @@ export const PulseView: React.FC<{
                           isActive ? "bg-[#F5F5F7]/70 border border-black/[0.05]" : "opacity-75"
                         }`}
                       >
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
                           <div className="flex items-center gap-2 min-w-0">
                             <span className="rounded-md bg-white px-2 py-0.5 text-[11px] font-mono-tabular text-[#515154] border border-black/[0.05]">
                               {wm.region} · {wm.resource_name}
                             </span>
                             <span className="font-semibold text-[#1D1D1F] truncate">{wm.deployment_name}</span>
                             {(wm.window_calls || 0) > 0 && (
-                              <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-mono-tabular font-medium text-emerald-800">
+                              <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[11px] font-mono-tabular font-medium text-emerald-800">
                                 区间 {wm.window_calls} calls · {formatNumber(wm.window_tokens || 0)}
                               </span>
                             )}
                             {wm.is_voice_brain === 1 && (
-                              <span className="inline-flex items-center gap-1 rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[10px] font-medium text-[#0071E3]">
+                              <span className="inline-flex items-center gap-1 rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[11px] font-medium text-[#0071E3]">
                                 <Sparkles className="h-2.5 w-2.5" /> 自举大脑
                               </span>
                             )}
@@ -666,7 +667,7 @@ export const PulseView: React.FC<{
                         basis="本机 Token 吞吐 × $3.50 / 1M 混合云端基准价。"
                       />
                     </span>
-                    <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                    <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700">
                       $0 API 账单
                     </span>
                   </div>
@@ -1062,7 +1063,7 @@ export const FoundryStudioView: React.FC<{
                           : "border-black/[0.06] bg-[#F5F5F7]/50 hover:bg-white"
                       }`}
                     >
-                      <div className="flex items-center justify-between text-[10px] font-mono-tabular text-[#86868B]">
+                      <div className="flex items-center justify-between text-[11px] font-mono-tabular text-[#86868B]">
                         <span className="rounded bg-white px-1.5 py-0.5 border border-black/[0.05] text-[#1D1D1F]">
                           {q.provider || "Model"}
                         </span>
@@ -1073,7 +1074,7 @@ export const FoundryStudioView: React.FC<{
                           {q.model_family}
                         </span>
                         {q.is_deployed && (
-                          <span className="shrink-0 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-700">
+                          <span className="shrink-0 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-700">
                             已部署
                           </span>
                         )}
@@ -1082,7 +1083,7 @@ export const FoundryStudioView: React.FC<{
                         <span className={`text-[13px] font-semibold ${q.available_tpm_k >= 150 ? "text-emerald-600" : "text-amber-600"}`}>
                           {q.available_tpm_k}K TPM 可用
                         </span>
-                        <span className="text-[10px] text-[#86868B]">上限 {q.total_tpm_k}K</span>
+                        <span className="text-[11px] text-[#86868B]">上限 {q.total_tpm_k}K</span>
                       </div>
                     </button>
                   );
@@ -1296,7 +1297,7 @@ export const FoundryStudioView: React.FC<{
                     <div className="flex items-center gap-2">
                       <span>{d.deployment_name}</span>
                       {d.is_voice_brain === 1 && (
-                        <span className="rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[10px] text-[#0071E3]">AI Brain</span>
+                        <span className="rounded-full bg-[#0071E3]/10 px-2 py-0.5 text-[11px] text-[#0071E3]">AI Brain</span>
                       )}
                     </div>
                   </td>

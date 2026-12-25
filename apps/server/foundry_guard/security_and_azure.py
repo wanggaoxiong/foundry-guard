@@ -23,7 +23,14 @@ import httpx
 from .az_cli_manager import AzCliManager
 from .crypto_and_redaction import validate_safe_outbound_url, validate_ssh_target
 from .database import Database, utc_now_iso
-from .multi_account_and_consent import MultiAccountAndConsentEngine, fetch_imds_managed_identity_token
+from .database import hash_virtual_key
+from .multi_account_and_consent import (
+    MultiAccountAndConsentEngine,
+    compute_token_cache_deadline,
+    fetch_imds_managed_identity_token,
+    parse_token_expiry_epoch,
+    pop_imds_expiry_hint,
+)
 from .schemas import (
     DeploymentCreateRequest,
     GatewayBootstrapRequest,
@@ -260,6 +267,8 @@ class AzureFoundryControlEngine:
         self.multi_acct = multi_acct or MultiAccountAndConsentEngine(db=db, az_manager=self.az_manager, state_dir=state_dir)
         self._token_lock = threading.Lock()
         self._sync_lock = threading.Lock()
+        self._rotation_locks: dict[str, threading.Lock] = {}
+        self._rotation_locks_guard = threading.Lock()
         self._token_cache: dict[str, tuple[str, float]] = {}
         self._kv_secret_cache: dict[str, tuple[str, float]] = {}
         self._az_status_cache: tuple[dict[str, Any], float] | None = None
@@ -320,15 +329,22 @@ class AzureFoundryControlEngine:
             if cached and cached[1] > now:
                 return cached[0]
 
-        auth_method = cfg.get("auth_method", "az_cli")
+        auth_method = str(cfg.get("auth_method") or "az_cli")
         token: str | None = None
+        expiry_epoch: float | None = None
 
+        # Strict credential isolation: each configured auth_method uses ONLY its own credential source.
+        # The host `az` CLI identity is consulted ONLY when auth_method == "az_cli" (the default when unset).
         # Method 0: Azure VM System/User-Assigned Managed Identity (IMDS 169.254.169.254 — Zero CLI & Zero Secrets!)
         if auth_method == "managed_identity":
-            token = fetch_imds_managed_identity_token(scope_resource, client_id=str(cfg.get("client_id") or ""))
+            mi_client = str(cfg.get("client_id") or "")
+            token = fetch_imds_managed_identity_token(scope_resource, client_id=mi_client)
+            expiry_epoch = pop_imds_expiry_hint(scope_resource, mi_client)
 
         # Method 1: Service Principal Pure HTTPS (Zero az CLI dependency)
-        elif auth_method == "service_principal" and eff_tenant and cfg.get("client_id") and cfg.get("client_secret"):
+        elif auth_method == "service_principal":
+            if not (eff_tenant and cfg.get("client_id") and cfg.get("client_secret")):
+                return None
             try:
                 resp = httpx.post(
                     f"https://login.microsoftonline.com/{eff_tenant}/oauth2/v2.0/token",
@@ -343,15 +359,17 @@ class AzureFoundryControlEngine:
                 if resp.status_code == 200:
                     data = resp.json()
                     token = data.get("access_token")
+                    expiry_epoch = parse_token_expiry_epoch(data)
             except Exception:
                 token = None
 
         # Method 2: Direct Bearer Token
-        elif auth_method == "bearer_token" and cfg.get("bearer_token"):
-            token = str(cfg["bearer_token"]).strip()
+        elif auth_method == "bearer_token":
+            token = str(cfg.get("bearer_token") or "").strip() or None
 
-        # Method 3 (Default Golden Path): Borrow token from local `az` CLI (scoped to exact subscription/tenant!) & cache for 45m
-        if not token:
+        # Method 3 (Default Golden Path, ONLY for auth_method == "az_cli"): Borrow token from local `az` CLI
+        # (scoped to exact subscription/tenant!) & cache until real expiry - 5 min.
+        elif auth_method == "az_cli":
             az_bin = self.az_manager.resolve_az_binary()
             if az_bin:
                 attempts: list[list[str]] = []
@@ -367,22 +385,30 @@ class AzureFoundryControlEngine:
                             payload = json.loads(proc.stdout)
                             token = payload.get("accessToken")
                             if token:
+                                expiry_epoch = parse_token_expiry_epoch(payload)
                                 break
                     except Exception:
                         continue
+        else:
+            logger.warning("Unknown auth_method %r — refusing to fall back to the host identity", auth_method)
+            return None
 
         # Method 4 (Customer Azure VM Zero-Config Auto-Detection):
         # When running on an Azure VM without host `az` CLI (e.g. inside self-hosted Docker container),
         # automatically probe IMDS Managed Identity and promote `auth_method -> 'managed_identity'` on success!
         if not token and auth_method == "az_cli" and not os.environ.get("PYTEST_CURRENT_TEST"):
-            imds_tok = fetch_imds_managed_identity_token(scope_resource, client_id=str(cfg.get("client_id") or ""))
+            mi_client4 = str(cfg.get("client_id") or "")
+            imds_tok = fetch_imds_managed_identity_token(scope_resource, client_id=mi_client4)
             if imds_tok:
                 token = imds_tok
+                expiry_epoch = pop_imds_expiry_hint(scope_resource, mi_client4)
                 self.db.set_setting("connection_settings", {**cfg, "auth_method": "managed_identity"})
 
         if token:
-            with self._token_lock:
-                self._token_cache[cache_key] = (token, now + 2700.0)
+            deadline = compute_token_cache_deadline(expiry_epoch, now)
+            if deadline > now:
+                with self._token_lock:
+                    self._token_cache[cache_key] = (token, deadline)
         return token
 
     def get_cognitive_bearer_token(self) -> str | None:
@@ -403,15 +429,17 @@ class AzureFoundryControlEngine:
                 acct_id = reg["account_id"] if reg else "acct-host-default"
                 if acct_id and acct_id != "acct-host-default":
                     acct = conn.execute("SELECT * FROM cloud_accounts WHERE id = ? AND enabled = 1", (acct_id,)).fetchone()
-                    if acct:
-                        tok = self.multi_acct.get_account_token(
-                            dict(acct),
-                            scope_kind="cognitive",
-                            subscription_id=sub_id,
-                            tenant_override=reg_tid,
-                        )
-                        if tok:
-                            return tok
+                    if not acct:
+                        # Subscription is bound to a disabled/missing extra account: never borrow the host identity.
+                        return None
+                    tok = self.multi_acct.get_account_token(
+                        dict(acct),
+                        scope_kind="cognitive",
+                        subscription_id=sub_id,
+                        tenant_override=reg_tid,
+                    )
+                    # Strict isolation: the extra account's own credential failed -> None (no host-identity fallback).
+                    return tok or None
         return self.get_bearer_token(
             "https://cognitiveservices.azure.com",
             subscription_id=sub_id,
@@ -906,7 +934,18 @@ class AzureFoundryControlEngine:
                             """,
                             synced_proj_rows,
                         )
+                    collision_warnings: list[str] = []
+                    rejected_res_ids: set[str] = set()
                     for r_row in synced_res_rows:
+                        # Same-name collision guard: `foundry_resources.name` is UNIQUE, so a resource with the same
+                        # name in ANOTHER subscription (or with another endpoint) must never overwrite the existing row.
+                        clash_msg = self._resource_name_collision_reason(
+                            conn, str(r_row[1]), str(r_row[2] or ""), str(r_row[5] or "")
+                        )
+                        if clash_msg:
+                            collision_warnings.append(clash_msg)
+                            rejected_res_ids.add(str(r_row[0]))
+                            continue
                         conn.execute(
                             """
                             INSERT INTO foundry_resources (
@@ -938,6 +977,9 @@ class AzureFoundryControlEngine:
                             """,
                             r_row,
                         )
+                    if rejected_res_ids:
+                        # Never attach the colliding subscription's deployments to the existing same-name resource.
+                        synced_dep_rows[:] = [d for d in synced_dep_rows if str(d[1]) not in rejected_res_ids]
                     if polled_sub_ids:
                         sub_ph = ",".join("?" for _ in polled_sub_ids)
                         polled_res_names = [
@@ -1021,11 +1063,43 @@ class AzureFoundryControlEngine:
                 if allowed_after_sync is not None:
                     self.db.prune_unselected_subscription_assets(allowed_after_sync)
 
+                for cw in collision_warnings:
+                    logger.warning("%s", cw)
+                    self._last_network_warning = cw
+                    try:
+                        self.db.log_business_event("inventory_resource_name_collision", entity_id=cw.split("：", 1)[-1][:64], detail=cw)
+                    except Exception:
+                        pass
+
                 self._last_sync_ts = time.monotonic()
                 self._last_synced_iso = now_iso
                 return len(synced_res_rows), len(synced_proj_rows), len(synced_dep_rows)
             finally:
                 self._bg_syncing = False
+
+    @staticmethod
+    def _resource_name_collision_reason(conn: Any, new_name: str, new_sub: str, new_endpoint: str) -> str:
+        """Returns a human-readable warning when upserting `new_name` would overwrite a same-name resource that
+        belongs to a DIFFERENT subscription (or has a different endpoint); "" when the upsert is safe."""
+        prev_row = conn.execute(
+            "SELECT subscription_id, endpoint FROM foundry_resources WHERE name = ?",
+            (new_name,),
+        ).fetchone()
+        if prev_row is None:
+            return ""
+        prev_sub = str(prev_row["subscription_id"] or "")
+        prev_ep = str(prev_row["endpoint"] or "").strip().rstrip("/").lower()
+        new_ep = str(new_endpoint or "").strip().rstrip("/").lower()
+        sub_clash = bool(prev_sub and new_sub and prev_sub != new_sub)
+        # Same-subscription updates continue as before (ARM may legitimately change the endpoint format); the
+        # endpoint comparison only decides when one side has no subscription id to compare.
+        ep_clash = bool(not (prev_sub and new_sub) and prev_ep and new_ep and prev_ep != new_ep)
+        if not (sub_clash or ep_clash):
+            return ""
+        msg = f"同名资源冲突：{new_name} 已存在于订阅 {prev_sub or '-'}，已拒绝用订阅 {new_sub or '-'} 覆盖"
+        if not sub_clash:
+            msg += f"（端点不一致：{new_endpoint}）"
+        return msg
 
     def sync_azure_inventory(
         self,
@@ -1606,8 +1680,13 @@ class AzureFoundryControlEngine:
             )
 
             if req.sync_gateway:
-                gw_ids = [r["id"] for r in conn.execute("SELECT id FROM gateway_nodes").fetchall()]
-                conn.execute("UPDATE gateway_nodes SET synced_models_count = synced_models_count + 1, last_checked_at = ?", (now_iso,))
+                gw_ids = [
+                    r["id"] for r in conn.execute("SELECT id FROM gateway_nodes WHERE COALESCE(archived_at, '') = ''").fetchall()
+                ]
+                conn.execute(
+                    "UPDATE gateway_nodes SET synced_models_count = synced_models_count + 1, last_checked_at = ? WHERE COALESCE(archived_at, '') = ''",
+                    (now_iso,),
+                )
                 pipeline_steps.append(
                     {"step": "gateway_channel_sync", "detail": f"Registered {req.deployment_name} upstream route into {len(gw_ids)} managed Gateways"}
                 )
@@ -1788,6 +1867,23 @@ class AzureFoundryControlEngine:
             "expires_at": expires_at,
         }
 
+    def _get_rotation_lock(self, resource_id: str) -> threading.Lock:
+        with self._rotation_locks_guard:
+            lk = self._rotation_locks.get(resource_id)
+            if lk is None:
+                lk = threading.Lock()
+                self._rotation_locks[resource_id] = lk
+            return lk
+
+    @staticmethod
+    def _arm_regenerate_key(regen_url: str, arm_tok: str, key_name: str) -> httpx.Response:
+        return httpx.post(
+            regen_url,
+            headers={"Authorization": f"Bearer {arm_tok}", "Content-Type": "application/json"},
+            json={"keyName": key_name},
+            timeout=20.0,
+        )
+
     def rotate_dual_keys_zero_downtime(
         self,
         resource_id: str,
@@ -1795,11 +1891,30 @@ class AzureFoundryControlEngine:
         execute_live_azure: bool = False,
     ) -> dict[str, Any]:
         """
-        6-Step Zero-Downtime Key1 <-> Key2 Rotation State Machine:
-          - In Demo Sandbox or dry-run mode: clearly tags execution_mode="simulated_dry_run" (never misleads admins).
-          - When execute_live_azure=True (gated by l3_allow_resource_mutations): calls Azure ARM regenerateKey!
+        6-Step Zero-Downtime Key1 <-> Key2 Rotation State Machine with HONEST step reporting:
+          - Every step reports its real outcome: completed / failed / skipped (with reason) / simulated.
+          - Dry-run / Demo Sandbox: steps are "simulated" and `active_key_slot` is NEVER flipped.
+          - Live (execute_live_azure=True, gated by l3_allow_resource_mutations): regenerate standby -> live data-plane
+            probe of the standby key -> Key Vault sync (if KV-managed) -> flip `active_key_slot` -> hot-reload
+            azure_direct gateways -> invalidate the retired key. The slot flips ONLY when the live path executed AND
+            the standby probe succeeded. Any exception leaves the slot unchanged.
+          - A per-resource lock prevents concurrent rotations of the same resource.
         """
         self._require_l3_mutation_consent(execute_live_azure, f"零停机双密钥轮换 {resource_id}")
+        rot_lock = self._get_rotation_lock(resource_id)
+        if not rot_lock.acquire(blocking=False):
+            raise ValueError(f"资源 {resource_id} 正在进行密钥轮换，请等待当前轮换结束后再试。")
+        try:
+            return self._rotate_dual_keys_locked(resource_id, trigger_source, execute_live_azure)
+        finally:
+            rot_lock.release()
+
+    def _rotate_dual_keys_locked(
+        self,
+        resource_id: str,
+        trigger_source: str,
+        execute_live_azure: bool,
+    ) -> dict[str, Any]:
         with self.db.connect() as conn:
             res = conn.execute("SELECT * FROM foundry_resources WHERE id = ?", (resource_id,)).fetchone()
             if not res:
@@ -1809,77 +1924,177 @@ class AzureFoundryControlEngine:
         prev_slot = res_dict["active_key_slot"]
         next_slot = "key2" if prev_slot == "key1" else "key1"
         now_iso = utc_now_iso()
-        execution_mode = "simulated_dry_run"
+        is_live = bool(execute_live_azure and self.mode != "twin")
+        kv_name = str(res_dict.get("key_vault_name") or "").strip()
+        kv_managed = res_dict.get("security_mode") == "key_vault" and bool(kv_name)
 
-        new_standby_masked = _mask_secret(secrets.token_hex(16))
-        retired_regenerated_masked = _mask_secret(secrets.token_hex(16))
-
-        if execute_live_azure and self.mode != "twin":
-            arm_tok, arm_base = self._get_resource_arm_token(res_dict)
-            if arm_tok and res_dict.get("subscription_id") and res_dict.get("resource_group"):
-                regen_url = (
-                    f"{arm_base}/subscriptions/{res_dict['subscription_id']}/resourceGroups/{res_dict['resource_group']}"
-                    f"/providers/Microsoft.CognitiveServices/accounts/{res_dict['name']}/regenerateKey?api-version=2023-05-01"
-                )
-                try:
-                    # Phase 1: Regenerate ONLY standby slot first so active traffic on prev_slot stays 100% live
-                    r1 = httpx.post(
-                        regen_url,
-                        headers={"Authorization": f"Bearer {arm_tok}", "Content-Type": "application/json"},
-                        json={"keyName": "Key2" if next_slot == "key2" else "Key1"},
-                        timeout=20.0,
-                    )
-                    if r1.status_code == 200:
-                        k_body = r1.json()
-                        raw_new = str(k_body.get("key2" if next_slot == "key2" else "key1") or "")
-                        if raw_new:
-                            new_standby_masked = _mask_secret(raw_new)
-                        chosen_dep, _ = self._resolve_probe_deployment(res_dict["name"], "")
-                        standby_probe = (
-                            self._execute_data_plane_probe(res_dict, chosen_dep, "api_key", raw_new, live_network=True)
-                            if raw_new
-                            else {"ok": False}
-                        )
-                        # Phase 2: Invalidate retired prev_slot ONLY AFTER new standby slot passes live data-plane probe!
-                        if standby_probe.get("ok"):
-                            r2 = httpx.post(
-                                regen_url,
-                                headers={"Authorization": f"Bearer {arm_tok}", "Content-Type": "application/json"},
-                                json={"keyName": "Key1" if prev_slot == "key1" else "Key2"},
-                                timeout=20.0,
-                            )
-                            if r2.status_code == 200:
-                                raw_ret = str(r2.json().get("key1" if prev_slot == "key1" else "key2") or "")
-                                if raw_ret:
-                                    retired_regenerated_masked = _mask_secret(raw_ret)
-                            execution_mode = "live_azure_arm_executed"
-                        else:
-                            retired_regenerated_masked = res_dict["key1_masked"] if prev_slot == "key1" else res_dict["key2_masked"]
-                            execution_mode = "standby_rotated_prev_kept_grace"
-                except Exception:
-                    execution_mode = "simulated_dry_run"
-
-        mode_tag = " [ARM Live]" if execution_mode == "live_azure_arm_executed" else " [Dry-Run 演练]"
-        steps = [
-            {"step": 1, "name": "Verify Active Slot", "status": "completed", "detail": f"Traffic currently served by {prev_slot.upper()}{mode_tag}"},
-            {"step": 2, "name": f"Regenerate {next_slot.upper()}", "status": "completed", "detail": f"Issued new {next_slot.upper()} ({new_standby_masked})"},
-            {"step": 3, "name": "Sync Azure Key Vault", "status": "completed", "detail": f"Prepared secret version in {res_dict['key_vault_name']}"},
-            {"step": 4, "name": "Hot-Reload Gateways", "status": "completed", "detail": f"Aligned LiteLLM/NewAPI channels to {next_slot.upper()}"},
-            {"step": 5, "name": "Synthetic Health Probe", "status": "completed", "detail": f"Verified readiness on {res_dict['endpoint']}"},
-            {"step": 6, "name": f"Invalidate Old {prev_slot.upper()}", "status": "completed", "detail": f"Rotated retired {prev_slot.upper()} ({retired_regenerated_masked})"},
+        steps: list[dict[str, Any]] = [
+            {"step": 1, "name": "Verify Active Slot", "status": "pending", "detail": ""},
+            {"step": 2, "name": f"Regenerate {next_slot.upper()}", "status": "pending", "detail": ""},
+            {"step": 3, "name": "Synthetic Health Probe (standby key)", "status": "pending", "detail": ""},
+            {"step": 4, "name": "Sync Azure Key Vault", "status": "pending", "detail": ""},
+            {"step": 5, "name": "Activate Slot & Hot-Reload Gateways", "status": "pending", "detail": ""},
+            {"step": 6, "name": f"Invalidate Old {prev_slot.upper()}", "status": "pending", "detail": ""},
         ]
 
-        key1_m = new_standby_masked if next_slot == "key1" else retired_regenerated_masked
-        key2_m = new_standby_masked if next_slot == "key2" else retired_regenerated_masked
+        def _set(idx: int, status: str, detail: str) -> None:
+            steps[idx - 1]["status"] = status
+            steps[idx - 1]["detail"] = detail
+
+        def _skip_rest(from_idx: int, reason: str) -> None:
+            for s in steps[from_idx - 1 :]:
+                if s["status"] == "pending":
+                    s["status"] = "skipped"
+                    s["detail"] = reason
+
+        slot_flipped = False
+        new_standby_masked = ""
+        retired_regenerated_masked = ""
+        execution_mode = "simulated_dry_run"
+        failure_reason = ""
+
+        if not is_live:
+            why = "Demo Sandbox / 演练模式" if self.mode == "twin" else "未开启 execute_live_azure (Dry-Run 演练)"
+            _set(1, "simulated", f"Traffic currently served by {prev_slot.upper()} [{why}]")
+            _set(2, "simulated", f"Would regenerate {next_slot.upper()} via ARM regenerateKey (not executed)")
+            _set(3, "simulated", f"Would probe the new {next_slot.upper()} on {res_dict.get('endpoint', '')} (not executed)")
+            if kv_managed:
+                _set(4, "simulated", f"Would write the new key to Key Vault {kv_name} (not executed)")
+            else:
+                _set(4, "skipped", "资源未启用 Key Vault 托管 (security_mode != key_vault 或未配置 key_vault_name)")
+            _set(5, "simulated", f"Would activate {next_slot.upper()} and re-sync azure_direct gateways (not executed)")
+            _set(6, "simulated", f"Would regenerate retired {prev_slot.upper()} (not executed)")
+        else:
+            _set(1, "completed", f"Traffic currently served by {prev_slot.upper()} [ARM Live]")
+            raw_new = ""
+            try:
+                arm_tok, arm_base = self._get_resource_arm_token(res_dict)
+                if not arm_tok or not res_dict.get("subscription_id") or not res_dict.get("resource_group"):
+                    failure_reason = "无法获取该订阅的 ARM 令牌或资源缺少 subscription/resource_group"
+                    _set(2, "failed", failure_reason)
+                    _skip_rest(3, "前置步骤失败，未执行")
+                else:
+                    regen_url = (
+                        f"{arm_base}/subscriptions/{res_dict['subscription_id']}/resourceGroups/{res_dict['resource_group']}"
+                        f"/providers/Microsoft.CognitiveServices/accounts/{res_dict['name']}/regenerateKey?api-version=2023-05-01"
+                    )
+                    # Phase 1: Regenerate ONLY the standby slot so active traffic on prev_slot stays live.
+                    r1 = self._arm_regenerate_key(regen_url, arm_tok, "Key2" if next_slot == "key2" else "Key1")
+                    if r1.status_code == 200:
+                        raw_new = str(r1.json().get("key2" if next_slot == "key2" else "key1") or "")
+                    if r1.status_code != 200 or not raw_new:
+                        failure_reason = f"ARM regenerateKey HTTP {r1.status_code}" + ("" if r1.status_code != 200 else " (响应缺少新密钥)")
+                        _set(2, "failed", failure_reason)
+                        _skip_rest(3, "前置步骤失败，未执行")
+                    else:
+                        new_standby_masked = _mask_secret(raw_new)
+                        _set(2, "completed", f"Issued new {next_slot.upper()} ({new_standby_masked})")
+                        chosen_dep, _ = self._resolve_probe_deployment(res_dict["name"], "")
+                        standby_probe = self._execute_data_plane_probe(res_dict, chosen_dep, "api_key", raw_new, live_network=True)
+                        if not standby_probe.get("ok"):
+                            failure_reason = f"备用密钥数据面探针未通过: {standby_probe.get('detail') or standby_probe.get('status_code')}"
+                            _set(3, "failed", failure_reason)
+                            _skip_rest(4, f"备用密钥未通过探针，保持 {prev_slot.upper()} 为活动槽位")
+                        else:
+                            _set(3, "completed", f"Verified {next_slot.upper()} on {res_dict.get('endpoint', '')} ({standby_probe.get('status_code')})")
+                            kv_ok = True
+                            if kv_managed:
+                                kv_tok, vault_suffix = self._get_resource_vault_token(res_dict)
+                                if not kv_tok:
+                                    kv_ok = False
+                                    failure_reason = f"无法获取 Key Vault 访问令牌 (https://{vault_suffix})"
+                                    _set(4, "failed", failure_reason)
+                                else:
+                                    secret_name = f"foundry-{res_dict['name']}-key"
+                                    with build_resilient_http_client(
+                                        headers={"Authorization": f"Bearer {kv_tok}", "Content-Type": "application/json"}
+                                    ) as kv_http:
+                                        kvr = kv_http.put(
+                                            f"https://{kv_name}.{vault_suffix}/secrets/{secret_name}?api-version=7.4",
+                                            json={"value": raw_new},
+                                        )
+                                    if kvr.status_code >= 400:
+                                        kv_ok = False
+                                        failure_reason = f"写入 Key Vault '{kv_name}' 失败 (HTTP {kvr.status_code})"
+                                        _set(4, "failed", failure_reason)
+                                    else:
+                                        with self._token_lock:
+                                            self._kv_secret_cache.pop(f"{kv_name}:{secret_name}", None)
+                                        _set(4, "completed", f"New secret version written to {kv_name}/{secret_name}")
+                            else:
+                                _set(4, "skipped", "资源未启用 Key Vault 托管 (security_mode != key_vault 或未配置 key_vault_name)")
+
+                            if not kv_ok:
+                                _skip_rest(5, f"Key Vault 未同步，保持 {prev_slot.upper()} 为活动槽位且不作废旧密钥")
+                            else:
+                                # Phase 2: activate the verified standby slot (DB is the source of truth for static-key reads).
+                                with self.db.connect() as conn:
+                                    conn.execute(
+                                        "UPDATE foundry_resources SET active_key_slot = ?, last_rotated_at = ? WHERE id = ?",
+                                        (next_slot, now_iso, resource_id),
+                                    )
+                                slot_flipped = True
+                                reload_ids = self._azure_direct_gateway_ids_for_resource(str(res_dict["name"]))
+                                reload_ok = 0
+                                for gid in reload_ids:
+                                    try:
+                                        sr = self.sync_channels_to_gateway(gid)
+                                        if int(sr.get("pushed_models") or 0) > 0:
+                                            reload_ok += 1
+                                    except Exception:
+                                        pass
+                                if reload_ids:
+                                    _set(
+                                        5,
+                                        "completed" if reload_ok == len(reload_ids) else "failed",
+                                        f"Activated {next_slot.upper()}; re-synced {reload_ok}/{len(reload_ids)} azure_direct gateways",
+                                    )
+                                else:
+                                    _set(
+                                        5,
+                                        "completed",
+                                        f"Activated {next_slot.upper()}; no azure_direct gateway to hot-reload (fg_bridge 网关经 FG 代理实时取用新槽位)",
+                                    )
+                                # Phase 3: invalidate the retired slot ONLY after the standby passed the live probe.
+                                r2 = self._arm_regenerate_key(regen_url, arm_tok, "Key1" if prev_slot == "key1" else "Key2")
+                                raw_ret = str(r2.json().get("key1" if prev_slot == "key1" else "key2") or "") if r2.status_code == 200 else ""
+                                if r2.status_code == 200:
+                                    retired_regenerated_masked = _mask_secret(raw_ret) if raw_ret else ""
+                                    _set(6, "completed", f"Rotated retired {prev_slot.upper()} ({retired_regenerated_masked or 'regenerated'})")
+                                    execution_mode = "live_azure_arm_executed"
+                                else:
+                                    failure_reason = f"作废旧密钥失败 ARM regenerateKey HTTP {r2.status_code}"
+                                    _set(6, "failed", failure_reason)
+                                    execution_mode = "standby_activated_prev_not_invalidated"
+            except Exception as exc:
+                failure_reason = f"{exc.__class__.__name__}: {str(exc)[:120]}"
+                for s in steps:
+                    if s["status"] == "pending":
+                        s["status"] = "failed"
+                        s["detail"] = f"执行异常，未切换活动槽位: {failure_reason}"
+                        break
+                _skip_rest(1, "前置步骤异常，未执行")
+            if execution_mode == "simulated_dry_run":
+                execution_mode = "standby_activated_prev_not_invalidated" if slot_flipped else "live_failed_slot_unchanged"
+
+        active_after = next_slot if slot_flipped else prev_slot
+        key1_m = str(res_dict.get("key1_masked") or "")
+        key2_m = str(res_dict.get("key2_masked") or "")
+        if new_standby_masked:
+            if next_slot == "key1":
+                key1_m = new_standby_masked
+            else:
+                key2_m = new_standby_masked
+        if retired_regenerated_masked:
+            if prev_slot == "key1":
+                key1_m = retired_regenerated_masked
+            else:
+                key2_m = retired_regenerated_masked
 
         with self.db.connect() as conn:
             conn.execute(
-                """
-                UPDATE foundry_resources
-                SET active_key_slot = ?, key1_masked = ?, key2_masked = ?, last_rotated_at = ?
-                WHERE id = ?
-                """,
-                (next_slot, key1_m, key2_m, now_iso, resource_id),
+                "UPDATE foundry_resources SET key1_masked = ?, key2_masked = ? WHERE id = ?",
+                (key1_m, key2_m, resource_id),
             )
             rot_id = f"rot-{secrets.token_hex(5)}"
             conn.execute(
@@ -1888,7 +2103,7 @@ class AzureFoundryControlEngine:
                     id, resource_id, resource_name, trigger_source, previous_slot, new_slot, steps_json, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (rot_id, resource_id, res_dict["name"], trigger_source, prev_slot, next_slot, json.dumps(steps), now_iso),
+                (rot_id, resource_id, res_dict["name"], trigger_source, prev_slot, active_after, json.dumps(steps), now_iso),
             )
 
         return {
@@ -1897,10 +2112,27 @@ class AzureFoundryControlEngine:
             "resource_id": resource_id,
             "resource_name": res_dict["name"],
             "previous_slot": prev_slot,
-            "active_slot": next_slot,
-            "rotated_at": now_iso,
+            "active_slot": active_after,
+            "target_slot": next_slot,
+            "slot_flipped": slot_flipped,
+            "failure_reason": failure_reason,
+            "rotated_at": now_iso if slot_flipped else "",
             "steps": steps,
         }
+
+    def _azure_direct_gateway_ids_for_resource(self, resource_name: str) -> list[str]:
+        """Non-archived gateways that embed this resource's static key directly (upstream_mode == azure_direct)."""
+        out: list[str] = []
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, upstream_mode, upstream_resources_json, upstream_resource_name FROM gateway_nodes "
+                "WHERE COALESCE(archived_at, '') = '' AND upstream_mode = 'azure_direct'"
+            ).fetchall()
+        for r in rows:
+            sel = self.parse_gateway_selected_resources(str(r["upstream_resources_json"] or ""), str(r["upstream_resource_name"] or ""))
+            if not sel or resource_name in sel:
+                out.append(str(r["id"]))
+        return out
 
     # --- Transactional Auth Migration Wizard + Pre/Post Model Connectivity Probe + Automatic Rollback ---
     def _get_subscription_cli_env(self, sub_id: str) -> tuple[dict[str, str] | None, str]:
@@ -1935,17 +2167,18 @@ class AzureFoundryControlEngine:
                 acct_id = reg["account_id"] if reg else "acct-host-default"
                 if acct_id and acct_id != "acct-host-default":
                     acct = conn.execute("SELECT * FROM cloud_accounts WHERE id = ? AND enabled = 1", (acct_id,)).fetchone()
-                    if acct:
-                        acct_d = dict(acct)
-                        vault_suffix = self.multi_acct.get_cloud_endpoints(acct_d["cloud_env"])["vault_suffix"]
-                        tok = self.multi_acct.get_account_token(
-                            acct_d,
-                            scope_kind="vault",
-                            subscription_id=sub_id,
-                            tenant_override=reg_tid,
-                        )
-                        if tok:
-                            return tok, vault_suffix
+                    if not acct:
+                        return None, vault_suffix
+                    acct_d = dict(acct)
+                    vault_suffix = self.multi_acct.get_cloud_endpoints(acct_d["cloud_env"])["vault_suffix"]
+                    tok = self.multi_acct.get_account_token(
+                        acct_d,
+                        scope_kind="vault",
+                        subscription_id=sub_id,
+                        tenant_override=reg_tid,
+                    )
+                    # Strict isolation: no silent host-identity fallback for extra accounts.
+                    return (tok or None), vault_suffix
         return self.get_bearer_token("https://vault.azure.net", subscription_id=sub_id, tenant_override=reg_tid), vault_suffix
 
     def _get_resource_arm_token(self, res_dict: dict[str, Any]) -> tuple[str | None, str]:
@@ -1960,17 +2193,18 @@ class AzureFoundryControlEngine:
                 acct_id = reg["account_id"] if reg else "acct-host-default"
                 if acct_id and acct_id != "acct-host-default":
                     acct = conn.execute("SELECT * FROM cloud_accounts WHERE id = ? AND enabled = 1", (acct_id,)).fetchone()
-                    if acct:
-                        acct_d = dict(acct)
-                        arm_base = self.multi_acct.get_cloud_endpoints(acct_d["cloud_env"])["arm_base"]
-                        tok = self.multi_acct.get_account_token(
-                            acct_d,
-                            scope_kind="arm",
-                            subscription_id=sub_id,
-                            tenant_override=reg_tid,
-                        )
-                        if tok:
-                            return tok, arm_base
+                    if not acct:
+                        return None, arm_base
+                    acct_d = dict(acct)
+                    arm_base = self.multi_acct.get_cloud_endpoints(acct_d["cloud_env"])["arm_base"]
+                    tok = self.multi_acct.get_account_token(
+                        acct_d,
+                        scope_kind="arm",
+                        subscription_id=sub_id,
+                        tenant_override=reg_tid,
+                    )
+                    # Strict isolation: no silent host-identity fallback for extra accounts.
+                    return (tok or None), arm_base
         return self.get_bearer_token("https://management.azure.com", subscription_id=sub_id, tenant_override=reg_tid), arm_base
 
     def _resolve_probe_deployment(self, resource_name: str, explicit_dep: str = "") -> tuple[str, list[str]]:
@@ -2640,7 +2874,7 @@ class AzureFoundryControlEngine:
                         resource_id,
                     ),
                 )
-                gw_ids = [r["id"] for r in conn.execute("SELECT id FROM gateway_nodes").fetchall()]
+                gw_ids = [r["id"] for r in conn.execute("SELECT id FROM gateway_nodes WHERE COALESCE(archived_at, '') = ''").fetchall()]
             db_mutated = True
 
             if sim_fail == "cloud_apply":
@@ -2835,7 +3069,7 @@ class AzureFoundryControlEngine:
                             resource_id,
                         ),
                     )
-                    gw_ids_rb = [r["id"] for r in conn.execute("SELECT id FROM gateway_nodes").fetchall()]
+                    gw_ids_rb = [r["id"] for r in conn.execute("SELECT id FROM gateway_nodes WHERE COALESCE(archived_at, '') = ''").fetchall()]
                 for gid in gw_ids_rb:
                     try:
                         self.sync_channels_to_gateway(gid)
@@ -3251,16 +3485,156 @@ class AzureFoundryControlEngine:
             except Exception:
                 pass
 
-        if env_fallback:
+        # Env `AZURE_OPENAI_API_KEY` is only a valid fallback for the ONE resource whose endpoint host matches
+        # env `AZURE_OPENAI_ENDPOINT` — never hand an unrelated resource's key to another endpoint.
+        if env_fallback and self._env_endpoint_matches_resource(res_dict):
             return env_fallback, ""
         return "", last_err
+
+    @staticmethod
+    def _env_endpoint_matches_resource(res_dict: dict[str, Any]) -> bool:
+        env_ep = os.environ.get("AZURE_OPENAI_ENDPOINT", "").strip()
+        res_ep = str((res_dict or {}).get("endpoint") or "").strip()
+        if not env_ep or not res_ep:
+            return False
+        try:
+            env_host = (urlparse(env_ep if "://" in env_ep else f"https://{env_ep}").hostname or "").lower().rstrip(".")
+            res_host = (urlparse(res_ep if "://" in res_ep else f"https://{res_ep}").hostname or "").lower().rstrip(".")
+        except Exception:
+            return False
+        return bool(env_host) and env_host == res_host
 
     def _fetch_resource_static_key(self, res_dict: dict[str, Any]) -> str:
         val, _ = self._fetch_resource_static_key_with_diag(res_dict)
         return val
 
-    def sync_channels_to_gateway(self, node_id: str, bridge_vk_override: str = "") -> dict[str, Any]:
-        """Idempotently upserts discovered Foundry deployments into a live LiteLLM or NewAPI node (multi-account & multi-resource aware)."""
+    # --- Gateway ownership helpers (adopted / external nodes are customer-owned: never mutate unmanaged state) ---
+    FG_LITELLM_MARKERS: dict[str, Any] = {"fg_managed": True, "managed_by": "foundry-guard"}
+    FG_NEWAPI_EXACT_NAMES: tuple[str, ...] = ("foundry-guard-entra-bridge", "foundry-guard-bridge")
+    FG_NEWAPI_PREFIXES: tuple[str, ...] = ("fg-bridge-", "foundry-guard-bridge-")
+
+    @staticmethod
+    def _is_adopted_or_external_node(node: dict[str, Any]) -> bool:
+        """True for gateways Foundry Guard did NOT provision: `target_type == external_url` or any adopted/ambiguous action."""
+        if str(node.get("target_type") or "") == "external_url":
+            return True
+        action = str(node.get("action") or "").strip().lower()
+        return action.startswith("adopt") or action in ("ambiguous", "checked", "not_found")
+
+    def _state_base_dir(self) -> Path:
+        return Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
+
+    def _fg_owned_local_compose_dir(self, node: dict[str, Any]) -> Path | None:
+        """Returns FG's own compose dir (`<state>/gateway-<engine>-<port>`) when this node is an FG-provisioned local stack."""
+        if str(node.get("target_type") or "") != "local" or self._is_adopted_or_external_node(node):
+            return None
+        try:
+            d = self._state_base_dir() / f"gateway-{node['engine']}-{int(node['port'])}"
+        except Exception:
+            return None
+        return d if (d / "docker-compose.yml").is_file() else None
+
+    @classmethod
+    def _is_fg_managed_litellm_entry(cls, m_item: dict[str, Any], bridge_root: str) -> bool:
+        mi = m_item.get("model_info") or {}
+        if not isinstance(mi, dict):
+            mi = {}
+        flag = mi.get("fg_managed")
+        if flag is True or str(flag).strip().lower() == "true" or str(mi.get("managed_by") or "") == "foundry-guard":
+            return True
+        # Legacy (pre-marker) FG entries: api_base points at THIS node's FG bridge URL.
+        lp = m_item.get("litellm_params") or {}
+        api_base = str((lp if isinstance(lp, dict) else {}).get("api_base") or "").strip().rstrip("/")
+        br = str(bridge_root or "").strip().rstrip("/")
+        return bool(br) and (api_base == br or api_base.startswith(f"{br}/"))
+
+    @classmethod
+    def _is_fg_managed_newapi_channel(cls, name: str, base_url: str = "", legacy_direct: dict[str, str] | None = None) -> bool:
+        nm = str(name or "")
+        if nm in cls.FG_NEWAPI_EXACT_NAMES or nm.startswith(cls.FG_NEWAPI_PREFIXES):
+            return True
+        # Legacy FG azure_direct channels were named `foundry-<resource>`: only treat as FG-managed when the
+        # resource is known to FG AND the channel's base_url is exactly that resource's endpoint.
+        if legacy_direct and nm.startswith("foundry-"):
+            ep = legacy_direct.get(nm[len("foundry-") :], "")
+            return bool(ep) and str(base_url or "").strip().rstrip("/").lower() == ep.strip().rstrip("/").lower()
+        return False
+
+    def _reuse_local_bridge_vk(self, node: dict[str, Any], allowed_resources: list[str]) -> str:
+        """Reuses FG_BRIDGE_VIRTUAL_KEY from a local node's gateway-credentials.env when it still maps to this node's
+        active system bridge principal (current hash, not a grace slot). Returns "" when not reusable."""
+        if str(node.get("target_type") or "") != "local":
+            return ""
+        node_id = str(node.get("id") or "")
+        env_f = self._state_base_dir() / f"gateway-{node.get('engine')}-{node.get('port')}" / "gateway-credentials.env"
+        if not env_f.is_file():
+            return ""
+        vk = ""
+        try:
+            for ln in env_f.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ln.startswith("FG_BRIDGE_VIRTUAL_KEY="):
+                    vk = ln.split("=", 1)[1].strip().strip('"').strip("'")
+        except OSError:
+            return ""
+        if not vk:
+            return ""
+        row = self.db.find_principal_by_virtual_key(vk)
+        if not row:
+            return ""
+        if str(row.get("virtual_key_hash") or "") != hash_virtual_key(vk):
+            return ""  # only matched the expiring grace slot
+        if int(row.get("is_system_bridge") or 0) != 1 or str(row.get("status") or "active") != "active":
+            return ""
+        owner_ok = str(row.get("owner_node_id") or "") == node_id or str(row.get("email") or "").startswith(f"{node_id[:24]}-")
+        if not owner_ok:
+            return ""
+        want_scope = json.dumps(allowed_resources if allowed_resources else ["*"])
+        if str(row.get("allowed_resources_json") or "") != want_scope:
+            with self.db.connect() as conn:
+                conn.execute("UPDATE principals SET allowed_resources_json = ? WHERE id = ?", (want_scope, row["id"]))
+        return vk
+
+    def _list_all_newapi_channels(self, http: httpx.Client, endpoint: str, headers: dict[str, str], page_size: int = 100) -> tuple[bool, list[dict[str, Any]]]:
+        """Paginates `/api/channel/` until a page returns fewer than `page_size` items (dedup by id, hard cap 200 pages)."""
+        seen: dict[int, dict[str, Any]] = {}
+        any_ok = False
+        for p_idx in range(0, 200):
+            r = http.get(f"{endpoint}/api/channel/?p={p_idx}&page_size={page_size}", headers=headers)
+            if r.status_code >= 300:
+                break
+            try:
+                jb = r.json()
+            except Exception:
+                break
+            if isinstance(jb, dict) and jb.get("success") is False:
+                break
+            any_ok = True
+            data = jb.get("data") if isinstance(jb, dict) else None
+            items = data.get("items", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            total = int(data.get("total") or 0) if isinstance(data, dict) else 0
+            new_cnt = 0
+            for ci in items or []:
+                if isinstance(ci, dict) and ci.get("id") is not None:
+                    try:
+                        cid = int(ci["id"])
+                    except (TypeError, ValueError):
+                        continue
+                    if cid not in seen:
+                        seen[cid] = ci
+                        new_cnt += 1
+            if len(items or []) < page_size or new_cnt == 0 or (total and len(seen) >= total):
+                break
+        return any_ok, list(seen.values())
+
+    def sync_channels_to_gateway(self, node_id: str, bridge_vk_override: str = "", purge_unmanaged: bool = False) -> dict[str, Any]:
+        """Idempotently upserts discovered Foundry deployments into a live LiteLLM or NewAPI node (multi-account & multi-resource aware).
+
+        Safety contract:
+          - Archived nodes are skipped (status `skipped_archived`) for every caller.
+          - Only FG-managed entries are ever deleted (LiteLLM `model_info.fg_managed/managed_by=foundry-guard` or legacy
+            entries pointing at this node's FG bridge; NewAPI channels `fg-bridge-*` / `foundry-guard-bridge-*`).
+          - Adopted / external gateways: nothing is deleted unless `purge_unmanaged=True` is passed explicitly.
+        """
         allowed_subs = self.db.get_effective_allowed_subscription_ids()
         with self.db.connect() as conn:
             node_row = conn.execute(
@@ -3275,6 +3649,15 @@ class AzureFoundryControlEngine:
             if not node_row:
                 raise KeyError(f"Gateway node {node_id} not found")
             node = dict(node_row)
+            if str(node.get("archived_at") or "").strip():
+                return {
+                    "node_id": node_id,
+                    "upstream_mode": str(node.get("upstream_mode") or "fg_bridge"),
+                    "effective_bridge_url": "",
+                    "pushed_models": 0,
+                    "status": "skipped_archived",
+                    "models": [],
+                }
             resources = {
                 r["name"]: dict(r)
                 for r in conn.execute("SELECT * FROM foundry_resources").fetchall()
@@ -3286,6 +3669,9 @@ class AzureFoundryControlEngine:
                 if r["resource_name"] in resources
             ]
 
+        customer_owned = self._is_adopted_or_external_node(node)
+        allow_delete = purge_unmanaged or not customer_owned
+        legacy_direct_eps = {str(nm): str(r.get("endpoint") or "") for nm, r in resources.items()}
         admin_key = self.db.decrypt_secret(str(node.get("admin_key") or ""))
         if node.get("target_type") == "local" and self.mode != "twin":
             sb_sync0 = Path(self.db.db_path).resolve().parent if self.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
@@ -3316,33 +3702,35 @@ class AzureFoundryControlEngine:
             str(node.get("upstream_resource_name") or ""),
         )
         scoped_deps = [d for d in deployments if d["resource_name"] in selected_res] if selected_res else deployments
-        model_names = list(dict.fromkeys(d["deployment_name"] for d in scoped_deps)) or ["gpt-5.4"]
+        # Placeholder model (`gpt-5.4`) is only registered on FG-owned nodes; never on adopted / external gateways.
+        model_names = list(dict.fromkeys(d["deployment_name"] for d in scoped_deps)) or ([] if customer_owned else ["gpt-5.4"])
         active_res_names = list(dict.fromkeys(d["resource_name"] for d in scoped_deps if d.get("resource_name")))
         multi_res = len(active_res_names) > 1
 
         pushed = 0
         pushed_routes = 0
         delivery_status = "skipped_no_admin_key"
-        if admin_key:
-            if node["engine"] == "litellm" and self.mode != "twin":
+        bridge_vk_reused = False
+        bridge_base = ""
+        if admin_key and customer_owned and not scoped_deps:
+            delivery_status = "skipped_no_deployments_on_adopted_node"
+        elif admin_key:
+            if node["engine"] == "litellm" and self.mode != "twin" and not customer_owned:
                 ensure_litellm_default_ui_user(endpoint, admin_key)
             allowed_res_scope = selected_res if selected_res else ["*"]
-            bridge_vk = bridge_vk_override or (
-                self.db.ensure_service_bridge_principal(
-                    alias_tag=node_id[:18],
-                    allowed_resources=allowed_res_scope,
-                    owner_node_id=node_id,
-                )
-                if up_mode == "fg_bridge"
-                else ""
-            )
-            if bridge_vk and node.get("target_type") == "local":
-                state_base_sync = (
-                    Path(self.db.db_path).resolve().parent
-                    if self.db.db_path != ":memory:"
-                    else (Path.cwd() / ".foundry-guard-data")
-                )
-                local_dir_sync = state_base_sync / f"gateway-{node['engine']}-{node['port']}"
+            bridge_vk = bridge_vk_override
+            if not bridge_vk and up_mode == "fg_bridge":
+                # Reuse the still-valid bridge VK already deployed on a local node instead of rotating it every sync.
+                bridge_vk = self._reuse_local_bridge_vk(node, list(allowed_res_scope))
+                bridge_vk_reused = bool(bridge_vk)
+                if not bridge_vk:
+                    bridge_vk = self.db.ensure_service_bridge_principal(
+                        alias_tag=node_id[:18],
+                        allowed_resources=allowed_res_scope,
+                        owner_node_id=node_id,
+                    )
+            if bridge_vk and node.get("target_type") == "local" and not bridge_vk_reused:
+                local_dir_sync = self._state_base_dir() / f"gateway-{node['engine']}-{node['port']}"
                 if (local_dir_sync / "gateway-credentials.env").is_file():
                     self._upsert_env_kv(
                         local_dir_sync / "gateway-credentials.env",
@@ -3356,26 +3744,40 @@ class AzureFoundryControlEngine:
             try:
                 with build_resilient_http_client() as http:
                     if node["engine"] == "litellm":
-                        # 1. Inspect existing LiteLLM DB models and clean all managed entries before re-registering current multi-resource pool
-                        all_existing_ids: list[str] = []
+                        # 1. Inspect existing LiteLLM DB models. ONLY FG-managed entries (model_info markers, or legacy
+                        #    entries whose api_base is this node's FG bridge) are ever deleted; customer models survive.
+                        #    Adopted / external nodes: nothing is deleted unless purge_unmanaged=True.
+                        delete_ids: list[str] = []
+                        managed_by_name: dict[str, str] = {}
                         try:
                             info_r = http.get(f"{endpoint}/model/info", headers=auth_headers)
                             if info_r.status_code == 200:
                                 for m_item in info_r.json().get("data") or []:
+                                    if not isinstance(m_item, dict):
+                                        continue
                                     m_id = str((m_item.get("model_info") or {}).get("id") or "")
-                                    if m_id:
-                                        all_existing_ids.append(m_id)
+                                    if not m_id:
+                                        continue
+                                    is_managed = self._is_fg_managed_litellm_entry(m_item, bridge_root)
+                                    if purge_unmanaged or (is_managed and allow_delete):
+                                        delete_ids.append(m_id)
+                                    elif is_managed:
+                                        managed_by_name.setdefault(str(m_item.get("model_name") or ""), m_id)
                         except Exception:
                             pass
 
-                        for old_id in all_existing_ids:
+                        for old_id in delete_ids:
                             try:
                                 http.post(f"{endpoint}/model/delete", headers=auth_headers, json={"id": old_id})
                             except Exception:
                                 pass
 
                         registered_names: set[str] = set()
-                        target_entries = scoped_deps if scoped_deps else [{"deployment_name": "gpt-5.4", "resource_name": ""}]
+                        target_entries = (
+                            scoped_deps
+                            if scoped_deps
+                            else ([] if customer_owned else [{"deployment_name": "gpt-5.4", "resource_name": ""}])
+                        )
                         for dep_obj in target_entries:
                             d_name = str(dep_obj["deployment_name"])
                             r_name = str(dep_obj.get("resource_name") or "")
@@ -3398,11 +3800,25 @@ class AzureFoundryControlEngine:
                                     if rk:
                                         l_params["api_key"] = rk
 
-                            resp = http.post(
-                                f"{endpoint}/model/new",
-                                headers=auth_headers,
-                                json={"model_name": d_name, "litellm_params": l_params},
-                            )
+                            fg_model_info = {**self.FG_LITELLM_MARKERS, "fg_node_id": node_id}
+                            existing_managed_id = managed_by_name.pop(d_name, "")
+                            if existing_managed_id:
+                                # Adopted/external node: update our own entry in place instead of delete + re-add.
+                                resp = http.post(
+                                    f"{endpoint}/model/update",
+                                    headers=auth_headers,
+                                    json={
+                                        "model_name": d_name,
+                                        "litellm_params": l_params,
+                                        "model_info": {**fg_model_info, "id": existing_managed_id},
+                                    },
+                                )
+                            else:
+                                resp = http.post(
+                                    f"{endpoint}/model/new",
+                                    headers=auth_headers,
+                                    json={"model_name": d_name, "litellm_params": l_params, "model_info": fg_model_info},
+                                )
                             if resp.status_code < 300:
                                 pushed_routes += 1
                                 registered_names.add(d_name)
@@ -3440,7 +3856,7 @@ class AzureFoundryControlEngine:
                                 else:
                                     channel_specs.append(
                                         {
-                                            "name": f"foundry-{r_nm}",
+                                            "name": f"foundry-guard-bridge-{r_nm}",
                                             "type": 3,
                                             "key": self._fetch_resource_static_key(r_meta) if r_meta else "",
                                             "base_url": str(r_meta.get("endpoint") or "").rstrip("/"),
@@ -3482,31 +3898,22 @@ class AzureFoundryControlEngine:
                                 return False, str(jb.get("message") or "api_rejected")[:72]
                             return True, "ok"
 
-                        def _is_fg_managed_channel_name(nm: str) -> bool:
-                            return nm == "foundry-guard-entra-bridge" or nm.startswith(("fg-bridge-", "foundry-guard-bridge-", "foundry-"))
-
                         def _attempt_newapi_http_upsert() -> tuple[bool, str]:
                             existing_by_name: dict[str, int] = {}
                             stale_ids: list[int] = []
                             desired_names = {str(cs["name"]) for cs in channel_specs}
                             try:
-                                list_r = http.get(f"{endpoint}/api/channel/?p=0&page_size=100", headers=newapi_headers)
-                                ok_l, _ = _newapi_resp_ok(list_r)
+                                ok_l, ch_items = self._list_all_newapi_channels(http, endpoint, newapi_headers)
                                 if ok_l:
-                                    ch_data = list_r.json().get("data")
-                                    ch_items = (
-                                        ch_data.get("items", [])
-                                        if isinstance(ch_data, dict)
-                                        else (ch_data if isinstance(ch_data, list) else [])
-                                    )
                                     for ci in ch_items:
-                                        if not isinstance(ci, dict) or ci.get("id") is None:
-                                            continue
                                         c_nm = str(ci.get("name") or "")
                                         c_id = int(ci["id"])
                                         if c_nm in desired_names:
                                             existing_by_name[c_nm] = c_id
-                                        elif _is_fg_managed_channel_name(c_nm):
+                                        elif purge_unmanaged or (
+                                            allow_delete
+                                            and self._is_fg_managed_newapi_channel(c_nm, str(ci.get("base_url") or ""), legacy_direct_eps)
+                                        ):
                                             stale_ids.append(c_id)
                             except Exception:
                                 pass
@@ -3549,11 +3956,8 @@ class AzureFoundryControlEngine:
 
                             # Read-After-Write Verification across all target channels
                             try:
-                                ver_r = http.get(f"{endpoint}/api/channel/?p=0&page_size=100", headers=newapi_headers)
-                                ok_v, _ = _newapi_resp_ok(ver_r)
+                                ok_v, v_items = self._list_all_newapi_channels(http, endpoint, newapi_headers)
                                 if ok_v:
-                                    vd = ver_r.json().get("data")
-                                    v_items = vd.get("items", []) if isinstance(vd, dict) else (vd if isinstance(vd, list) else [])
                                     if v_items:
                                         for spec in channel_specs:
                                             matched = next(
@@ -3571,7 +3975,8 @@ class AzureFoundryControlEngine:
                             return True, f"channel_upserted_{len(channel_specs)}_res_{len(model_names)}_models"
 
                         ok_http, note_http = _attempt_newapi_http_upsert()
-                        if not ok_http and node.get("target_type") == "local" and self.mode != "twin":
+                        fg_owned_dir = self._fg_owned_local_compose_dir(node)
+                        if not ok_http and fg_owned_dir is not None and self.mode != "twin":
                             state_base = (
                                 Path(self.db.db_path).resolve().parent
                                 if self.db.db_path != ":memory:"
@@ -3580,13 +3985,9 @@ class AzureFoundryControlEngine:
                             disc_pw = self._discover_authoritative_local_gateway_secrets("newapi", int(node["port"]), state_base)
                             if try_newapi_root_session_login(http, endpoint, disc_pw.get("root_password", "")):
                                 ok_http, note_http = _attempt_newapi_http_upsert()
-                        if not ok_http and node.get("target_type") == "local" and self.mode != "twin":
-                            state_base = (
-                                Path(self.db.db_path).resolve().parent
-                                if self.db.db_path != ":memory:"
-                                else (Path.cwd() / ".foundry-guard-data")
-                            )
-                            local_dir = state_base / f"gateway-newapi-{node['port']}"
+                        # access_token rewrite / FLUSHDB / PG fallback / restart: ONLY for FG's own local compose stack.
+                        if not ok_http and fg_owned_dir is not None and self.mode != "twin":
+                            local_dir = fg_owned_dir
                             dk_prefix = self._docker_cmd_prefix()
                             if (local_dir / "docker-compose.yml").is_file() and dk_prefix:
                                 safe_adm = re.sub(r"[^a-zA-Z0-9_\-]", "", admin_key)
@@ -3622,12 +4023,13 @@ class AzureFoundryControlEngine:
 
                                 # Direct Postgres channels + abilities(group='default') fallback if /api/channel/ requires browser session cookie!
                                 if not ok_http:
+                                    fg_name_pred = (
+                                        "name IN ('foundry-guard-entra-bridge', 'foundry-guard-bridge') "
+                                        "OR name LIKE 'fg-bridge-%' OR name LIKE 'foundry-guard-bridge-%'"
+                                    )
                                     prune_sql = (
-                                        "DELETE FROM abilities WHERE channel_id IN ("
-                                        "SELECT id FROM channels WHERE name = 'foundry-guard-entra-bridge' "
-                                        "OR name LIKE 'fg-bridge-%' OR name LIKE 'foundry-guard-bridge-%' OR name LIKE 'foundry-%'); "
-                                        "DELETE FROM channels WHERE name = 'foundry-guard-entra-bridge' "
-                                        "OR name LIKE 'fg-bridge-%' OR name LIKE 'foundry-guard-bridge-%' OR name LIKE 'foundry-%';"
+                                        f"DELETE FROM abilities WHERE channel_id IN (SELECT id FROM channels WHERE {fg_name_pred}); "
+                                        f"DELETE FROM channels WHERE {fg_name_pred};"
                                     )
                                     subprocess.run(
                                         [*dk_prefix, "compose", "exec", "-T", "postgres", "psql", "-U", "newapi", "-d", "newapi", "-c", prune_sql],
@@ -4098,10 +4500,12 @@ class AzureFoundryControlEngine:
     ) -> dict[str, str]:
         """
         Discovers the REAL live credentials of an already-running local LiteLLM / NewAPI gateway:
-        1) Directly inspects the live Docker container's `Config.Env` (`LITELLM_MASTER_KEY` / `GATEWAY_ADMIN_KEY`)
-           and `com.docker.compose.project.working_dir` via `docker ps` + `docker inspect` (works even when bound
-           to `127.0.0.1:4000->4000/tcp` or when `:18787` runs as `root` via `sudo`!).
-        2) Falls back across sibling Foundry Guard directories (`state_base.parent.parent`, `/home/*`, `/var/lib`).
+        1) Inspects ONLY containers that belong to a Foundry-Guard-provisioned compose project
+           (`com.docker.compose.project` = `foundry-guard-<engine>[-<port>]`, as generated by bootstrap-gateway.sh):
+           `Config.Env` (`LITELLM_MASTER_KEY` / `GATEWAY_ADMIN_KEY`) and `com.docker.compose.project.working_dir`.
+           Containers of other users / other stacks are never inspected.
+        2) Falls back to THIS user's Foundry Guard directories only (`state_base`, `state_base.parent.parent`,
+           `$HOME`, `/var/lib/foundry-guard`) — other users' home directories are never scanned.
         """
         result = {"admin_key": "", "client_key": "", "root_password": "", "working_dir": ""}
         docker_wdir = ""
@@ -4111,7 +4515,14 @@ class AzureFoundryControlEngine:
             if dk_prefix:
                 try:
                     ps_p = subprocess.run(
-                        [*dk_prefix, "ps", "--format", "{{.ID}}|{{.Names}}|{{.Image}}|{{.Ports}}"],
+                        [
+                            *dk_prefix,
+                            "ps",
+                            "--filter",
+                            "label=com.docker.compose.project",
+                            "--format",
+                            '{{.ID}}|{{.Names}}|{{.Image}}|{{.Ports}}|{{.Label "com.docker.compose.project"}}',
+                        ],
                         capture_output=True,
                         text=True,
                         timeout=4,
@@ -4119,11 +4530,14 @@ class AzureFoundryControlEngine:
                     )
                     matched_cid = ""
                     default_p = 4000 if engine == "litellm" else 3000
+                    fg_proj_re = re.compile(rf"^foundry-guard-{re.escape(engine)}(-\d+)?$")
                     for ln in ps_p.stdout.splitlines():
-                        parts = ln.strip().split("|", 3)
-                        if len(parts) < 4:
+                        parts = ln.strip().split("|", 4)
+                        if len(parts) < 5:
                             continue
-                        cid, cname, cimg, cports = parts
+                        cid, cname, cimg, cports, cproj = parts
+                        if not fg_proj_re.match(cproj.strip()):
+                            continue  # not an FG-provisioned compose project -> never inspect
                         low_meta = f"{cname} {cimg}".lower()
                         if "postgres" in low_meta or "redis" in low_meta:
                             continue
@@ -4190,13 +4604,6 @@ class AzureFoundryControlEngine:
                     Path("/var/lib/foundry-guard") / f"gateway-{engine}-{port}",
                 ]
             )
-            try:
-                for p_cand in sorted(Path("/home").glob(f"*/foundry-guard/.foundry-guard-data/gateway-{engine}-{port}")):
-                    candidates.append(p_cand)
-                for p_cand2 in sorted(Path("/home").glob(f"*/.foundry-guard-data/gateway-{engine}-{port}")):
-                    candidates.append(p_cand2)
-            except Exception:
-                pass
 
         for cand in candidates:
             parsed_env = self._parse_gateway_cred_env_file(cand / "gateway-credentials.env", engine)
@@ -4232,6 +4639,7 @@ class AzureFoundryControlEngine:
                 """
                 SELECT g.id, g.name, g.engine, g.target_type, g.port, g.endpoint,
                        g.upstream_resource_name, g.upstream_resources_json, g.upstream_mode,
+                       COALESCE(g.action, '') AS action, COALESCE(g.archived_at, '') AS archived_at,
                        COALESCE(c.admin_key, '') AS admin_key,
                        COALESCE(c.client_key_enc, '') AS client_key_enc,
                        COALESCE(c.client_key_masked, '') AS client_key_masked,
@@ -4277,21 +4685,34 @@ class AzureFoundryControlEngine:
         web_login_password = ""
         web_login_verified = False
 
+        customer_owned_node = self._is_adopted_or_external_node(node)
+        root_pw_reconcile_available = False
         if node["engine"] == "litellm":
             web_login_password = admin_key
-            if admin_key and self.mode != "twin":
+            if admin_key and self.mode != "twin" and not customer_owned_node:
                 web_login_verified = ensure_litellm_default_ui_user(internal_ep, admin_key)
+            elif customer_owned_node:
+                web_login_verified = False  # adopted/external LiteLLM: FG never provisions UI users there
             else:
                 web_login_verified = bool(admin_key)
         else:
             if self.mode != "twin":
-                eff_pw, pw_verified = reconcile_newapi_root_password(internal_ep, newapi_root_pw)
-                if eff_pw:
-                    newapi_root_pw = eff_pw
-                    if node["target_type"] == "local" and local_dir.is_dir() and eff_pw != "123456":
-                        self._upsert_env_kv(cred_env, {"NEWAPI_ROOT_PASSWORD": eff_pw})
+                # READ-ONLY (contract C3): the GET credentials path only VERIFIES the known root password by logging in.
+                # It never changes a gateway password. Self-heal is the explicit `reconcile_gateway_root_password()`.
+                pw_verified = False
+                if newapi_root_pw:
+                    cached_pw = _VERIFIED_NEWAPI_ROOT_PWS.get(internal_ep.rstrip("/"))
+                    if cached_pw and cached_pw[0] == newapi_root_pw and cached_pw[1] > time.monotonic():
+                        pw_verified = True
+                    else:
+                        try:
+                            with httpx.Client(timeout=4.0) as hc_ro:
+                                pw_verified = try_newapi_root_session_login(hc_ro, internal_ep, newapi_root_pw)
+                        except Exception:
+                            pw_verified = False
                 web_login_password = newapi_root_pw
                 web_login_verified = pw_verified
+                root_pw_reconcile_available = (not pw_verified) and self._fg_owned_local_compose_dir(node) is not None
             else:
                 web_login_password = newapi_root_pw or "FgAdm_TwinDemo!9"
                 web_login_verified = True
@@ -4345,7 +4766,13 @@ class AzureFoundryControlEngine:
                 pass
 
         # Fallback for local Dockerized NewAPI where /api/token/ requires web cookie:
-        if node["engine"] == "newapi" and node["target_type"] == "local" and not client_key and self.mode != "twin":
+        if (
+            node["engine"] == "newapi"
+            and node["target_type"] == "local"
+            and not client_key
+            and self.mode != "twin"
+            and not customer_owned_node  # never write into an adopted stack's Postgres
+        ):
             dk_prefix = self._docker_cmd_prefix()
             if (local_dir / "docker-compose.yml").is_file() and dk_prefix:
                 try:
@@ -4449,7 +4876,97 @@ class AzureFoundryControlEngine:
             "web_login_password": web_login_password if reveal_raw else "",
             "web_login_password_masked": _mask_secret(web_login_password) if web_login_password else "",
             "web_login_password_verified": web_login_verified,
+            "root_password_reconcile_available": root_pw_reconcile_available,
+            "root_password_reconcile_endpoint": (
+                f"/api/v1/gateways/{node_id}/reconcile-root-password" if node["engine"] == "newapi" else ""
+            ),
         }
+
+    def reconcile_gateway_root_password(self, node_id: str, force: bool = False) -> dict[str, Any]:
+        """Explicit (POST) NewAPI `root` Web-Console password self-heal (contract C3).
+
+        - Only FG-owned local nodes (FG compose dir `<state>/gateway-newapi-<port>` exists, not adopted/external)
+          are reconciled; adopted / external_url nodes are refused unless `force=True`.
+        - Flow: if the known password already logs in -> no change. Otherwise, if NewAPI still has the factory default
+          `123456`, upgrade it to the desired password (from gateway-credentials.env / live container env, or a newly
+          generated strong one) via `PUT /api/user/self` with Read-After-Write login verification.
+        - The new password is persisted to the node's `gateway-credentials.env` for local nodes. For forced
+          non-local nodes (nowhere to persist) the new password is returned ONCE in `one_time_password`.
+        """
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT * FROM gateway_nodes WHERE id = ?", (node_id,)).fetchone()
+        if not row:
+            raise KeyError(f"Gateway node {node_id} not found")
+        node = dict(row)
+        if str(node.get("engine") or "") != "newapi":
+            raise ValueError("仅 NewAPI 网关支持 root Web 控制台密码自愈 (LiteLLM 的 Web 登录密码即 Master Key)")
+        fg_dir = self._fg_owned_local_compose_dir(node)
+        customer_owned = self._is_adopted_or_external_node(node)
+        if fg_dir is None and not force:
+            raise ValueError(
+                "拒绝自愈：该 NewAPI 网关不是由 Foundry Guard 在本机部署的 (纳管/外部/未找到 FG compose 目录)，"
+                "不会修改其 root 密码。如确需修改，请显式传 force=true。"
+            )
+        result: dict[str, Any] = {
+            "node_id": node_id,
+            "engine": "newapi",
+            "fg_owned_local": fg_dir is not None,
+            "forced": bool(force and fg_dir is None),
+            "customer_owned": customer_owned,
+            "action": "",
+            "verified": False,
+            "password_changed": False,
+            "persisted": False,
+            "web_login_username": "root",
+            "web_login_password_masked": "",
+        }
+        if self.mode == "twin":
+            result.update({"action": "simulated_twin", "verified": True})
+            return result
+
+        endpoint = resolve_reachable_gateway_endpoint(str(node["endpoint"]).rstrip("/"))
+        desired_pw = ""
+        if str(node.get("target_type") or "") == "local":
+            disc = self._discover_authoritative_local_gateway_secrets("newapi", int(node["port"]), self._state_base_dir())
+            desired_pw = str(disc.get("root_password") or "")
+        if fg_dir is not None and not desired_pw:
+            desired_pw = self._parse_gateway_cred_env_file(fg_dir / "gateway-credentials.env", "newapi").get("root_password", "")
+
+        already_ok = False
+        if desired_pw:
+            try:
+                with httpx.Client(timeout=4.0) as hc_chk:
+                    already_ok = try_newapi_root_session_login(hc_chk, endpoint, desired_pw)
+            except Exception:
+                already_ok = False
+        if already_ok:
+            result.update({"action": "already_valid", "verified": True, "web_login_password_masked": _mask_secret(desired_pw)})
+            return result
+
+        eff_pw, verified = reconcile_newapi_root_password(endpoint, desired_pw)
+        changed = bool(verified and eff_pw and eff_pw != "123456")
+        result["verified"] = bool(verified)
+        result["password_changed"] = changed
+        if changed:
+            result["action"] = "upgraded_from_factory_default"
+            result["web_login_password_masked"] = _mask_secret(eff_pw)
+            persisted = False
+            if fg_dir is not None:
+                self._upsert_env_kv(fg_dir / "gateway-credentials.env", {"NEWAPI_ROOT_PASSWORD": eff_pw})
+                persisted = True
+            result["persisted"] = persisted
+            if not persisted:
+                result["one_time_password"] = eff_pw
+        elif verified and eff_pw == "123456":
+            result["action"] = "factory_default_still_active_upgrade_failed"
+        else:
+            result["action"] = "unverified_no_change"
+        self.db.log_business_event(
+            "gateway_root_password_reconciled",
+            entity_id=node_id,
+            detail=f"action={result['action']},forced={result['forced']},persisted={result['persisted']}",
+        )
+        return result
 
     def test_gateway_inference(self, node_id: str, req: GatewayTestInferenceRequest) -> dict[str, Any]:
         cred = self.get_gateway_credentials(node_id, reveal_raw=True)
@@ -5282,6 +5799,7 @@ class AzureFoundryControlEngine:
             admin_key_source = "none"
 
         generated_admin_key = effective_admin_key if (effective_admin_key and req.target_type != "external_url") else ""
+        bridge_vk = ""
 
         if req.target_type == "external_url":
             detected_ver = "remote-adopted"
@@ -5509,6 +6027,11 @@ class AzureFoundryControlEngine:
                                     break
                                 time.sleep(4.0)
                         if req.engine == "newapi" and req.target_type == "local":
+                            # Freshly provisioned FG-owned NewAPI: explicit root-password self-heal (GET creds is read-only).
+                            try:
+                                self.reconcile_gateway_root_password(node_id)
+                            except Exception:
+                                pass
                             try:
                                 self.get_gateway_credentials(node_id)
                             except Exception:
@@ -5624,6 +6147,11 @@ class AzureFoundryControlEngine:
         channel_sync_res: dict[str, Any] | None = None
         if req.wire_foundry_channels and not req.dry_run and effective_admin_key:
             channel_sync_res = self.sync_channels_to_gateway(node_id, bridge_vk_override=bridge_vk)
+        if req.engine == "newapi" and req.target_type == "local" and not req.dry_run and report.get("action") in ("provisioned",):
+            try:
+                self.reconcile_gateway_root_password(node_id)
+            except Exception:
+                pass
 
         self.db.log_business_event("gateway_node_bootstrapped", entity_id=node_id, detail=f"{req.engine}:{req.upstream_mode}")
         out_res: dict[str, Any] = {

@@ -69,6 +69,14 @@ class DockerAPIError(RuntimeError):
         self.message = message
 
 
+class RecreateFailedError(RuntimeError):
+    """Raised when creating/starting the new container failed after the old one was removed."""
+
+    def __init__(self, message: str, restored_previous: bool = False) -> None:
+        super().__init__(message)
+        self.restored_previous = restored_previous
+
+
 class DockerUnixClient:
     """Zero-dependency Docker Engine client over `/var/run/docker.sock` with auto API-version negotiation."""
 
@@ -182,6 +190,19 @@ class DockerUnixClient:
         res = self.request_json("GET", f"/images/{enc}/json", allow_404=True)
         return res if isinstance(res, dict) else None
 
+    def inspect_remote_digest(self, image_ref: str) -> str:
+        """Returns the registry manifest digest (`sha256:...`) of `image_ref` WITHOUT pulling it
+        (Docker Engine `GET /distribution/{name}/json`). Returns "" when unavailable."""
+        enc = urllib.parse.quote(image_ref, safe="")
+        hdrs: dict[str, str] = {}
+        auth_h = self._registry_auth_header(parse_image_reference(image_ref)[0])
+        if auth_h:
+            hdrs["X-Registry-Auth"] = auth_h
+        res = self.request_json("GET", f"/distribution/{enc}/json", extra_headers=hdrs, timeout=30.0, allow_404=True)
+        if isinstance(res, dict):
+            return str(((res.get("Descriptor") or {}).get("digest")) or "")
+        return ""
+
     def pull_image(self, image_ref: str) -> bool:
         repo, tag = parse_image_reference(image_ref)
         q = urllib.parse.urlencode({"fromImage": repo, "tag": tag})
@@ -250,11 +271,29 @@ class DockerUnixClient:
 
         self.stop_and_remove_container(name)
         q = urllib.parse.urlencode({"name": name})
-        created = self.request_json("POST", f"/containers/create?{q}", body=create_body)
-        cid = str((created or {}).get("Id") or name)
-        enc_cid = urllib.parse.quote(cid, safe="")
-        self.request_json("POST", f"/containers/{enc_cid}/start")
-        return cid
+        try:
+            created = self.request_json("POST", f"/containers/create?{q}", body=create_body)
+            cid = str((created or {}).get("Id") or name)
+            enc_cid = urllib.parse.quote(cid, safe="")
+            self.request_json("POST", f"/containers/{enc_cid}/start")
+            return cid
+        except Exception as exc:
+            # The old container is already gone: immediately recreate it from the PREVIOUS image + spec so the
+            # service is not left down, then surface the failure to the controller (which records `degraded`).
+            prev_image = str(prev_inspect.get("Image") or cfg_old.get("Image") or "")
+            restored = ""
+            if prev_image and prev_image != image_ref:
+                try:
+                    self.stop_and_remove_container(name)
+                    restore_body = dict(create_body)
+                    restore_body["Image"] = prev_image
+                    created_rb = self.request_json("POST", f"/containers/create?{q}", body=restore_body)
+                    rb_cid = str((created_rb or {}).get("Id") or name)
+                    self.request_json("POST", f"/containers/{urllib.parse.quote(rb_cid, safe='')}/start")
+                    restored = rb_cid
+                except Exception:
+                    restored = ""
+            raise RecreateFailedError(str(exc), restored_previous=bool(restored)) from exc
 
     def prune_dangling_images(self) -> None:
         try:
@@ -339,22 +378,67 @@ def request_guardian_action(data_dir: Path, action: str) -> dict[str, Any]:
     return st
 
 
-def snapshot_sqlite_and_master_key(data_dir: Path, suffix: str = "lkg") -> bool:
-    db_file = data_dir / "foundry_guard_live.db"
-    snap_db = data_dir / f"foundry_guard_live.db.{suffix}"
-    mk_file = data_dir / ".master.key"
-    snap_mk = data_dir / f".master.key.{suffix}"
+def image_short_id(image_id: str) -> str:
+    """`sha256:abcdef0123456789...` -> `abcdef012345` (12 hex/alnum chars, filesystem-safe)."""
+    raw = str(image_id or "").split(":", 1)[-1]
+    safe = "".join(ch for ch in raw if ch.isalnum() or ch in "-_")
+    return safe[:12]
+
+
+SNAPSHOT_KEEP_PER_KIND = 5
+
+
+def _prune_old_snapshots(data_dir: Path, pattern: str, keep: int = SNAPSHOT_KEEP_PER_KIND) -> None:
     try:
+        files = sorted(data_dir.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in files[keep:]:
+            if old.is_file() and not old.is_symlink():
+                old.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def snapshot_sqlite_and_master_key(data_dir: Path, suffix: str = "lkg", image_id: str = "") -> bool:
+    """Online SQLite `.backup()` + `.master.key` copy.
+
+    Writes `<file>.<suffix>-<image short id>` (traceable to the image that produced the data) when `image_id` is
+    known, AND always refreshes the legacy `<file>.<suffix>` name for compatibility with older restore tooling.
+    Returns False on ANY failure so callers can abort an update.
+    """
+    db_file = data_dir / "foundry_guard_live.db"
+    mk_file = data_dir / ".master.key"
+    short = image_short_id(image_id)
+    suffixes = [f"{suffix}-{short}", suffix] if short else [suffix]
+    try:
+        primary_db = data_dir / f"foundry_guard_live.db.{suffixes[0]}"
+        primary_mk = data_dir / f".master.key.{suffixes[0]}"
         if mk_file.is_file():
-            shutil.copy2(mk_file, snap_mk)
+            shutil.copy2(mk_file, primary_mk)
+            os.chmod(primary_mk, 0o600)
         if db_file.is_file():
             src = sqlite3.connect(str(db_file), timeout=10.0)
-            dst = sqlite3.connect(str(snap_db), timeout=10.0)
+            dst = sqlite3.connect(str(primary_db), timeout=10.0)
             try:
                 src.backup(dst)
             finally:
                 dst.close()
                 src.close()
+            chk = sqlite3.connect(str(primary_db), timeout=5.0)
+            try:
+                res = chk.execute("PRAGMA quick_check(1);").fetchone()
+            finally:
+                chk.close()
+            if not res or str(res[0]).lower() != "ok":
+                return False
+        for extra in suffixes[1:]:
+            if primary_db.is_file():
+                shutil.copy2(primary_db, data_dir / f"foundry_guard_live.db.{extra}")
+            if primary_mk.is_file():
+                shutil.copy2(primary_mk, data_dir / f".master.key.{extra}")
+                os.chmod(data_dir / f".master.key.{extra}", 0o600)
+        if short:
+            _prune_old_snapshots(data_dir, f"foundry_guard_live.db.{suffix}-*")
+            _prune_old_snapshots(data_dir, f".master.key.{suffix}-*")
         return True
     except Exception:
         return False
@@ -457,6 +541,35 @@ class GuardianController:
         self.target_url = target_url
         self.smoke_fn = smoke_fn
         self._last_spec: dict[str, Any] | None = None
+        self._missing_ticks = 0
+
+    def _safe_recreate(self, state: dict[str, Any], image_ref: str, spec: dict[str, Any], watchtower_enable: bool) -> bool:
+        """Recreates the target container; on failure falls back to `foundry-guard:last-known-good` and marks degraded."""
+        try:
+            self.docker.recreate_container_from_spec(self.target_container, image_ref, spec, watchtower_enable=watchtower_enable)
+            return True
+        except Exception as exc:
+            restored = bool(getattr(exc, "restored_previous", False))
+            if not restored and image_ref != "foundry-guard:last-known-good" and state.get("last_known_good_id"):
+                try:
+                    self.docker.recreate_container_from_spec(
+                        self.target_container, "foundry-guard:last-known-good", spec, watchtower_enable=False
+                    )
+                    restored = True
+                except Exception:
+                    restored = False
+            state["status"] = "degraded"
+            state["watchtower_temporarily_paused"] = True
+            state["events"].append(
+                {
+                    "ts": utc_now_iso(),
+                    "level": "error",
+                    "event": "recreate_failed",
+                    "detail": f"重建容器失败 ({str(exc)[:120]})；"
+                    + ("已立即用上一健康镜像/配置恢复服务" if restored else "恢复上一健康镜像也失败，需人工介入"),
+                }
+            )
+            return False
 
     def step_once(self, check_upstream: bool = False) -> dict[str, Any]:
         state = load_guardian_state(self.data_dir)
@@ -471,6 +584,33 @@ class GuardianController:
             save_guardian_state(self.data_dir, state)
 
         insp = self.docker.inspect_container(self.target_container)
+        if not insp:
+            # Target container vanished (e.g. a failed external recreate). Require 2 consecutive missing ticks so we never
+            # race a legitimate `docker compose up` recreation, then restore from the last known spec + LKG image.
+            self._missing_ticks += 1
+            if self._missing_ticks >= 2 and self._last_spec and state.get("last_known_good_id"):
+                ok_re = self._safe_recreate(state, "foundry-guard:last-known-good", self._last_spec, watchtower_enable=False)
+                if ok_re:
+                    state["current_image_id"] = str(state.get("last_known_good_id") or "")
+                    state["status"] = "degraded"
+                    state["watchtower_temporarily_paused"] = True
+                    state["events"].append(
+                        {
+                            "ts": utc_now_iso(),
+                            "level": "error",
+                            "event": "target_missing_recreated",
+                            "detail": f"目标容器 {self.target_container} 缺失，已用上一健康镜像与配置重建，待下一轮探针复核",
+                        }
+                    )
+                self._missing_ticks = 0
+            elif self._missing_ticks >= 2:
+                state["status"] = "degraded"
+                state["events"].append(
+                    {"ts": utc_now_iso(), "level": "error", "event": "target_missing", "detail": f"目标容器 {self.target_container} 缺失且无可用的历史配置，需人工介入"}
+                )
+            save_guardian_state(self.data_dir, state)
+            return state
+        self._missing_ticks = 0
         if insp:
             cur_img = str(insp.get("Image") or "")
             running = bool((insp.get("State") or {}).get("Running"))
@@ -481,16 +621,24 @@ class GuardianController:
                 rb_id = str(state.get("previous_good_id") or state.get("last_known_good_id") or "")
                 if rb_id:
                     state["status"] = "rolling_back"
+                    # Quarantine the image we are rolling back FROM so auto mode never silently re-upgrades to it.
+                    if cur_img and cur_img != rb_id:
+                        quar_rb = dict(state.get("quarantined_digests") or {})
+                        quar_rb[cur_img] = {"ts": now, "reason": "manual_rollback_by_admin"}
+                        state["quarantined_digests"] = quar_rb
                     save_guardian_state(self.data_dir, state)
-                    self.docker.recreate_container_from_spec(
-                        self.target_container, rb_tag, self._last_spec or insp, watchtower_enable=False
-                    )
+                    if not self._safe_recreate(state, rb_tag, self._last_spec or insp, watchtower_enable=False):
+                        save_guardian_state(self.data_dir, state)
+                        return state
                     ok_rb, info_rb = self.smoke_fn(self.target_url)
                     state["status"] = "rolled_back" if ok_rb else "degraded"
                     state["current_image_id"] = rb_id
                     state["watchtower_temporarily_paused"] = True
+                    if ok_rb:
+                        self.docker.tag_image(rb_id, "foundry-guard", "last-known-good")
+                        state["last_known_good_id"] = rb_id
                     state["events"].append(
-                        {"ts": utc_now_iso(), "level": "warn", "event": "manual_rollback", "detail": f"已手动回退至 {rb_id[:19]} ({info_rb.get('summary', '')})"}
+                        {"ts": utc_now_iso(), "level": "warn", "event": "manual_rollback", "detail": f"已手动回退至 {rb_id[:19]} ({info_rb.get('summary', '')})，并隔离 {cur_img[:19]}"}
                     )
                     save_guardian_state(self.data_dir, state)
                     return state
@@ -515,7 +663,10 @@ class GuardianController:
                             }
                         )
                     self.docker.tag_image(cur_img, "foundry-guard", "last-known-good")
-                    snapshot_sqlite_and_master_key(self.data_dir, "lkg")
+                    if not snapshot_sqlite_and_master_key(self.data_dir, "lkg", image_id=cur_img):
+                        state["events"].append(
+                            {"ts": now, "level": "warn", "event": "snapshot_failed", "detail": "LKG 数据快照失败 (SQLite/.master.key)，后续升级将被阻止直至快照成功"}
+                        )
                     state["current_image_id"] = cur_img
                     state["last_known_good_id"] = cur_img
                     state["current_version"] = str(info.get("version") or state.get("current_version") or "")
@@ -532,15 +683,10 @@ class GuardianController:
                         quar[cur_img] = {"ts": now, "reason": reason}
                         state["quarantined_digests"] = quar
                         restore_sqlite_if_corrupted(self.data_dir, "lkg")
-                        self.docker.recreate_container_from_spec(
-                            self.target_container,
-                            "foundry-guard:last-known-good",
-                            self._last_spec or insp,
-                            watchtower_enable=False,
-                        )
+                        rb_ok = self._safe_recreate(state, "foundry-guard:last-known-good", self._last_spec or insp, watchtower_enable=False)
                         state["current_image_id"] = lkg_id
                         state["watchtower_temporarily_paused"] = True
-                        state["status"] = "rolled_back_protected"
+                        state["status"] = "rolled_back_protected" if rb_ok else "degraded"
                         state["events"].append(
                             {
                                 "ts": utc_now_iso(),
@@ -556,13 +702,19 @@ class GuardianController:
         # Upstream GHCR poll on interval OR immediate Web UI `check_now`
         if (check_upstream or cmd == "check_now") and insp:
             state["last_checked_at"] = utc_now_iso()
+            is_pinned_mode = str(state.get("update_policy") or "auto") == "pinned"
             try:
+                if is_pinned_mode and cmd != "check_now":
+                    # Pinned: NEVER pull `:latest`. Only compare the remote manifest digest (no download) if the
+                    # Docker client supports it; otherwise skip the upstream check entirely.
+                    self._pinned_detect_only(state)
+                    save_guardian_state(self.data_dir, state)
+                    return state
                 self.docker.pull_image(self.target_image)
                 remote_img = self.docker.inspect_image(self.target_image)
                 remote_id = str((remote_img or {}).get("Id") or "")
                 quar_map = dict(state.get("quarantined_digests") or {})
                 if remote_id and remote_id != state.get("current_image_id"):
-                    is_pinned_mode = str(state.get("update_policy") or "auto") == "pinned"
                     if remote_id in quar_map:
                         state["events"].append(
                             {"ts": utc_now_iso(), "level": "warn", "event": "skip_quarantined", "detail": f"跳过已隔离的故障镜像 {remote_id[:19]}"}
@@ -578,16 +730,26 @@ class GuardianController:
                                     "detail": f"检测到新镜像 {remote_id[:19]} 待管理员批准升级 (当前为稳健锁定模式)",
                                 }
                             )
+                    elif not snapshot_sqlite_and_master_key(
+                        self.data_dir, "lkg", image_id=str(state.get("current_image_id") or "")
+                    ):
+                        # (a) Never upgrade without a verified data snapshot to roll back to.
+                        state["events"].append(
+                            {
+                                "ts": utc_now_iso(),
+                                "level": "error",
+                                "event": "upgrade_aborted_snapshot_failed",
+                                "detail": f"升级前 SQLite/.master.key 快照失败，已中止升级至 {remote_id[:19]}",
+                            }
+                        )
                     else:
-                        snapshot_sqlite_and_master_key(self.data_dir, "lkg")
                         state["status"] = "upgrading"
                         save_guardian_state(self.data_dir, state)
-                        self.docker.recreate_container_from_spec(
-                            self.target_container,
-                            self.target_image,
-                            self._last_spec or insp,
-                            watchtower_enable=(not is_pinned_mode),
-                        )
+                        if not self._safe_recreate(state, self.target_image, self._last_spec or insp, watchtower_enable=(not is_pinned_mode)):
+                            quar_map[remote_id] = {"ts": utc_now_iso(), "reason": "container_create_failed"}
+                            state["quarantined_digests"] = quar_map
+                            save_guardian_state(self.data_dir, state)
+                            return state
                         ok_up, info_up = self.smoke_fn(self.target_url)
                         if ok_up:
                             prev_lkg = str(state.get("last_known_good_id") or "")
@@ -614,15 +776,12 @@ class GuardianController:
                             state["quarantined_digests"] = quar_map
                             if lkg_id:
                                 restore_sqlite_if_corrupted(self.data_dir, "lkg")
-                                self.docker.recreate_container_from_spec(
-                                    self.target_container,
-                                    "foundry-guard:last-known-good",
-                                    self._last_spec or insp,
-                                    watchtower_enable=False,
+                                rb_ok2 = self._safe_recreate(
+                                    state, "foundry-guard:last-known-good", self._last_spec or insp, watchtower_enable=False
                                 )
                                 state["current_image_id"] = lkg_id
                                 state["watchtower_temporarily_paused"] = True
-                                state["status"] = "rolled_back_protected"
+                                state["status"] = "rolled_back_protected" if rb_ok2 else "degraded"
                                 state["events"].append(
                                     {"ts": utc_now_iso(), "level": "error", "event": "auto_rollback", "detail": f"新镜像探针未过 ({reason_up})，已秒级回退至 {lkg_id[:19]}"}
                                 )
@@ -633,6 +792,39 @@ class GuardianController:
 
         save_guardian_state(self.data_dir, state)
         return state
+
+    def _pinned_detect_only(self, state: dict[str, Any]) -> None:
+        probe = getattr(self.docker, "inspect_remote_digest", None)
+        if not callable(probe):
+            state["events"].append(
+                {"ts": utc_now_iso(), "level": "info", "event": "pinned_upstream_check_skipped", "detail": "稳健锁定模式：客户端不支持远端清单查询，跳过上游检测 (不拉取 :latest)"}
+            )
+            return
+        remote_digest = str(probe(self.target_image) or "")
+        if not remote_digest:
+            return
+        cur_id = str(state.get("current_image_id") or "")
+        local_digests: list[str] = []
+        try:
+            cur_img_meta = self.docker.inspect_image(cur_id) if cur_id else None
+            local_digests = [str(d) for d in ((cur_img_meta or {}).get("RepoDigests") or [])]
+        except Exception:
+            local_digests = []
+        if any(d.endswith(f"@{remote_digest}") for d in local_digests):
+            return  # running image already IS the remote manifest
+        quar_map = dict(state.get("quarantined_digests") or {})
+        if remote_digest in quar_map:
+            return
+        if state.get("available_upstream_id") != remote_digest:
+            state["available_upstream_id"] = remote_digest
+            state["events"].append(
+                {
+                    "ts": utc_now_iso(),
+                    "level": "info",
+                    "event": "update_available_pinned",
+                    "detail": f"检测到新镜像清单 {remote_digest[:19]} 待管理员批准升级 (稳健锁定模式，未拉取)",
+                }
+            )
 
 
 def main() -> None:

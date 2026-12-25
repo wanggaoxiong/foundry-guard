@@ -17,7 +17,7 @@ from typing import Any
 import httpx
 
 from .alerts_and_guardrails import AlertAndGuardrailEngine
-from .database import Database, utc_now_iso
+from .database import UNMAPPED_GATEWAY_TEAM, Database, unverified_gateway_identity, utc_now_iso
 from .pricing_and_telemetry import TelemetryEngine
 from .security_and_azure import (
     AzureFoundryControlEngine,
@@ -27,6 +27,46 @@ from .security_and_azure import (
 )
 
 logger = logging.getLogger("foundry_guard.collectors")
+
+
+def _parse_gateway_timestamp_utc(raw_ts: Any) -> str | None:
+    """
+    Parses LiteLLM `startTime` / `created_at` (ISO-8601 with `Z`, `+08:00`, space separator or naive) into a UTC
+    `YYYY-MM-DDTHH:MM:SS+00:00` string. Naive timestamps are treated as UTC. Returns None when unparseable.
+    """
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+        try:
+            ts_num = float(raw_ts)
+            if ts_num > 1e12:  # epoch milliseconds
+                ts_num /= 1000.0
+            if ts_num > 1_000_000_000:
+                return datetime.fromtimestamp(ts_num, tz=timezone.utc).replace(microsecond=0).isoformat()
+        except (OverflowError, OSError, ValueError):
+            return None
+        return None
+    if not isinstance(raw_ts, str):
+        return None
+    norm = raw_ts.strip()
+    if len(norm) < 10:
+        return None
+    if norm.endswith(("Z", "z")):
+        norm = norm[:-1] + "+00:00"
+    if len(norm) > 10 and norm[10] == " ":
+        norm = norm[:10] + "T" + norm[11:]
+    # Python 3.10 fromisoformat only accepts 0/3/6 fractional digits -> normalize fractional seconds to 6 digits
+    m_frac = re.match(r"^(.*T\d{2}:\d{2}:\d{2})\.(\d+)(.*)$", norm)
+    if m_frac:
+        norm = f"{m_frac.group(1)}.{(m_frac.group(2) + '000000')[:6]}{m_frac.group(3)}"
+    # Accept compact offsets like +0800 -> +08:00
+    m_off = re.match(r"^(.*[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)([+-]\d{2})(\d{2})$", norm)
+    if m_off:
+        norm = f"{m_off.group(1)}{m_off.group(2)}:{m_off.group(3)}"
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError:
+        return None
+    dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    return dt.replace(microsecond=0).isoformat()
 
 
 def _parse_foundry_resource_from_url(api_base: str) -> str:
@@ -365,18 +405,31 @@ class OmniTelemetryCollector:
                 }
 
             meta = item.get("metadata") or (item.get("litellm_params") or {}).get("metadata") or {}
-            raw_litellm_user = str(item.get("user") or meta.get("user_api_key_user_email") or meta.get("principal_email") or "")
-            raw_litellm_alias = str(meta.get("user_api_key_alias") or "")
-            mapped_p = self.db.resolve_principal_from_gateway_log(raw_litellm_user, raw_litellm_alias)
+            if not isinstance(meta, dict):
+                meta = {}
+            # Server-side key identity ONLY (set by LiteLLM from the authenticated key FG issued) -> may map to a principal.
+            srv_alias = str(meta.get("user_api_key_alias") or "")
+            srv_user_id = str(meta.get("user_api_key_user_id") or "")
+            srv_key_hash = str(meta.get("user_api_key_hash") or meta.get("user_api_key") or item.get("api_key") or "")
+            mapped_p = self.db.resolve_principal_from_litellm_key(
+                key_alias=srv_alias,
+                key_user_id=srv_user_id,
+                key_hash=srv_key_hash,
+            )
             if mapped_p:
                 email, team = mapped_p
             else:
-                email = str(
-                    raw_litellm_user
-                    or raw_litellm_alias
-                    or "litellm-caller@gateway"
+                # Client-supplied free text (`user`, request `metadata.principal_email`, ...) is spoofable -> never a real principal.
+                raw_claim = str(
+                    item.get("user")
+                    or meta.get("user_api_key_user_email")
+                    or meta.get("principal_email")
+                    or srv_alias
+                    or srv_user_id
+                    or ""
                 )
-                team = str(item.get("team_id") or meta.get("user_api_key_team_alias") or "LiteLLM Gateway")
+                email = unverified_gateway_identity(raw_claim, fallback="litellm-caller")
+                team = UNMAPPED_GATEWAY_TEAM
             client_ip = str(meta.get("requester_ip_address") or item.get("requester_ip_address") or "10.0.0.1")
             dep_name = str(item.get("model") or item.get("model_group") or "gpt-5.4").replace("azure/", "").replace("openai/", "")
             model_name = dep_lookup[dep_name][2] if dep_name in dep_lookup else dep_name
@@ -430,7 +483,7 @@ class OmniTelemetryCollector:
             latency_ms = int(float(item.get("response_time") or 0.85) * (1000 if float(item.get("response_time") or 0.85) < 60 else 1))
             ttft_ms = max(40, int(latency_ms * 0.28))
             raw_ts = item.get("startTime") or item.get("created_at")
-            override_ts = str(raw_ts)[:19] + "+00:00" if isinstance(raw_ts, str) and len(raw_ts) >= 19 else None
+            override_ts = _parse_gateway_timestamp_utc(raw_ts)
 
             rec = self.telemetry.record_invocation(
                 principal_email=email,
@@ -565,7 +618,7 @@ class OmniTelemetryCollector:
                             if (local_dir / "docker-compose.yml").is_file() and dk_prefix:
                                 pg_log_sql = (
                                     "SELECT COALESCE(json_agg(t), '[]'::json) FROM ("
-                                    "SELECT l.id, l.created_at, l.type, l.username, l.token_name, l.model_name, "
+                                    "SELECT l.id, l.created_at, l.type, l.user_id, l.username, l.token_id, l.token_name, l.model_name, "
                                     "l.prompt_tokens, l.completion_tokens, l.channel, COALESCE(c.name, '') AS channel_name, "
                                     "l.other, l.ip, l.use_time "
                                     "FROM logs l LEFT JOIN channels c ON l.channel = c.id "
@@ -650,14 +703,20 @@ class OmniTelemetryCollector:
 
             raw_uname = str(item.get("username") or "")
             raw_tname = str(item.get("token_name") or "")
-            mapped_np = self.db.resolve_principal_from_gateway_log(raw_uname, raw_tname)
+            # Only tokens FG itself minted (`fg:<email>` under NewAPI user 1, or the stored numeric token id) map to a principal.
+            mapped_np = self.db.resolve_principal_from_newapi_token(
+                token_name=raw_tname,
+                token_id=item.get("token_id"),
+                node_id=node_id,
+                newapi_user_id=item.get("user_id"),
+            )
             if mapped_np:
                 email, mapped_team = mapped_np
                 team_label = f"{mapped_team} · NewAPI"
             else:
-                username = raw_tname or raw_uname or "newapi-user"
-                email = username if "@" in username else f"{username}@newapi.gateway"
-                team_label = f"NewAPI ({item.get('channel_name') or item.get('channel') or 'Channel'})"
+                # Arbitrary NewAPI token names / usernames are user-chosen free text -> never a real principal.
+                email = unverified_gateway_identity(raw_tname or raw_uname, fallback="newapi-user")
+                team_label = UNMAPPED_GATEWAY_TEAM
             ip_addr = str(item.get("ip") or "10.0.0.2")
             model_name = str(item.get("model_name") or "gpt-5.4")
             prompt_toks = int(item.get("prompt_tokens") or 0)

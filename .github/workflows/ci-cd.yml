@@ -12,9 +12,9 @@ on:
         required: false
         default: ""
 
+# Least privilege by default; write scopes are granted only on the publish job below.
 permissions:
   contents: read
-  packages: write
 
 jobs:
   iron-gate-ci:
@@ -91,6 +91,11 @@ jobs:
     needs: iron-gate-ci
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -171,6 +176,7 @@ jobs:
           docker rm -f fg-ci-smoke
 
       - name: Push verified production image (:latest + :sha-* + :vYYYYMMDD-sha)
+        id: push
         run: |
           IMAGE="${{ steps.tag.outputs.image }}"
           docker tag foundry-guard:ci-candidate "${IMAGE}:latest"
@@ -181,3 +187,17 @@ jobs:
             docker push "${IMAGE}:${{ steps.tag.outputs.immutable_tag }}"
           fi
           docker push "${IMAGE}:latest"
+          # All tags above point at the same manifest; resolve its registry digest for provenance.
+          DIGEST="$(docker buildx imagetools inspect "${IMAGE}:latest" --format '{{json .Manifest}}' | jq -r '.digest')"
+          if ! echo "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "Could not resolve pushed image digest (got: ${DIGEST})" >&2
+            exit 1
+          fi
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance (SLSA) for pushed GHCR image
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-name: ${{ steps.tag.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true

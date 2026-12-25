@@ -556,7 +556,7 @@ export const OmniVoiceCapsule: React.FC<Props> = ({ onNavigateTab, onRefreshAll 
                   <ul className="space-y-1.5">
                     {response.blueprint.steps.map((step, idx) => (
                       <li key={idx} className="flex items-start gap-2 text-[12px] text-[#515154]">
-                        <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-white text-[10px] font-mono-tabular border border-black/10">
+                        <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-white text-[11px] font-mono-tabular border border-black/10">
                           {idx + 1}
                         </span>
                         <span>{step}</span>

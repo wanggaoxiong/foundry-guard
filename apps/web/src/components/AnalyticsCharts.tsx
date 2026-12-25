@@ -2,7 +2,7 @@ import React, { useMemo, useState } from "react";
 import { BarChart3, Calculator, Check, ChevronDown, ChevronUp, List, PieChart, SlidersHorizontal, TrendingUp } from "lucide-react";
 import { apiFetch, formatNumber, formatUsd } from "../lib/api";
 import type { ModelBreakdownRow, PathFilter, PulseSummary, TimeSeriesBucket, TimeSeriesMeta } from "../types/api";
-import { ActionButton, HelpTip } from "./ActionPrimitives";
+import { ActionButton, EstimateBadge, HelpTip } from "./ActionPrimitives";
 
 const SLICE_PALETTE = ["#0071E3", "#10B981", "#6366F1", "#F59E0B", "#1D1D1F", "#EC4899", "#14B8A6"];
 
@@ -294,12 +294,12 @@ export const TrendTimeSeriesCard: React.FC<{
               />
             </h3>
           </div>
-          <div className="mt-1 flex flex-wrap items-center gap-2 text-[11.5px] text-[#86868B]">
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-[12px] text-[#86868B]">
             <span>
               当前粒度：{stepUnitLabel}聚合 · 时区：{useLocalTz ? "本地时间" : "UTC"}
             </span>
             {onSelectStepMinutes && availSteps.length > 1 && (
-              <div className="inline-flex flex-wrap items-center gap-0.5 rounded-lg bg-[#F5F5F7] p-0.5 font-mono-tabular text-[10.5px]">
+              <div className="inline-flex flex-wrap items-center gap-0.5 rounded-lg bg-[#F5F5F7] p-0.5 font-mono-tabular text-[11px]">
                 <button
                   type="button"
                   onClick={() => onSelectStepMinutes(null)}
@@ -324,7 +324,7 @@ export const TrendTimeSeriesCard: React.FC<{
               </div>
             )}
             {effStepMins < 15 && (pathFilter === "all" || pathFilter === "direct") && (
-              <span className="text-[10.5px] text-[#86868B]">
+              <span className="text-[11px] text-[#86868B]">
                 (注：云端直连按 Azure 15m 桶对齐，受控网关精确到分钟)
               </span>
             )}
@@ -411,8 +411,11 @@ export const TrendTimeSeriesCard: React.FC<{
       {/* Explicit Numeric Reference Strip + Inline 4D Sub-Counts */}
       <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 rounded-2xl bg-[#F5F5F7]/80 p-3">
         <div className="rounded-xl bg-white px-3.5 py-2.5 border border-black/[0.04]">
-          <div className="text-[11px] text-[#86868B]">当前视角实付 / 缓存省</div>
-          <div className="mt-0.5 flex items-baseline gap-2 font-mono-tabular">
+          <div className="text-[11px] text-[#86868B]">
+            当前视角成本 / 缓存省
+            <EstimateBadge />
+          </div>
+          <div className="mt-0.5 flex items-baseline gap-2 tabular-nums">
             <span className="text-[18px] font-semibold text-[#1D1D1F]">{formatUsd(w.total_cost_usd)}</span>
             {w.cache_savings_usd > 0 ? (
               <span className="text-[11px] font-medium text-indigo-600">省 {formatUsd(w.cache_savings_usd)}</span>
@@ -428,10 +431,10 @@ export const TrendTimeSeriesCard: React.FC<{
             <span className="text-[18px] font-semibold text-[#1D1D1F]">{periodSum}</span>
             <span className="text-[11px] text-[#86868B] whitespace-nowrap">{w.total_requests} 有效请求</span>
             {(w.empty_probes_excluded || 0) > 0 && (
-              <span className="text-[10px] text-[#86868B] whitespace-nowrap">· 已剥离 {w.empty_probes_excluded} 空探针</span>
+              <span className="text-[11px] text-[#86868B] whitespace-nowrap">· 已剥离 {w.empty_probes_excluded} 空探针</span>
             )}
           </div>
-          <div className="mt-0.5 font-mono-tabular text-[9.5px] text-[#86868B] truncate">
+          <div className="mt-0.5 font-mono-tabular text-[11px] text-[#86868B] truncate">
             In {formatNumber(w.uncached_input_tokens)} · CR {formatNumber(w.cache_read_tokens)} · CW {formatNumber(w.cache_write_tokens)} · Out {formatNumber(w.output_tokens)}
           </div>
         </div>
@@ -443,7 +446,7 @@ export const TrendTimeSeriesCard: React.FC<{
               {rawPeak > 0 ? formatMetricFull(rawPeak) : "—"}
             </span>
           </div>
-          <div className="mt-0.5 font-mono-tabular text-[10px] text-[#86868B] truncate">
+          <div className="mt-0.5 font-mono-tabular text-[11px] text-[#86868B] truncate">
             {peakBucket && rawPeak > 0
               ? `@ ${formatBucketClock(peakBucket.bucket_iso, peakBucket.label, useLocalTz, showDateInTick, effStepMins)} · 均 ${avgPerSlot}`
               : `均 ${avgPerSlot}`}
@@ -481,7 +484,7 @@ export const TrendTimeSeriesCard: React.FC<{
               >
                 <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ backgroundColor: s.color }} />
                 <span className="font-sans font-medium">{s.label}</span>
-                <span className="text-[10.5px] text-[#515154]">{formatMetricCompact(sumVal)}</span>
+                <span className="text-[11px] text-[#515154]">{formatMetricCompact(sumVal)}</span>
               </button>
             );
           })}
@@ -489,7 +492,7 @@ export const TrendTimeSeriesCard: React.FC<{
             <button
               type="button"
               onClick={() => setHiddenSeries(new Set())}
-              className="rounded-full px-2 py-0.5 text-[10.5px] font-sans text-[#0071E3] hover:underline"
+              className="rounded-full px-2 py-0.5 text-[11px] font-sans text-[#0071E3] hover:underline"
             >
               恢复全部维度
             </button>
@@ -539,7 +542,7 @@ export const TrendTimeSeriesCard: React.FC<{
                   x={PAD_L - 8}
                   y={gy + 3.5}
                   textAnchor="end"
-                  className="fill-[#86868B] text-[10px] font-mono-tabular"
+                  className="fill-[#86868B] text-[11px] font-mono-tabular"
                 >
                   {formatMetricCompact(tickVal)}
                 </text>
@@ -610,7 +613,7 @@ export const TrendTimeSeriesCard: React.FC<{
                   x={clampedX + boxW / 2}
                   y={pillY + 11}
                   textAnchor="middle"
-                  className="fill-white text-[9.5px] font-mono-tabular font-medium"
+                  className="fill-white text-[11px] font-mono-tabular font-medium"
                 >
                   {labelTxt}
                 </text>
@@ -639,7 +642,7 @@ export const TrendTimeSeriesCard: React.FC<{
                   </>
                 )}
                 {showTick && (
-                  <text x={x} y={H - 7} textAnchor="middle" className="fill-[#86868B] text-[10px] font-mono-tabular">
+                  <text x={x} y={H - 7} textAnchor="middle" className="fill-[#86868B] text-[11px] font-mono-tabular">
                     {formatBucketClock(b.bucket_iso, b.label, useLocalTz, showDateInTick, effStepMins)}
                   </text>
                 )}
@@ -854,7 +857,7 @@ export const Model4DBreakdownCard: React.FC<{
                           {(m.paths || []).map((p) => (
                             <span
                               key={p}
-                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                              className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
                                 p === "direct"
                                   ? "bg-emerald-500/12 text-emerald-800"
                                   : p === "builtin"
@@ -877,7 +880,7 @@ export const Model4DBreakdownCard: React.FC<{
                           ))}
                           {m.pricing_tier_badge && (
                             <span
-                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                              className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
                                 (m.long_context_calls || 0) > 0
                                   ? "bg-purple-500/15 text-purple-900"
                                   : m.pricing_tier_badge.includes("近")
@@ -898,7 +901,7 @@ export const Model4DBreakdownCard: React.FC<{
                       <td className="px-3 py-3 text-right font-mono-tabular">
                         <div className="font-semibold text-[#1D1D1F]">{m.calls}</div>
                         {(m.zero_token_calls || 0) > 0 && (
-                          <div className="text-[10px] text-[#86868B]" title="已从主调用数与趋势图中剥离 0-token 控制面同步/连接预检，不污染真实推理次数">
+                          <div className="text-[11px] text-[#86868B]" title="已从主调用数与趋势图中剥离 0-token 控制面同步/连接预检，不污染真实推理次数">
                             {m.total_tokens === 0 ? "0-tok 预检/探针" : `已剥离 ${m.zero_token_calls} 空探针`}
                           </div>
                         )}
@@ -906,7 +909,7 @@ export const Model4DBreakdownCard: React.FC<{
 
                       <td className="px-3 py-3 text-right font-mono-tabular">
                         <div className="font-medium text-[#1D1D1F]">{formatNumber(m.uncached_input_tokens)}</div>
-                        <div className="text-[10px] text-[#86868B]">
+                        <div className="text-[11px] text-[#86868B]">
                           {formatUsd(inCost)} <span className="opacity-80">@ ${r.input_per_1m}/M</span>
                         </div>
                       </td>
@@ -915,7 +918,7 @@ export const Model4DBreakdownCard: React.FC<{
                         <div className={`font-medium ${m.cache_read_tokens > 0 ? "text-indigo-600" : "text-[#86868B]"}`}>
                           {formatNumber(m.cache_read_tokens)}
                         </div>
-                        <div className="text-[10px] text-[#86868B]">
+                        <div className="text-[11px] text-[#86868B]">
                           {formatUsd(crCost)} <span className="opacity-80">@ ${r.cache_read_per_1m}/M</span>
                         </div>
                       </td>
@@ -924,14 +927,14 @@ export const Model4DBreakdownCard: React.FC<{
                         <div className={`font-medium ${m.cache_write_tokens > 0 ? "text-amber-700" : "text-[#86868B]"}`}>
                           {formatNumber(m.cache_write_tokens)}
                         </div>
-                        <div className="text-[10px] text-[#86868B]">
+                        <div className="text-[11px] text-[#86868B]">
                           {formatUsd(cwCost)} <span className="opacity-80">@ ${r.cache_write_per_1m}/M</span>
                         </div>
                       </td>
 
                       <td className="px-3 py-3 text-right font-mono-tabular">
                         <div className="font-medium text-[#0071E3]">{formatNumber(m.output_tokens)}</div>
-                        <div className="text-[10px] text-[#86868B]">
+                        <div className="text-[11px] text-[#86868B]">
                           {formatUsd(outCost)} <span className="opacity-80">@ ${r.output_per_1m}/M</span>
                         </div>
                       </td>
@@ -946,7 +949,7 @@ export const Model4DBreakdownCard: React.FC<{
                           )}
                         </div>
                         <div className="mt-0.5 flex items-center justify-end gap-1">
-                          <span className={`rounded px-1.5 py-0.5 font-sans text-[10px] font-medium ${badge.cls}`}>
+                          <span className={`rounded px-1.5 py-0.5 font-sans text-[11px] font-medium ${badge.cls}`}>
                             {badge.text}
                           </span>
                         </div>
@@ -959,7 +962,7 @@ export const Model4DBreakdownCard: React.FC<{
                         <td colSpan={7} className="px-5 py-3.5">
                           <div className="space-y-2.5">
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-[#1D1D1F]">
+                              <div className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#1D1D1F]">
                                 <Calculator className="h-3.5 w-3.5 text-[#0071E3]" /> {m.model_name} 精确四维计费算式核验
                               </div>
                               <div className="font-mono-tabular text-[11px] text-[#515154]">
@@ -991,7 +994,7 @@ export const Model4DBreakdownCard: React.FC<{
                                   ] as const
                                 ).map(([field, lbl]) => (
                                   <label key={field} className="block">
-                                    <span className="block text-[10px] text-[#86868B]">{lbl}</span>
+                                    <span className="block text-[11px] text-[#86868B]">{lbl}</span>
                                     <input
                                       type="number"
                                       step="0.01"
@@ -1003,7 +1006,7 @@ export const Model4DBreakdownCard: React.FC<{
                                   </label>
                                 ))}
                                 <label className="block" title="单次请求输入超过该千 Token 数时自动切换长程高阶单价（官方 GPT 默认 272K，Claude 200K；填 0 代表不设跳档）">
-                                  <span className="block text-[10px] text-purple-700 font-medium">单笔长程线(K)</span>
+                                  <span className="block text-[11px] text-purple-700 font-medium">单笔长程线(K)</span>
                                   <input
                                     type="number"
                                     step="1"
@@ -1014,7 +1017,7 @@ export const Model4DBreakdownCard: React.FC<{
                                   />
                                 </label>
                                 <label className="block" title="单次请求跨越长程阈值后的输入/缓存单价倍率（如 2.0x 代表整笔输入翻倍、输出 1.5x）">
-                                  <span className="block text-[10px] text-purple-700 font-medium">长程倍率</span>
+                                  <span className="block text-[11px] text-purple-700 font-medium">长程倍率</span>
                                   <input
                                     type="number"
                                     step="0.1"
@@ -1260,13 +1263,13 @@ export const MultiDimensionBreakdownCard: React.FC<{
                 })()}
               </svg>
               <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center px-3">
-                <div className="text-[10px] text-[#86868B] truncate max-w-28">
+                <div className="text-[11px] text-[#86868B] truncate max-w-28">
                   {activeHovered ? activeHovered.label.replace("⚡ 云端直连旁路 · ", "") : "视角合计"}
                 </div>
-                <div className="text-[15px] font-semibold font-mono-tabular text-[#1D1D1F]">
+                <div className="text-[15px] font-semibold tabular-nums text-[#1D1D1F]" title="由 Foundry Guard 按价目表估算，非 Azure 账单">
                   {formatUsd(activeHovered ? activeHovered.cost_usd : totalMetric.sumCost)}
                 </div>
-                <div className="text-[10px] font-mono-tabular text-[#515154]">
+                <div className="text-[11px] font-mono-tabular text-[#515154]">
                   {activeHovered
                     ? `${Math.round(
                         ((totalMetric.useTokensAsWeight ? activeHovered.tokens : activeHovered.cost_usd) /
@@ -1299,7 +1302,7 @@ export const MultiDimensionBreakdownCard: React.FC<{
                       <div className="truncate">
                         <span className="font-medium text-[#1D1D1F]">{s.label}</span>
                         {s.badge && (
-                          <span className="ml-1.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-800">
+                          <span className="ml-1.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-800">
                             {s.badge}
                           </span>
                         )}
@@ -1358,7 +1361,7 @@ export const MultiDimensionBreakdownCard: React.FC<{
                 </div>
                 <div className="text-right font-mono-tabular shrink-0">
                   <div className="text-[12px] font-semibold text-[#1D1D1F]">{formatUsd(s.cost_usd)}</div>
-                  <div className="text-[10px] text-[#86868B]">{formatNumber(s.tokens)} tok</div>
+                  <div className="text-[11px] text-[#86868B]">{formatNumber(s.tokens)} tok</div>
                 </div>
               </div>
             ))}

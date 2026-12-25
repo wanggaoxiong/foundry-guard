@@ -1,8 +1,9 @@
 # ==============================================================================
 # Foundry Guard — Unattended Production CI/CD Stack (Docker Compose v2)
 # GitHub Actions (4-Point Smoke Gate) -> GHCR (:latest + :sha-*)
-# -> Watchtower (Label + Scope Whitelist: NEVER touches LiteLLM / NewAPI / Tunnel)
-# -> fg-guardian Sidecar (<5s Auto-Rollback + SQLite/.master.key Backup + Quarantine)
+# -> fg-guardian Sidecar = the SINGLE updater (<5s Auto-Rollback + SQLite/.master.key Backup + Quarantine)
+# -> Watchtower is OPT-IN only (`--profile watchtower` / FG_ENABLE_WATCHTOWER=true in fg-deploy.sh);
+#    running two updaters races the guardian's rollback/quarantine logic.
 #
 # Quick Start / Seamless Upgrade from systemd on Ubuntu VM:
 #   ./fg-deploy.sh up
@@ -53,12 +54,15 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # Watchtower: nickfedor/watchtower supports Ubuntu 24.04 Docker Engine API 1.44+
+  # Watchtower (OPT-IN, disabled by default): fg-guardian is the single updater.
+  # Enable only via `docker compose --profile watchtower ...` (fg-deploy.sh: FG_ENABLE_WATCHTOWER=true).
+  # nickfedor/watchtower supports Ubuntu 24.04 Docker Engine API 1.44+
   # Strictly locked via WATCHTOWER_LABEL_ENABLE=true + WATCHTOWER_SCOPE=foundry-guard
   # so co-located LiteLLM, NewAPI, and Cloudflared containers are NEVER restarted!
   watchtower:
     image: nickfedor/watchtower:latest
     container_name: foundry-guard-watchtower
+    profiles: ["watchtower"]
     restart: always
     depends_on:
       - foundry-guard

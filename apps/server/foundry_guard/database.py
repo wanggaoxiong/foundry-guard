@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -16,12 +17,37 @@ from typing import Any, Iterator
 from .crypto_and_redaction import ENC_PREFIX, EnvelopeCipher
 
 
+_LOG = logging.getLogger("foundry_guard.database")
+
+# Monotonic on-disk schema version stamped into `PRAGMA user_version` after additive migrations run.
+# Bump whenever a new additive migration is appended to `_init_schema` (never lower it).
+#   1 = v6.6 go-live: request_ledger.{requested_model, rate_source, usage_source, is_probe} + principal VK hash indexes
+SCHEMA_VERSION: int = 1
+
+
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
 def hash_virtual_key(raw_vk: str) -> str:
     return hashlib.sha256(raw_vk.encode("utf-8")).hexdigest()
+
+
+UNMAPPED_GATEWAY_TEAM = "External / Unmapped (gateway)"
+UNVERIFIED_IDENTITY_PREFIX = "unverified:"
+
+
+def unverified_gateway_identity(raw: str, fallback: str = "anonymous") -> str:
+    """
+    Labels a client-supplied (spoofable) gateway identity so it can NEVER collide with a real principal's
+    `principal_email` (budgets, freeze rules, personal dashboards all key on the exact email).
+    """
+    clean = re.sub(r"[\x00-\x1f\x7f]", "", str(raw or "")).strip() or fallback
+    clean = clean[:120]
+    # Never let a spoofed identity masquerade as an internal gateway bridge hop (`*@gateway-bridge.local`)
+    if clean.lower().endswith("@gateway-bridge.local"):
+        clean = clean[: -len("@gateway-bridge.local")] + "@gateway-bridge.invalid"
+    return f"{UNVERIFIED_IDENTITY_PREFIX}{clean}"
 
 
 SENSITIVE_SETTINGS_FIELDS: dict[str, tuple[str, ...]] = {
@@ -269,6 +295,19 @@ class Database:
 
     def _init_schema(self) -> None:
         with self.connect() as conn:
+            try:
+                opened_user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            except Exception:
+                opened_user_version = 0
+            self._opened_user_version = opened_user_version
+            if opened_user_version > SCHEMA_VERSION:
+                _LOG.warning(
+                    "Foundry Guard database %s has schema user_version=%s which is NEWER than this code (SCHEMA_VERSION=%s). "
+                    "Running in compatibility mode; do not downgrade migrations.",
+                    self.db_path,
+                    opened_user_version,
+                    SCHEMA_VERSION,
+                )
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS foundry_resources (
@@ -895,6 +934,19 @@ class Database:
             rl_cols = {r["name"] for r in conn.execute("PRAGMA table_info(request_ledger)").fetchall()}
             if "service_tier" not in rl_cols:
                 conn.execute("ALTER TABLE request_ledger ADD COLUMN service_tier TEXT NOT NULL DEFAULT 'default'")
+            # v6.6 go-live ledger provenance columns (requested vs routed model, pricing source, usage provenance, synthetic probe flag)
+            for col_name, col_def in [
+                ("requested_model", "TEXT NOT NULL DEFAULT ''"),
+                ("rate_source", "TEXT NOT NULL DEFAULT ''"),
+                ("usage_source", "TEXT NOT NULL DEFAULT ''"),
+                ("is_probe", "INTEGER NOT NULL DEFAULT 0"),
+            ]:
+                if col_name not in rl_cols:
+                    conn.execute(f"ALTER TABLE request_ledger ADD COLUMN {col_name} {col_def}")
+
+            # O(log n) Virtual Key lookup (replaces full `principals` table scan on every proxied request)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_principals_vk_hash ON principals(virtual_key_hash)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_principals_prev_vk_hash ON principals(prev_virtual_key_hash)")
 
             bt_cols = {r["name"] for r in conn.execute("PRAGMA table_info(cloud_direct_bucket_tiers)").fetchall()}
             if "max_prompt_tokens" not in bt_cols:
@@ -991,6 +1043,23 @@ class Database:
                     except Exception:
                         pass
 
+            # Stamp schema version only AFTER all additive migrations succeeded (only ever raise, never lower)
+            if opened_user_version < SCHEMA_VERSION:
+                conn.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")
+
+    def get_schema_status(self) -> dict[str, Any]:
+        """Returns `{"code_version", "db_version", "newer_than_code"}` for health/readiness endpoints."""
+        try:
+            with self.connect() as conn:
+                db_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        except Exception:
+            db_version = int(getattr(self, "_opened_user_version", 0) or 0)
+        return {
+            "code_version": int(SCHEMA_VERSION),
+            "db_version": db_version,
+            "newer_than_code": db_version > SCHEMA_VERSION,
+        }
+
     def _seed_if_empty(self) -> None:
         with self.connect() as conn:
             now = datetime.now(timezone.utc)
@@ -1010,7 +1079,9 @@ class Database:
             rules_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM alert_rules").fetchone()["cnt"]
             if rules_cnt == 0:
                 rules = [
-                    ("rule-geo-theft", "跨地域/多 IP 并发盗刷熔断", "multi_ip_anomaly", 3.0, 5, json.dumps(["teams", "sms", "email"]), 1, 0, 1),
+                    # Observe/alert-only by default (auto_freeze=0): roaming laptops, VPN/CGNAT & mobile hotspots routinely cross 3 IPs in 5 min.
+                    # Admins can opt into auto-freeze per rule; existing DBs keep their stored rule values.
+                    ("rule-geo-theft", "跨地域/多 IP 并发盗刷熔断", "multi_ip_anomaly", 3.0, 5, json.dumps(["teams", "sms", "email"]), 0, 0, 1),
                     ("rule-budget-80", "单用户日预算超阈值保护 (80%)", "daily_budget_pct", 80.0, 60, json.dumps(["teams", "email"]), 1, 0, 1),
                     ("rule-tpm-85", "Region 模型 TPM 配额水位预警 (85%)", "tpm_saturation_pct", 85.0, 5, json.dumps(["teams", "email"]), 0, 0, 1),
                     ("rule-401-burst", "连续越权 / 401 暴力探测告警", "auth_failure_burst", 5.0, 5, json.dumps(["teams", "sms"]), 1, 0, 1),
@@ -1533,7 +1604,12 @@ class Database:
         candidate_hash = hash_virtual_key(raw_vk)
         now_iso = utc_now_iso()
         with self.connect() as conn:
-            rows = conn.execute("SELECT * FROM principals").fetchall()
+            # Indexed lookup (idx_principals_vk_hash / idx_principals_prev_vk_hash); the SHA-256 digest is the lookup key,
+            # and each candidate row is still re-verified with a constant-time compare + grace-window expiry below.
+            rows = conn.execute(
+                "SELECT * FROM principals WHERE virtual_key_hash = ? OR prev_virtual_key_hash = ?",
+                (candidate_hash, candidate_hash),
+            ).fetchall()
             for r in rows:
                 stored_hash = r["virtual_key_hash"] or ""
                 if stored_hash and hmac.compare_digest(stored_hash, candidate_hash):
@@ -1603,24 +1679,113 @@ class Database:
         }
 
     def resolve_principal_from_gateway_log(self, raw_ident: str, token_name: str = "") -> tuple[str, str] | None:
-        candidates = []
-        for val in (raw_ident, token_name):
-            clean = str(val or "").strip()
-            if not clean:
-                continue
-            if clean.startswith("fg:"):
-                clean = clean[3:].strip()
-            candidates.append(clean)
-        if not candidates:
+        """
+        DEPRECATED (kept for backward compatibility). Free-text identities (`raw_ident`: LiteLLM `user`, request
+        `metadata.principal_email`, NewAPI `username`) are client-controlled and are NEVER trusted any more.
+        Only an FG-issued `fg:<email>` key alias / token name bound to a principal on a managed gateway channel resolves.
+        """
+        alias = str(token_name or "").strip()
+        if not alias.startswith("fg:"):
             return None
+        return self.resolve_principal_from_litellm_key(key_alias=alias) or self.resolve_principal_from_newapi_token(token_name=alias)
+
+    def _gateway_channel_principals(self, channel: str) -> list[dict[str, Any]]:
         with self.connect() as conn:
-            for cand in candidates:
-                row = conn.execute(
-                    "SELECT email, team FROM principals WHERE is_system_bridge = 0 AND (LOWER(email) = LOWER(?) OR id = ?) LIMIT 1",
-                    (cand, cand),
-                ).fetchone()
-                if row:
-                    return str(row["email"]), str(row["team"])
+            return [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, email, team, status, target_channel, bound_gateway_node_id, gateway_token_id FROM principals "
+                    "WHERE is_system_bridge = 0 AND target_channel = ?",
+                    (channel,),
+                ).fetchall()
+            ]
+
+    def resolve_principal_from_litellm_key(
+        self,
+        *,
+        key_alias: str = "",
+        key_user_id: str = "",
+        key_hash: str = "",
+    ) -> tuple[str, str] | None:
+        """
+        Maps a LiteLLM spend-log row to a principal ONLY via server-side key identity of sub-keys FG itself issued
+        (`issue_gateway_client_subkey`: key_alias=`fg:<email>`, user_id=<email>, raw key stored envelope-encrypted):
+          1) `user_api_key_hash` / `api_key` == sha256(raw FG-issued key)   (strongest)
+          2) `user_api_key_alias` == `fg:<email>` (and, if present, `user_api_key_user_id` must equal the same email)
+          3) `user_api_key_user_id` == email of a principal provisioned on the LiteLLM channel
+        """
+        principals = self._gateway_channel_principals("litellm")
+        if not principals:
+            return None
+        clean_hash = str(key_hash or "").strip().lower()
+        if clean_hash.startswith("sk-"):
+            # Some LiteLLM builds log the raw-looking token; hash it the same way LiteLLM does
+            clean_hash = hashlib.sha256(clean_hash.encode("utf-8")).hexdigest()
+        if clean_hash and re.fullmatch(r"[0-9a-f]{64}", clean_hash):
+            for p in principals:
+                raw_tok = self.decrypt_secret(str(p.get("gateway_token_id") or ""))
+                if raw_tok and not raw_tok.startswith("fg:"):
+                    if hmac.compare_digest(hashlib.sha256(raw_tok.encode("utf-8")).hexdigest(), clean_hash):
+                        return str(p["email"]), str(p["team"])
+        by_email = {str(p["email"]).strip().lower(): p for p in principals}
+        clean_uid = str(key_user_id or "").strip().lower()
+        clean_alias = str(key_alias or "").strip()
+        if clean_alias.startswith("fg:"):
+            alias_email = clean_alias[3:].strip().lower()
+            p = by_email.get(alias_email)
+            if p and (not clean_uid or clean_uid == alias_email):
+                return str(p["email"]), str(p["team"])
+            return None
+        if clean_uid and clean_uid in by_email:
+            p = by_email[clean_uid]
+            return str(p["email"]), str(p["team"])
+        return None
+
+    def resolve_principal_from_newapi_token(
+        self,
+        *,
+        token_name: str = "",
+        token_id: Any = None,
+        node_id: str = "",
+        newapi_user_id: Any = None,
+    ) -> tuple[str, str] | None:
+        """
+        Maps a NewAPI consumption log to a principal ONLY via tokens FG itself created (`issue_gateway_client_subkey`:
+        token name `fg:<email>` under NewAPI user_id 1, numeric token id persisted envelope-encrypted when known).
+        Arbitrary `token_name` / `username` free text never maps.
+        """
+        if newapi_user_id not in (None, "", 0, "0", 1, "1"):
+            # FG mints every managed NewAPI token under the root user (id=1); tokens of other NewAPI users are not FG-issued.
+            return None
+        principals = self._gateway_channel_principals("newapi")
+        if not principals:
+            return None
+        clean_node = str(node_id or "").strip()
+        clean_tid = str(token_id).strip() if token_id not in (None, "") else ""
+
+        def _node_ok(p: dict[str, Any]) -> bool:
+            bound = str(p.get("bound_gateway_node_id") or "").strip()
+            return not bound or not clean_node or bound == clean_node
+
+        def _stored_tid(p: dict[str, Any]) -> str:
+            dec = self.decrypt_secret(str(p.get("gateway_token_id") or "")).strip()
+            return "" if dec.startswith("fg:") else dec
+
+        clean_name = str(token_name or "").strip()
+        if clean_name.startswith("fg:"):
+            name_email = clean_name[3:].strip().lower()
+            for p in principals:
+                if str(p["email"]).strip().lower() != name_email or not _node_ok(p):
+                    continue
+                stored = _stored_tid(p)
+                if stored and clean_tid and stored != clean_tid:
+                    return None
+                return str(p["email"]), str(p["team"])
+            return None
+        if clean_tid:
+            for p in principals:
+                if _node_ok(p) and _stored_tid(p) == clean_tid:
+                    return str(p["email"]), str(p["team"])
         return None
 
     def ensure_service_bridge_principal(

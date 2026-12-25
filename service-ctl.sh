@@ -172,6 +172,8 @@ repair_repo_ownership() {
   fi
 }
 
+# NOTE: bash disables `set -e` inside `if ! ensure_built` / `ensure_built || ...` contexts,
+# so every step that can fail carries an explicit `|| return 1` to propagate build failures.
 ensure_built() {
   repair_repo_ownership
   if [[ ! -f "${REPO_DIR}/apps/web/dist/index.html" ]] || [[ -n "$(find "${REPO_DIR}/apps/web/src" -newer "${REPO_DIR}/apps/web/dist/index.html" 2>/dev/null | head -n 1)" ]]; then
@@ -179,7 +181,7 @@ ensure_built() {
     rm -f "${REPO_DIR}/apps/web/tsconfig.tsbuildinfo" 2>/dev/null || true
     if [[ ! -d "${REPO_DIR}/apps/web/node_modules" ]]; then
       if [[ -f "${REPO_DIR}/apps/web/package-lock.json" ]] && grep -q "pkgs.visualstudio.com" "${REPO_DIR}/apps/web/package-lock.json" 2>/dev/null; then
-        python3 - "${REPO_DIR}/apps/web/package-lock.json" <<'PY'
+        python3 - "${REPO_DIR}/apps/web/package-lock.json" <<'PY' || return 1
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
 d = json.loads(p.read_text(encoding="utf-8"))
@@ -190,22 +192,58 @@ for v in (d.get("packages") or {}).values():
 p.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
 PY
       fi
-      (cd "${REPO_DIR}/apps/web" && (npm ci --no-audit --no-fund || npm install --no-audit --no-fund))
+      (cd "${REPO_DIR}/apps/web" && (npm ci --no-audit --no-fund || npm install --no-audit --no-fund)) || return 1
     fi
-    (cd "${REPO_DIR}/apps/web" && npm run build)
+    (cd "${REPO_DIR}/apps/web" && npm run build) || return 1
   fi
 
   if [[ ! -x "${REPO_DIR}/.venv/bin/python" ]]; then
     echo "[foundry-guard] Creating Python virtual environment (.venv)..."
-    python3 -m venv "${REPO_DIR}/.venv"
+    python3 -m venv "${REPO_DIR}/.venv" || return 1
   fi
 
   if [[ ! -x "${REPO_DIR}/.venv/bin/uvicorn" ]] || ! "${REPO_DIR}/.venv/bin/python" -c "import foundry_guard" >/dev/null 2>&1; then
     echo "[foundry-guard] Installing Foundry Guard server in .venv..."
     "${REPO_DIR}/.venv/bin/pip" install --quiet --no-build-isolation -e "${REPO_DIR}/apps/server[dev]" || \
-      "${REPO_DIR}/.venv/bin/pip" install --quiet -e "${REPO_DIR}/apps/server[dev]"
+      "${REPO_DIR}/.venv/bin/pip" install --quiet -e "${REPO_DIR}/apps/server[dev]" || return 1
   fi
   repair_repo_ownership
+}
+
+# Pre-upgrade checkpoint: removes any stale *.pre-upgrade artifacts, then takes a consistent
+# SQLite snapshot via the sqlite3 online-backup API (safe even if a writer is still attached)
+# plus a copy of .master.key. Returns non-zero on ANY failure so the caller aborts the upgrade.
+backup_pre_upgrade() {
+  local db="${DATA_DIR}/foundry_guard_live.db"
+  local bak="${db}.pre-upgrade"
+  local key="${DATA_DIR}/.master.key"
+  rm -f "$bak" "${bak}.tmp" "${bak}-wal" "${bak}-shm" "${key}.pre-upgrade" || return 1
+  if [[ -f "$key" ]]; then
+    cp -p "$key" "${key}.pre-upgrade" || return 1
+    chmod 600 "${key}.pre-upgrade" 2>/dev/null || true
+  fi
+  if [[ ! -f "$db" ]]; then
+    echo "[foundry-guard] No live SQLite DB at ${db}; nothing to back up."
+    return 0
+  fi
+  local py="${REPO_DIR}/.venv/bin/python"
+  [[ -x "$py" ]] || py="python3"
+  ( umask 077; "$py" - "$db" "${bak}.tmp" <<'PY'
+import sqlite3, sys
+src = sqlite3.connect(sys.argv[1], timeout=30.0)
+dst = sqlite3.connect(sys.argv[2])
+try:
+    src.backup(dst)
+    res = dst.execute("PRAGMA quick_check").fetchone()[0]
+finally:
+    dst.close()
+    src.close()
+if res != "ok":
+    sys.exit(f"pre-upgrade backup failed quick_check: {res}")
+PY
+  ) || { rm -f "${bak}.tmp"; return 1; }
+  mv -f "${bak}.tmp" "$bak" || return 1
+  echo "[foundry-guard] Pre-upgrade SQLite backup written -> ${bak}"
 }
 
 wait_for_health() {
@@ -383,7 +421,14 @@ EOF
     elif [[ "$OS_KERNEL" == "Linux" ]] && command -v systemctl >/dev/null 2>&1; then
       stop_detached_pid >/dev/null 2>&1 || true
       RUN_USER="${SUDO_USER:-$(id -un)}"
-      RUN_HOME="$(getent passwd "$RUN_USER" 2>/dev/null | cut -d: -f6 || eval echo "~${RUN_USER}")"
+      RUN_HOME=""
+      if command -v getent >/dev/null 2>&1; then
+        RUN_HOME="$(getent passwd "$RUN_USER" 2>/dev/null | cut -d: -f6 || true)"
+      fi
+      if [[ -z "$RUN_HOME" ]]; then
+        echo "[foundry-guard] Warning: could not resolve home of ${RUN_USER} via getent; falling back to \$HOME (${HOME})." >&2
+        RUN_HOME="${HOME}"
+      fi
       if [[ -f "$LINUX_SYS_UNIT" ]]; then
         SYSTEM_WIDE="true"
       fi
@@ -521,13 +566,7 @@ WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo mult
     QUARANTINE_SHAS="${DATA_DIR}/quarantine-shas.txt"
     touch "$QUARANTINE_SHAS"
     PREV_SHA="$(git -C "$REPO_DIR" rev-parse HEAD)"
-    echo "[foundry-guard] Recording rollback checkpoint SHA ${PREV_SHA} & atomic SQLite + Vault Key backup..."
-    if [[ -f "${DATA_DIR}/.master.key" ]]; then
-      cp -p "${DATA_DIR}/.master.key" "${DATA_DIR}/.master.key.pre-upgrade" || true
-    fi
-    if [[ -f "${DATA_DIR}/foundry_guard_live.db" ]] && [[ -x "${REPO_DIR}/.venv/bin/python" ]]; then
-      "${REPO_DIR}/.venv/bin/python" -c "import sqlite3; s=sqlite3.connect('${DATA_DIR}/foundry_guard_live.db'); d=sqlite3.connect('${DATA_DIR}/foundry_guard_live.db.pre-upgrade'); s.backup(d); d.close(); s.close()" || true
-    fi
+    echo "[foundry-guard] Recording rollback checkpoint SHA ${PREV_SHA} (DB + Vault Key backup is taken after build, right before restart)..."
     echo "[foundry-guard] Pulling latest updates from git remote..."
     git -C "$REPO_DIR" checkout -- apps/web/package-lock.json 2>/dev/null || true
     git -C "$REPO_DIR" pull --ff-only
@@ -538,16 +577,37 @@ WantedBy=$(if [[ "$SYSTEM_WIDE" == "true" || "$(id -u)" -eq 0 ]]; then echo mult
       git -C "$REPO_DIR" reset --hard "$PREV_SHA"
       exit 1
     fi
-    if ! ensure_built || ! "$0" restart --host "$HOST" --port "$PORT"; then
+    UPGRADE_OK="true"
+    BACKUP_TAKEN="false"
+    if ! ensure_built; then
+      UPGRADE_OK="false"
+    else
+      echo "[foundry-guard] Build OK. Stopping service for a quiescent pre-upgrade backup..."
+      "$0" stop --host "$HOST" --port "$PORT" >/dev/null 2>&1 || \
+        echo "[foundry-guard] Warning: stop reported an error; continuing with online sqlite3 backup API." >&2
+      if ! backup_pre_upgrade; then
+        echo "[foundry-guard] ABORT: pre-upgrade backup failed; refusing to upgrade. Restoring ${PREV_SHA} code (live DB untouched)..." >&2
+        git -C "$REPO_DIR" reset --hard "$PREV_SHA"
+        ensure_built || true
+        "$0" start --host "$HOST" --port "$PORT" --force || true
+        exit 1
+      fi
+      BACKUP_TAKEN="true"
+      if ! "$0" start --host "$HOST" --port "$PORT" --force; then
+        UPGRADE_OK="false"
+      fi
+    fi
+    if [[ "$UPGRADE_OK" != "true" ]]; then
       echo "[foundry-guard] CRITICAL: Upgrade to ${NEW_SHA} failed build or 3-point health probe! Auto-rolling back to ${PREV_SHA}..." >&2
       [[ "$NEW_SHA" != "$PREV_SHA" ]] && echo "$NEW_SHA" >> "$QUARANTINE_SHAS"
       "$0" stop --host "$HOST" --port "$PORT" >/dev/null 2>&1 || true
       git -C "$REPO_DIR" reset --hard "$PREV_SHA"
-      if [[ -f "${DATA_DIR}/foundry_guard_live.db.pre-upgrade" ]]; then
+      # Only restore a checkpoint taken during THIS run; never roll the live DB back to a stale snapshot.
+      if [[ "$BACKUP_TAKEN" == "true" && -f "${DATA_DIR}/foundry_guard_live.db.pre-upgrade" ]]; then
         rm -f "${DATA_DIR}/foundry_guard_live.db-wal" "${DATA_DIR}/foundry_guard_live.db-shm"
         cp -p "${DATA_DIR}/foundry_guard_live.db.pre-upgrade" "${DATA_DIR}/foundry_guard_live.db" || true
       fi
-      if [[ -f "${DATA_DIR}/.master.key.pre-upgrade" ]]; then
+      if [[ "$BACKUP_TAKEN" == "true" && -f "${DATA_DIR}/.master.key.pre-upgrade" ]]; then
         cp -p "${DATA_DIR}/.master.key.pre-upgrade" "${DATA_DIR}/.master.key" || true
       fi
       ensure_built

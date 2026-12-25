@@ -13,6 +13,7 @@ Enables multi-customer private self-hosted delivery with ZERO source-code exposu
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import hmac
 import io
@@ -34,6 +35,39 @@ from .deployment_truth import DeploymentTruthEngine
 
 
 DEFAULT_GHCR_IMAGE = "ghcr.io/wanggaoxiong/foundry-guard"
+
+# Deterministic archive timestamp: honours SOURCE_DATE_EPOCH (reproducible-builds convention), else a fixed constant.
+# Two builds of the same inputs therefore produce byte-identical .tar.gz files (identical SHA-256).
+KIT_FIXED_MTIME_DEFAULT = 1704067200  # 2024-01-01T00:00:00Z
+
+
+def kit_fixed_mtime() -> int:
+    raw = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
+    if raw.isdigit():
+        return int(raw)
+    return KIT_FIXED_MTIME_DEFAULT
+
+
+def build_deterministic_tar_gz(files_spec: list[tuple[str, int, str]], mtime: int | None = None) -> bytes:
+    """Builds a reproducible .tar.gz: fixed member mtime/uid/gid/uname, stable ordering, gzip header mtime=0."""
+    fixed = kit_fixed_mtime() if mtime is None else int(mtime)
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+        for rel_name, mode_bits, content_str in files_spec:
+            raw = content_str.encode("utf-8")
+            ti = tarfile.TarInfo(name=rel_name)
+            ti.size = len(raw)
+            ti.mode = mode_bits
+            ti.mtime = fixed
+            ti.uid = 0
+            ti.gid = 0
+            ti.uname = "root"
+            ti.gname = "root"
+            tf.addfile(ti, io.BytesIO(raw))
+    gz_buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=gz_buf, mtime=0, compresslevel=9) as gz:
+        gz.write(tar_buf.getvalue())
+    return gz_buf.getvalue()
 
 
 def is_customer_appliance_instance() -> bool:
@@ -126,17 +160,24 @@ echo "✓ Done! Open your Foundry Guard Web Console -> click '同步云端资源
 """
 
 
-def _render_customer_compose_yml(ghcr_image: str, channel: str) -> str:
-    default_policy = "auto" if channel == "auto" else "pinned"
-    default_wt = "true" if channel == "auto" else "false"
+def _render_customer_compose_yml(ghcr_image: str, channel: str, image_tag: str = "latest") -> str:
+    # Kit default is ALWAYS manual approval ("pinned"); `auto` must be set explicitly in foundry-guard.env.
+    default_policy = "pinned"
+    default_wt = "false"
     return f"""# ==============================================================================
 # Foundry Guard v{__version__} — Customer Self-Hosted Production Appliance Stack
 # Zero Source-Code Exposure · Isolated Customer Vault (.master.key) · <5s Auto-Rollback
+#
+# Image variables (edit .foundry-guard-data/foundry-guard.env to point at your own registry / mirror):
+#   FG_IMAGE      registry/namespace/name   (default {ghcr_image})
+#   IMAGE_TAG     immutable tag the app runs (default {image_tag})
+#   FG_UPDATE_TAG channel tag fg-guardian watches for new releases (default latest; pinned = detect only)
+# Guardian (fg-guardian) is the single updater. Watchtower is opt-in: FG_ENABLE_WATCHTOWER=true.
 # ==============================================================================
 
 services:
   foundry-guard:
-    image: ${{FG_IMAGE:-{ghcr_image}}}:${{IMAGE_TAG:-latest}}
+    image: ${{FG_IMAGE:-{ghcr_image}}}:${{IMAGE_TAG:-{image_tag}}}
     container_name: foundry-guard
     network_mode: host
     restart: always
@@ -157,6 +198,7 @@ services:
       - FG_ADMIN_PASSCODE=${{FG_ADMIN_PASSCODE:-}}
       - FG_WEBHOOK_SECRET=${{FG_WEBHOOK_SECRET:-}}
       - FG_TRUSTED_PROXIES=${{FG_TRUSTED_PROXIES:-127.0.0.1/32,::1/128,172.16.0.0/12}}
+      - FG_GITHUB_REPO=${{FG_GITHUB_REPO:-}}
     env_file:
       - path: .foundry-guard-data/foundry-guard.env
         required: false
@@ -180,6 +222,7 @@ services:
   watchtower:
     image: nickfedor/watchtower:latest
     container_name: foundry-guard-watchtower
+    profiles: ["watchtower"]
     restart: always
     depends_on:
       - foundry-guard
@@ -204,7 +247,7 @@ services:
         max-file: "2"
 
   fg-guardian:
-    image: ${{FG_IMAGE:-{ghcr_image}}}:${{IMAGE_TAG:-latest}}
+    image: ${{FG_IMAGE:-{ghcr_image}}}:${{IMAGE_TAG:-{image_tag}}}
     container_name: foundry-guard-guardian
     network_mode: host
     restart: always
@@ -218,7 +261,7 @@ services:
       - TZ=${{TZ:-Asia/Shanghai}}
       - FG_DATA_DIR=/data
       - FG_UPDATE_POLICY=${{FG_UPDATE_POLICY:-{default_policy}}}
-      - FG_IMAGE=${{FG_IMAGE:-{ghcr_image}}}:${{IMAGE_TAG:-latest}}
+      - FG_IMAGE=${{FG_IMAGE:-{ghcr_image}}}:${{FG_UPDATE_TAG:-latest}}
       - GUARDIAN_TARGET_CONTAINER=foundry-guard
       - GUARDIAN_TARGET_URL=http://127.0.0.1:${{FG_PORT:-8787}}
       - GUARDIAN_INTERVAL_SEC=${{GUARDIAN_INTERVAL_SEC:-300}}
@@ -251,7 +294,7 @@ services:
 """
 
 
-def _render_customer_deploy_sh(ghcr_image: str, channel: str) -> str:
+def _render_customer_deploy_sh(ghcr_image: str, channel: str, image_tag: str = "latest", github_repo: str = "") -> str:
     default_policy = "auto" if channel == "auto" else "pinned"
     return f"""#!/usr/bin/env bash
 # ==============================================================================
@@ -280,6 +323,10 @@ PASSCODE_FILE="${{DATA_DIR}}/INITIAL_ADMIN_PASSCODE.txt"
 AUTH_JSON="${{DATA_DIR}}/docker-auth.json"
 PORT="${{FG_PORT:-8787}}"
 CHANNEL="${{FG_UPDATE_POLICY:-{default_policy}}}"
+# Image coordinates — customers may override these in ${{ENV_FILE}} (e.g. private registry mirror).
+DEFAULT_FG_IMAGE="{ghcr_image}"
+DEFAULT_IMAGE_TAG="{image_tag}"
+DEFAULT_FG_GITHUB_REPO="{github_repo}"
 OFFLINE_IMAGE=""
 DRY_RUN="false"
 
@@ -352,6 +399,13 @@ WATCHTOWER_AUTO_ENABLE=${{WT_EN}}
 FG_ADMIN_PASSCODE=${{INIT_PASS}}
 FG_WEBHOOK_SECRET=${{INIT_WH}}
 FG_TRUSTED_PROXIES=127.0.0.1/32,::1/128,172.16.0.0/12
+# --- Image coordinates (change to your own registry/namespace or mirror) ---
+FG_IMAGE=${{FG_IMAGE:-$DEFAULT_FG_IMAGE}}
+IMAGE_TAG=${{IMAGE_TAG:-$DEFAULT_IMAGE_TAG}}
+FG_UPDATE_TAG=${{FG_UPDATE_TAG:-latest}}
+# Optional: owner/repo for the upstream freshness check (empty = check disabled)
+FG_GITHUB_REPO=${{FG_GITHUB_REPO:-$DEFAULT_FG_GITHUB_REPO}}
+FG_ENABLE_WATCHTOWER=false
 EOF
     chmod 600 "$ENV_FILE"
     printf '%s\\n' "$INIT_PASS" > "$PASSCODE_FILE"
@@ -392,11 +446,13 @@ run_compose() {{
   set -a
   [[ -f "$ENV_FILE" ]] && . "$ENV_FILE"
   set +a
-  FG_UID="$(id -u)" FG_GID="$(id -g)" FG_PORT="$PORT" run_docker compose -f "$COMPOSE_FILE" "$@"
+  local profile_args=()
+  [[ "${{FG_ENABLE_WATCHTOWER:-false}}" == "true" ]] && profile_args=(--profile watchtower)
+  FG_UID="$(id -u)" FG_GID="$(id -g)" FG_PORT="$PORT" run_docker compose -f "$COMPOSE_FILE" ${{profile_args[@]+"${{profile_args[@]}}"}} "$@"
 }}
 
 if [[ "$DRY_RUN" == "true" ]]; then
-  echo "[fg-appliance] Dry-run OK: channel=${{CHANNEL}} | port=${{PORT}} | image={ghcr_image}"
+  echo "[fg-appliance] Dry-run OK: channel=${{CHANNEL}} | port=${{PORT}} | image=${{FG_IMAGE:-$DEFAULT_FG_IMAGE}}:${{IMAGE_TAG:-$DEFAULT_IMAGE_TAG}}"
   exit 0
 fi
 
@@ -409,7 +465,8 @@ case "$ACTION" in
       echo "[fg-appliance] Loading offline container image archive: ${{OFFLINE_IMAGE}}..."
       run_docker load -i "$OFFLINE_IMAGE"
     else
-      IMAGE_REF="${{FG_IMAGE:-{ghcr_image}}}:${{IMAGE_TAG:-latest}}"
+      set -a; [[ -f "$ENV_FILE" ]] && . "$ENV_FILE"; set +a
+      IMAGE_REF="${{FG_IMAGE:-$DEFAULT_FG_IMAGE}}:${{IMAGE_TAG:-$DEFAULT_IMAGE_TAG}}"
       echo "[fg-appliance] Pulling verified appliance image (${{IMAGE_REF}})..."
       DOCKER_CONFIG="$DATA_DIR" run_docker pull "$IMAGE_REF"
     fi
@@ -496,7 +553,7 @@ esac
 """
 
 
-def _render_customer_env_example(channel: str) -> str:
+def _render_customer_env_example(channel: str, ghcr_image: str = DEFAULT_GHCR_IMAGE, image_tag: str = "latest", github_repo: str = "") -> str:
     wt = "true" if channel == "auto" else "false"
     return f"""# Foundry Guard Customer Self-Hosted Configuration Template
 # Note: './fg-deploy.sh up' automatically generates .foundry-guard-data/foundry-guard.env (0600)
@@ -507,6 +564,15 @@ FG_PORT=8787
 FG_APPLIANCE_ROLE=customer
 FG_UPDATE_POLICY={channel}
 WATCHTOWER_AUTO_ENABLE={wt}
+# Watchtower is opt-in (fg-guardian is the single updater); set true only if you really want it.
+FG_ENABLE_WATCHTOWER=false
+# Image coordinates: registry/namespace and an IMMUTABLE tag (sha-<7>) — change to your own mirror if needed.
+FG_IMAGE={ghcr_image}
+IMAGE_TAG={image_tag}
+# Tag fg-guardian watches for new releases (pinned policy = detect only, upgrade on explicit approval)
+FG_UPDATE_TAG=latest
+# Optional owner/repo for the upstream freshness check (empty = disabled)
+FG_GITHUB_REPO={github_repo}
 # Optional: paste Cloudflare Tunnel token and start with '--profile tunnel' for zero-open-port HTTPS
 CF_TUNNEL_TOKEN=
 """
@@ -597,23 +663,50 @@ class CustomerApplianceDeliveryEngine:
         return sec.encode("utf-8")
 
     def ghcr_image_repo(self) -> str:
-        repo = os.environ.get("FG_GITHUB_REPO", "wanggaoxiong/foundry-guard").strip().lower()
-        if not re.fullmatch(r"[a-z0-9_.\-]+/[a-z0-9_.\-]+", repo):
-            repo = "wanggaoxiong/foundry-guard"
-        return f"ghcr.io/{repo}"
+        """Image repository for the kit: env FG_KIT_IMAGE (full `registry/ns/name`) > ghcr.io/<FG_GITHUB_REPO> > vendor default."""
+        explicit = os.environ.get("FG_KIT_IMAGE", "").strip().lower()
+        if explicit and re.fullmatch(r"[a-z0-9_.\-]+(:[0-9]+)?(/[a-z0-9_.\-]+)+", explicit):
+            return explicit
+        repo = os.environ.get("FG_GITHUB_REPO", "").strip().lower()
+        if repo and re.fullmatch(r"[a-z0-9_.\-]+/[a-z0-9_.\-]+", repo):
+            return f"ghcr.io/{repo}"
+        return DEFAULT_GHCR_IMAGE
+
+    def kit_github_repo(self) -> str:
+        repo = os.environ.get("FG_GITHUB_REPO", "").strip()
+        return repo if re.fullmatch(r"[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+", repo) else ""
+
+    def kit_image_tag(self) -> str:
+        """Immutable image tag for the kit, matching CI's `sha-<7>` tag format when the running git SHA is known.
+
+        Order: env FG_KIT_IMAGE_TAG > `sha-<7 of running git sha>` > env FG_IMAGE_TAG (baked by CI: v<date>-<sha>)
+        > `v<version>` (version tag fallback)."""
+        explicit = os.environ.get("FG_KIT_IMAGE_TAG", "").strip()
+        if explicit and re.fullmatch(r"[A-Za-z0-9_.\-]{1,128}", explicit):
+            return explicit
+        sha = str(getattr(self.deploy_truth, "_boot_git_sha", "") or "").strip().lower()
+        if re.fullmatch(r"[0-9a-f]{7,40}", sha):
+            return f"sha-{sha[:7]}"
+        baked = os.environ.get("FG_IMAGE_TAG", "").strip()
+        if baked and baked != "latest" and re.fullmatch(r"[A-Za-z0-9_.\-]{1,128}", baked):
+            return baked
+        return f"v{__version__}"
 
     def get_kit_metadata(self, request_origin: str = "") -> dict[str, Any]:
         can_dist = not is_customer_appliance_instance()
         img = self.ghcr_image_repo()
+        tag = self.kit_image_tag()
         offline_export_cmd = (
-            f"docker pull {img}:latest && "
-            f"docker save {img}:latest nickfedor/watchtower:latest | gzip > fg-image-v{__version__}.tar.gz"
+            f"docker pull {img}:{tag} && "
+            f"docker save {img}:{tag} | gzip > fg-image-v{__version__}.tar.gz"
         )
         return {
             "appliance_role": "customer" if not can_dist else "vendor",
             "can_distribute_kit": can_dist,
             "version": __version__,
             "ghcr_image": img,
+            "image_tag": tag,
+            "image_ref": f"{img}:{tag}",
             "kit_filename": f"foundry-guard-appliance-v{__version__}.tar.gz",
             "included_files": [
                 "docker-compose.prod.yml",
@@ -630,31 +723,19 @@ class CustomerApplianceDeliveryEngine:
     def build_clean_room_kit_tar_gz(self, channel: str = "pinned") -> tuple[bytes, str, str]:
         eff_channel = "auto" if channel == "auto" else "pinned"
         img = self.ghcr_image_repo()
+        tag = self.kit_image_tag()
+        gh_repo = self.kit_github_repo()
         root_prefix = "foundry-guard-appliance"
         files_spec: list[tuple[str, int, str]] = [
-            (f"{root_prefix}/docker-compose.prod.yml", 0o644, _render_customer_compose_yml(img, eff_channel)),
-            (f"{root_prefix}/fg-deploy.sh", 0o755, _render_customer_deploy_sh(img, eff_channel)),
+            (f"{root_prefix}/docker-compose.prod.yml", 0o644, _render_customer_compose_yml(img, eff_channel, tag)),
+            (f"{root_prefix}/fg-deploy.sh", 0o755, _render_customer_deploy_sh(img, eff_channel, tag, gh_repo)),
             (f"{root_prefix}/azure-rbac-bootstrap.sh", 0o755, render_azure_rbac_bootstrap_sh()),
-            (f"{root_prefix}/.env.customer.example", 0o644, _render_customer_env_example(eff_channel)),
+            (f"{root_prefix}/.env.customer.example", 0o644, _render_customer_env_example(eff_channel, img, tag, gh_repo)),
             (f"{root_prefix}/README-CUSTOMER-DEPLOY.md", 0o644, _render_customer_readme(img)),
         ]
 
-        buf = io.BytesIO()
-        now_epoch = int(time.time())
-        with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
-            for rel_name, mode_bits, content_str in files_spec:
-                raw = content_str.encode("utf-8")
-                ti = tarfile.TarInfo(name=rel_name)
-                ti.size = len(raw)
-                ti.mode = mode_bits
-                ti.mtime = now_epoch
-                ti.uid = 0
-                ti.gid = 0
-                ti.uname = "root"
-                ti.gname = "root"
-                tf.addfile(ti, io.BytesIO(raw))
-
-        tar_bytes = buf.getvalue()
+        # Reproducible archive: identical inputs -> byte-identical bytes -> identical SHA-256.
+        tar_bytes = build_deterministic_tar_gz(files_spec)
         forbidden_env = [
             os.environ.get("FG_ADMIN_PASSCODE", ""),
             os.environ.get("FG_WEBHOOK_SECRET", ""),

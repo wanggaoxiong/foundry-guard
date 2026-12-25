@@ -26,9 +26,11 @@ from .alerts_and_guardrails import AlertAndGuardrailEngine
 from .appliance_delivery import CustomerApplianceDeliveryEngine
 from .az_cli_manager import AzCliManager
 from .benchmark_and_arena import BenchmarkAndFinOpsEngine
+from .cf_access import access_configured, access_email_matches
 from .crypto_and_redaction import mask_webhook_url, redact_sensitive_text
 from .database import Database, hash_virtual_key, utc_now_iso
 from .deployment_truth import DeploymentTruthEngine
+from .finops_reconciliation import build_finops_reconciliation
 from .github_copilot_governance import GitHubCopilotGovernanceEngine
 from .harness_and_onboarding import POLICY_TEMPLATES, EcosystemHarnessAndOnboardingEngine
 from .ledger_and_topology import UnifiedLedgerAndTopologyEngine
@@ -62,6 +64,7 @@ from .schemas import (
     DeviceHeartbeatRequest,
     GatewayBootstrapRequest,
     GatewayDomainConfigRequest,
+    GatewayRootPasswordReconcileRequest,
     GatewayRotateKeysRequest,
     GatewayTestInferenceRequest,
     GatewayUpstreamResourcesUpdateRequest,
@@ -342,40 +345,69 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return resp
 
     # --- 0. Console Session Auth & Settings / Onboarding Center ---
+    def _resolve_console_session(request: Request) -> dict[str, Any] | None:
+        """Returns the valid (non-expired) console session row as dict, or None."""
+        tok = request.headers.get("X-FG-Session", "") or request.headers.get("Authorization", "").replace("Bearer ", "")
+        tok = tok.strip()
+        if not tok:
+            return None
+        with live_bundle.db.connect() as conn:
+            sess = conn.execute(
+                "SELECT email, role, expires_at FROM auth_sessions WHERE token_hash = ? AND expires_at > ?",
+                (hash_virtual_key(tok), utc_now_iso()),
+            ).fetchone()
+        return dict(sess) if sess else None
+
+    def _access_identity_mismatch_response(message: str) -> JSONResponse:
+        return JSONResponse(
+            status_code=403,
+            content={"detail": message, "code": "access_identity_mismatch"},
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.get("/api/v1/health")
-    def health() -> dict[str, Any]:
+    def health(request: Request) -> dict[str, Any]:
         b = ctx()
         with b.db.connect() as conn:
             qc = conn.execute("PRAGMA quick_check(1)").fetchone()[0]
-        return {
+        # Minimal liveness payload (consumed by docker healthcheck, guardian sidecar, fg-deploy/service-ctl, CI smoke):
+        # only `status` / `db_integrity` are parsed by those probes.
+        minimal = {
             "status": "ok" if qc == "ok" else "degraded",
             "db_integrity": qc,
             "version": __version__,
             "git_sha": b.deploy_truth._boot_git_sha,
-            "workspace_mode": active_mode["mode"],
             "require_console_auth": require_console_auth,
+        }
+        if require_console_auth and _resolve_console_session(request) is None:
+            return minimal
+        full: dict[str, Any] = {
+            **minimal,
+            "workspace_mode": active_mode["mode"],
             "azure": b.azure_ctl.detect_az_cli_status(),
             "timestamp": utc_now_iso(),
         }
+        if hasattr(b.db, "get_schema_status"):
+            try:
+                full["schema"] = b.db.get_schema_status()
+            except Exception as exc:
+                full["schema"] = {"error": exc.__class__.__name__}
+        return full
 
     @app.get("/api/v1/auth/session")
     def get_auth_session(request: Request) -> dict[str, Any]:
-        tok = request.headers.get("X-FG-Session", "") or request.headers.get("Authorization", "").replace("Bearer ", "")
-        now_iso = utc_now_iso()
-        if tok:
-            with live_bundle.db.connect() as conn:
-                sess = conn.execute(
-                    "SELECT email, role, expires_at FROM auth_sessions WHERE token_hash = ? AND expires_at > ?",
-                    (hash_virtual_key(tok), now_iso),
-                ).fetchone()
-                if sess:
-                    return {"authenticated": True, "require_login": require_console_auth, **dict(sess)}
+        sess = _resolve_console_session(request)
+        if sess:
+            return {"authenticated": True, "require_login": require_console_auth, **sess}
+        if require_console_auth:
+            # Never reveal the host az identity (email / tenant) to unauthenticated callers.
+            return {"authenticated": False, "require_login": True, "email": "", "role": "guest"}
         az_info = ctx().azure_ctl.detect_az_cli_status()
         return {
-            "authenticated": not require_console_auth,
-            "require_login": require_console_auth,
+            "authenticated": True,
+            "require_login": False,
             "email": az_info.get("user") or "admin@local.foundry",
-            "role": "admin" if not require_console_auth else "guest",
+            "role": "admin",
         }
 
     @app.post("/api/v1/auth/login")
@@ -393,10 +425,22 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 status_code=503,
                 detail="已启用控制台鉴权保护，但服务端尚未设置 FG_ADMIN_PASSCODE 环境变量，拒绝空口令登录。",
             )
-        if admin_passcode and not hmac.compare_digest(req.passcode or "", admin_passcode):
+        # Role is decided by the SERVER from which passcode matched; any client-supplied `role` is ignored.
+        provided = (req.passcode or "").encode("utf-8")
+        member_passcode = (os.environ.get("FG_MEMBER_PASSCODE") or "").strip()
+        is_admin_match = bool(admin_passcode) and hmac.compare_digest(provided, admin_passcode.encode("utf-8"))
+        is_member_match = bool(member_passcode) and hmac.compare_digest(provided, member_passcode.encode("utf-8"))
+        if is_admin_match:
+            granted_role = "admin"
+        elif is_member_match:
+            granted_role = "member"
+        elif not admin_passcode and not require_console_auth:
+            # Loopback-only dev mode without any passcode configured: single local operator.
+            granted_role = "admin"
+        else:
             with login_lock:
                 login_failures.setdefault(peer_ip, []).append(now_m)
-            raise HTTPException(status_code=401, detail="管理员访问口令不正确")
+            raise HTTPException(status_code=401, detail="访问口令不正确")
         with login_lock:
             login_failures.pop(peer_ip, None)
         raw_session = f"fgs_{secrets.token_hex(16)}"
@@ -407,9 +451,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 INSERT OR REPLACE INTO auth_sessions (token_hash, email, role, created_at, expires_at)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (hash_virtual_key(raw_session), req.email, req.role, utc_now_iso(), exp),
+                (hash_virtual_key(raw_session), req.email, granted_role, utc_now_iso(), exp),
             )
-        return {"session_token": raw_session, "email": req.email, "role": req.role, "expires_at": exp}
+        return {"session_token": raw_session, "email": req.email, "role": granted_role, "expires_at": exp}
 
     @app.post("/api/v1/auth/logout")
     def logout_console(request: Request) -> dict[str, Any]:
@@ -1025,6 +1069,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
             headers={"Content-Disposition": f'attachment; filename="foundry-guard-4d-ledger-{window_hours}h.csv"'},
         )
 
+    @app.get("/api/v1/finops/reconciliation")
+    def get_finops_reconciliation_api(days: int = Query(default=30, ge=1, le=90)) -> dict[str, Any]:
+        """FG price-table ESTIMATE (request_ledger) vs Azure Cost Management ACTUAL, per resource/day."""
+        b = ctx()
+        return build_finops_reconciliation(b.db, b.azure_ctl, days=days)
+
     @app.post("/api/v1/ledger/cleanup-simulated")
     @app.delete("/api/v1/ledger/cleanup-simulated")
     def cleanup_simulated_drill_records() -> dict[str, Any]:
@@ -1591,6 +1641,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
             return local_vault.rollback_version(req.version_id, file_path=req.file_path)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # --- 5. Idempotent Gateway Bootstrapper, WYSIWYG Previewer, Channel Sync, Archive & Delete ---
     @app.get("/api/v1/gateways")
@@ -1599,23 +1653,23 @@ def create_app(db_path: str | None = None) -> FastAPI:
         poll_statuses = dict(b.db.get_setting("gateway_poll_status") or {})
         state_base = Path(b.db.db_path).resolve().parent if b.db.db_path != ":memory:" else (Path.cwd() / ".foundry-guard-data")
         with b.db.connect() as conn:
-            # Self-heal local provisioned gateways that were falsely marked ConnectError or archived during bridge isolation
+            # Read-only status hint: local provisioned gateways whose last poll hit ConnectError (e.g. during bridge
+            # isolation) but whose compose dir still exists are REPORTED as `local_compose_present` — GET never mutates
+            # `archived_at` or persisted poll status (use POST /gateways/{id}/unarchive or /probe explicitly).
             raw_heal = conn.execute(
                 "SELECT id, engine, port, target_type, action, archived_at FROM gateway_nodes WHERE target_type = 'local' AND action NOT IN ('dry_run_prepared', 'provision_failed')"
             ).fetchall()
-            ps_dirty = False
+            compose_present_hint: set[str] = set()
             for hr in raw_heal:
                 hid = str(hr["id"])
                 hst = str((poll_statuses.get(hid) or {}).get("status") or "")
                 if "ConnectError" in hst:
-                    ld = b.azure_ctl._resolve_local_gateway_dir(str(hr["engine"]), int(hr["port"]), state_base)
-                    if (ld / "docker-compose.yml").is_file():
-                        if hr["archived_at"]:
-                            conn.execute("UPDATE gateway_nodes SET archived_at = '' WHERE id = ?", (hid,))
-                        poll_statuses[hid] = {"status": "ready", "polled_at": utc_now_iso()}
-                        ps_dirty = True
-            if ps_dirty:
-                b.db.set_setting("gateway_poll_status", poll_statuses)
+                    try:
+                        ld = b.azure_ctl._resolve_local_gateway_dir(str(hr["engine"]), int(hr["port"]), state_base)
+                        if (ld / "docker-compose.yml").is_file():
+                            compose_present_hint.add(hid)
+                    except Exception:
+                        pass
             rows = conn.execute(
                 """
                 SELECT g.*,
@@ -1639,6 +1693,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     else ("dry_run_preview" if d.get("action") == "dry_run_prepared" else ("ready" if d.get("has_admin_key") else "missing_admin_key"))
                 )
                 d["last_poll_status"] = ps.get("status", default_st)
+                d["local_compose_present"] = d["id"] in compose_present_hint
                 up_res_list = b.azure_ctl.parse_gateway_selected_resources(
                     str(d.get("upstream_resources_json") or ""),
                     str(d.get("upstream_resource_name") or ""),
@@ -1702,6 +1757,24 @@ def create_app(db_path: str | None = None) -> FastAPI:
             return ctx().azure_ctl.get_gateway_credentials(node_id, reveal_raw=not masked)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/v1/gateways/{node_id}/reconcile-root-password")
+    def reconcile_gateway_root_password_api(
+        node_id: str,
+        response: Response,
+        req: GatewayRootPasswordReconcileRequest | None = Body(default=None),
+    ) -> dict[str, Any]:
+        """Explicit (admin, mutating) replacement for the old GET /credentials self-heal side effect."""
+        response.headers["Cache-Control"] = "no-store"
+        azure_ctl = ctx().azure_ctl
+        if not hasattr(azure_ctl, "reconcile_gateway_root_password"):
+            raise HTTPException(status_code=501, detail="reconcile_gateway_root_password is not available in this build")
+        try:
+            return azure_ctl.reconcile_gateway_root_password(node_id, force=bool(req.force) if req else False)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/gateways/{node_id}/rotate-keys")
     def rotate_gateway_node_keys_api(node_id: str, req: GatewayRotateKeysRequest, response: Response) -> dict[str, Any]:
@@ -2051,9 +2124,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return ctx().voice.plan_or_execute_command(req)
 
     @app.post("/api/v1/voice/execute-plan")
-    def execute_voice_blueprint(req: BlueprintExecuteRequest) -> dict[str, Any]:
+    def execute_voice_blueprint(req: BlueprintExecuteRequest, request: Request) -> dict[str, Any]:
+        # Audit identity comes from the authenticated console session when available (client value is only a fallback
+        # for loopback/no-auth dev mode).
+        sess = _resolve_console_session(request)
+        confirmed_by = str(sess["email"]) if sess and sess.get("email") else req.confirmed_by
         try:
-            return ctx().voice.execute_blueprint(req.blueprint_id, req.confirmed_by, override_params=req.override_params)
+            return ctx().voice.execute_blueprint(req.blueprint_id, confirmed_by, override_params=req.override_params)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -2375,11 +2452,17 @@ def create_app(db_path: str | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/v1/onboarding/redeem")
-    def redeem_onboarding_token_api(req: OnboardingRedeemRequest, response: Response) -> dict[str, Any]:
+    @app.post("/api/v1/onboarding/redeem", response_model=None)
+    def redeem_onboarding_token_api(req: OnboardingRedeemRequest, request: Request, response: Response) -> Any:
         response.headers["Cache-Control"] = "no-store"
+        b = ctx()
         try:
-            return ctx().ecosystem.redeem_onboarding_token(req)
+            if access_configured():
+                link_email = str(b.ecosystem._validate_raw_join_token(req.token).get("email") or "")
+                ok, _claims = access_email_matches(request, link_email)
+                if not ok:
+                    return _access_identity_mismatch_response("请使用受邀邮箱登录 Cloudflare Access 后再激活此链接")
+            return b.ecosystem.redeem_onboarding_token(req)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -2445,10 +2528,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
         p = _require_employee_principal(request)
         return ctx().ecosystem.get_personal_5w1h_dashboard(p, window_hours=window_hours)
 
-    @app.post("/api/v1/me/regenerate-bootstrap")
-    def regenerate_employee_bootstrap_api(request: Request, req: MeBootstrapRegenRequest, response: Response) -> dict[str, Any]:
+    @app.post("/api/v1/me/regenerate-bootstrap", response_model=None)
+    def regenerate_employee_bootstrap_api(request: Request, req: MeBootstrapRegenRequest, response: Response) -> Any:
         response.headers["Cache-Control"] = "no-store"
         p = _require_employee_principal(request)
+        # A bootstrap command leases the raw Virtual Key to a device -> require the verified Access identity.
+        ok, _claims = access_email_matches(request, str(p.get("email") or ""))
+        if not ok:
+            return _access_identity_mismatch_response("请使用本人企业邮箱登录 Cloudflare Access 后再生成安装命令")
         base_u = req.public_base_url or (f"{request.url.scheme}://{request.url.netloc}" if request.url.netloc else "")
         req_copy = MeBootstrapRegenRequest(selected_harnesses=req.selected_harnesses, public_base_url=base_u)
         return ctx().ecosystem.regenerate_employee_bootstrap(p, req_copy)
@@ -2516,24 +2603,38 @@ def create_app(db_path: str | None = None) -> FastAPI:
         p = _require_employee_principal(request)
         return ctx().ecosystem.request_burst_grant(p, req)
 
-    @app.post("/api/v1/me/rotate-key")
-    def rotate_employee_personal_key_api(request: Request, response: Response) -> dict[str, Any]:
+    @app.post("/api/v1/me/rotate-key", response_model=None)
+    def rotate_employee_personal_key_api(request: Request, response: Response) -> Any:
         response.headers["Cache-Control"] = "no-store"
         b = ctx()
         p = _require_employee_principal(request)
+        ok, _claims = access_email_matches(request, str(p.get("email") or ""))
+        if not ok:
+            return _access_identity_mismatch_response("请使用本人企业邮箱登录 Cloudflare Access 后再轮换密钥")
         rot = b.db.rotate_principal_virtual_key(str(p["id"]), grace_hours=24)
         new_vk = str(rot["one_time_virtual_key"])
         sync_keys = dict(b.db.get_setting("codex_sync_keys") or {})
         sync_keys[str(p["id"])] = b.db.encrypt_secret(new_vk)
         b.db.set_setting("codex_sync_keys", sync_keys)
+        del new_vk
         me_sess = b.ecosystem.mint_me_portal_session(str(p["id"]))
+        # The raw key is NEVER returned over HTTP here: it is delivered only to a device via the 30-minute,
+        # device-bound bootstrap -> lease flow (`fgr_*` code) minted below.
+        base_u = f"{request.url.scheme}://{request.url.netloc}" if request.url.netloc else ""
+        regen = b.ecosystem.regenerate_employee_bootstrap(
+            {**p, "virtual_key_masked": rot["virtual_key_masked"]},
+            MeBootstrapRegenRequest(public_base_url=base_u),
+        )
         return {
             "principal_id": p["id"],
             "email": p["email"],
-            "virtual_key_once": new_vk,
             "me_portal_session_token": me_sess,
             "virtual_key_masked": rot["virtual_key_masked"],
             "prev_key_expires_at": rot["grace_expires_at"],
+            "bootstrap_command_macos_linux": regen["bootstrap_command_macos_linux"],
+            "bootstrap_command_windows_ps1": regen["bootstrap_command_windows_ps1"],
+            "expires_at": regen["expires_at"],
+            "key_delivery": "device_bound_lease",
         }
 
     @app.post("/api/v1/me/security-checkup")
@@ -2600,6 +2701,48 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.post("/v1/messages", response_model=None)
     async def anthropic_messages_proxy(request: Request) -> JSONResponse | StreamingResponse:
         return await ctx().proxy.handle_request(request, "messages")
+
+    # Anthropic Messages token counting + Claude Code "Microsoft Foundry" mode (`ANTHROPIC_FOUNDRY_BASE_URL=<origin>/anthropic`
+    # -> client calls `<origin>/anthropic/v1/messages`). Registered BEFORE the `/v1/*` and `/res/*/v1/*` JSON 404 catch-alls.
+    async def _count_tokens_dispatch(request: Request, pinned_resource: str | None) -> Any:
+        proxy = ctx().proxy
+        if not hasattr(proxy, "handle_count_tokens"):
+            return JSONResponse(
+                status_code=501,
+                content={"type": "error", "error": {"type": "not_supported", "message": "count_tokens is not available in this build"}},
+            )
+        return await proxy.handle_count_tokens(request, pinned_resource=pinned_resource)
+
+    @app.post("/v1/messages/count_tokens", response_model=None)
+    async def anthropic_count_tokens_proxy(request: Request) -> Any:
+        return await _count_tokens_dispatch(request, None)
+
+    @app.post("/anthropic/v1/messages/count_tokens", response_model=None)
+    async def foundry_anthropic_count_tokens_proxy(request: Request) -> Any:
+        return await _count_tokens_dispatch(request, None)
+
+    @app.post("/anthropic/v1/messages", response_model=None)
+    async def foundry_anthropic_messages_proxy(request: Request) -> JSONResponse | StreamingResponse:
+        return await ctx().proxy.handle_request(request, "messages")
+
+    @app.post("/res/{resource_name}/v1/messages/count_tokens", response_model=None)
+    async def pinned_anthropic_count_tokens_proxy(resource_name: str, request: Request) -> Any:
+        return await _count_tokens_dispatch(request, resource_name)
+
+    @app.post("/res/{resource_name}/anthropic/v1/messages/count_tokens", response_model=None)
+    async def pinned_foundry_anthropic_count_tokens_proxy(resource_name: str, request: Request) -> Any:
+        return await _count_tokens_dispatch(request, resource_name)
+
+    @app.post("/res/{resource_name}/anthropic/v1/messages", response_model=None)
+    async def pinned_foundry_anthropic_messages_proxy(resource_name: str, request: Request) -> JSONResponse | StreamingResponse:
+        return await ctx().proxy.handle_request(request, "messages", resource_override=resource_name)
+
+    @app.api_route("/anthropic/{unmatched_anthropic:path}", methods=["GET", "POST", "PUT", "DELETE"], response_model=None)
+    async def unmatched_anthropic_json_404(unmatched_anthropic: str) -> JSONResponse:
+        return JSONResponse(
+            status_code=404,
+            content={"type": "error", "error": {"type": "not_found_error", "message": f"Unsupported Anthropic proxy endpoint '/anthropic/{unmatched_anthropic}'"}},
+        )
 
     @app.api_route("/v1/{unmatched_v1:path}", methods=["GET", "POST", "PUT", "DELETE"], response_model=None)
     async def unmatched_v1_json_404(unmatched_v1: str) -> JSONResponse:

@@ -62,12 +62,15 @@ class PlatformAISentinelEngine:
         self._lock = threading.Lock()
         self._auth_fail_window: dict[str, list[float]] = {}
         self._model_sweep_window: dict[str, list[tuple[float, str]]] = {}
+        self._ip_bypass_seen: dict[str, float] = {}
 
     def get_policy(self) -> dict[str, Any]:
         raw = dict(self.db.get_setting("sentinel_policy") or {})
         return {
             "daily_ai_budget_usd": float(raw.get("daily_ai_budget_usd", 0.50)),
-            "auto_tarpit_on_canary": bool(raw.get("auto_tarpit_on_canary", True)),
+            # Default OFF (v6.6): canary hits are recorded & alerted; IP tarpitting is opt-in because shared egress
+            # IPs (corporate NAT, Cloudflare, CGNAT) would otherwise trap legitimate employees. Stored settings win.
+            "auto_tarpit_on_canary": bool(raw.get("auto_tarpit_on_canary", False)),
             "tarpit_chunk_delay_ms": int(raw.get("tarpit_chunk_delay_ms", 120)),
         }
 
@@ -294,7 +297,13 @@ class PlatformAISentinelEngine:
         requested_model: str,
         wire_api: str,
         is_stream: bool,
+        check_ip_countermeasures: bool = True,
     ) -> JSONResponse | StreamingResponse | None:
+        """
+        `check_ip_countermeasures=False` is used by the proxy once the bearer is a valid, active principal VK:
+        IP-level tarpit/quarantine must never trap authenticated employees sharing an egress IP with an attacker
+        (principal-scoped countermeasures and canary trap keys still apply).
+        """
         # 1. Instant Canary Trap Key Detection (`fg-vk-canary-*` / `sk-canary-*`) -> $0 Honey-Stream Tarpit!
         if bearer.startswith(("fg-vk-canary-", "sk-canary-")):
             expected_trap = self._mint_canary_trap_key(client_ip)
@@ -324,9 +333,11 @@ class PlatformAISentinelEngine:
 
         # 2. Check active IP or Principal countermeasure table
         now_iso = utc_now_iso()
-        keys_to_check = [f"ip:{client_ip}"]
+        keys_to_check = [f"ip:{client_ip}"] if check_ip_countermeasures else []
         if principal_email:
             keys_to_check.append(f"principal:{principal_email}")
+        if not keys_to_check:
+            return None
 
         active_cm: dict[str, Any] | None = None
         with self.db.connect() as conn:
@@ -356,6 +367,37 @@ class PlatformAISentinelEngine:
             )
 
         return self._build_tarpit_deception_response(requested_model, wire_api, is_stream, target_key=t_key)
+
+    def note_ip_countermeasure_bypass(self, *, client_ip: str, principal_email: str, endpoint: str, user_agent: str) -> None:
+        """Audits (at most once per IP+principal per 10 min) that a valid VK request bypassed an active IP-level countermeasure."""
+        now_iso = utc_now_iso()
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT mode, expires_at FROM sentinel_countermeasures WHERE target_key = ? LIMIT 1",
+                (f"ip:{client_ip}",),
+            ).fetchone()
+        if not row or (row["expires_at"] and str(row["expires_at"]) <= now_iso):
+            return
+        dedup_key = f"{client_ip}|{principal_email}"
+        now_m = time.monotonic()
+        with self._lock:
+            last = self._ip_bypass_seen.get(dedup_key)
+            if last is not None and now_m - last < 600.0:
+                return
+            if len(self._ip_bypass_seen) > 4096:
+                self._ip_bypass_seen.clear()
+            self._ip_bypass_seen[dedup_key] = now_m
+        self.record_event(
+            layer="L1_BEHAVIOR",
+            event_type="ip_countermeasure_bypassed_valid_vk",
+            severity="low",
+            source_ip=client_ip,
+            principal_email=principal_email,
+            endpoint=endpoint,
+            user_agent=user_agent,
+            countermeasure="observed",
+            detail=f"来源 IP 处于 {row['mode']} 反制中，但请求携带有效且未冻结的员工虚拟密钥，已放行（IP 级反制不作用于已认证身份）",
+        )
 
     def _build_tarpit_deception_response(
         self,
@@ -539,29 +581,25 @@ class PlatformAISentinelEngine:
                     )
                 )
 
-        calc = self.telemetry.calculate_cost(
-            req.authorized_model,
-            {"uncached_input_tokens": 420, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 210},
-        )
-        est_cost = round(float(calc["cost_usd"]), 5) if verdicts else 0.0
+        # Honest labelling: the L2 verdicts above are produced by the deterministic rule engine — NO model is invoked,
+        # so nothing is charged to the Sentinel meta-budget (previously a fictitious per-run cost was booked).
         analysis_cost = 0.0
         with self._lock:
             spend_map = dict(self.db.get_setting("sentinel_daily_ai_spend") or {})
             spent_today = float(spend_map.get(today_key, 0.0))
-            budget_capped = (spent_today + est_cost) > pol["daily_ai_budget_usd"] if verdicts else (spent_today >= pol["daily_ai_budget_usd"])
-            if not budget_capped and verdicts:
-                analysis_cost = est_cost
-                spend_map[today_key] = round(spent_today + analysis_cost, 5)
-                self.db.set_setting("sentinel_daily_ai_spend", spend_map)
+            budget_capped = spent_today >= pol["daily_ai_budget_usd"]
             final_today_spend = round(float(spend_map.get(today_key, spent_today)), 5)
 
         self.db.log_business_event(
             "sentinel_l2_analyzed",
-            detail=f"clusters={len(verdicts)},budget_capped={budget_capped},cost={analysis_cost}",
+            detail=f"clusters={len(verdicts)},engine=rule-engine,cost={analysis_cost}",
         )
         return {
             "analyzed_at": utc_now_iso(),
-            "model_used": "deterministic_fallback_cap_reached" if budget_capped else req.authorized_model,
+            "model_used": "rule-engine",
+            "analysis_engine": "rule-engine",
+            "llm_invoked": False,
+            "requested_model": req.authorized_model,
             "budget_capped": budget_capped,
             "analysis_cost_usd": analysis_cost,
             "today_ai_spend_usd": final_today_spend,

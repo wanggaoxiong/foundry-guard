@@ -77,6 +77,10 @@ class RecreateFailedError(RuntimeError):
         self.restored_previous = restored_previous
 
 
+# ENV baked into each image at build time; must never be carried over from the previous container on recreate.
+BUILD_IDENTITY_ENV_KEYS: frozenset[str] = frozenset({"FG_GIT_SHA", "FG_BUILD_TIME", "FG_IMAGE_TAG"})
+
+
 class DockerUnixClient:
     """Zero-dependency Docker Engine client over `/var/run/docker.sock` with auto API-version negotiation."""
 
@@ -227,6 +231,17 @@ class DockerUnixClient:
                 raise
         self.request_json("DELETE", f"/containers/{enc}?force=true", allow_404=True)
 
+    @staticmethod
+    def _carry_over_env(cfg_old: dict[str, Any], new_image_ref: str = "") -> list[str]:
+        """Env for the recreated container.
+
+        `docker inspect` returns the MERGED env (compose/runtime vars + ENV baked into the OLD image). Copying it verbatim
+        pins the old image's build identity (FG_GIT_SHA / FG_BUILD_TIME / FG_IMAGE_TAG) onto the new image, so the new
+        backend reports the previous commit and the 4-point landing check stays at 3/4. Drop exactly those keys so the
+        new image's own baked values apply; every other runtime/compose variable is preserved unchanged.
+        """
+        return [str(e) for e in (cfg_old.get("Env") or []) if str(e).split("=", 1)[0] not in BUILD_IDENTITY_ENV_KEYS]
+
     def recreate_container_from_spec(
         self,
         name: str,
@@ -257,7 +272,7 @@ class DockerUnixClient:
 
         create_body: dict[str, Any] = {
             "Image": image_ref,
-            "Env": cfg_old.get("Env") or [],
+            "Env": self._carry_over_env(cfg_old, image_ref),
             "Cmd": cfg_old.get("Cmd"),
             "Entrypoint": cfg_old.get("Entrypoint"),
             "User": cfg_old.get("User") or "",

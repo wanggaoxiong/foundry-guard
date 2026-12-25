@@ -275,7 +275,13 @@ class OmniTelemetryCollector:
                                 },
                             )
                             if resp_fm.status_code == 200:
-                                payload = {"value": list(payload.get("value", [])) + list(resp_fm.json().get("value", []))}
+                                # Only merge the generic Foundry series we asked for, never re-add AzureOpenAI* series.
+                                fm_series = [
+                                    m
+                                    for m in (resp_fm.json().get("value", []) or [])
+                                    if ((m.get("name") or {}).get("value", "")) in FOUNDRY_MODEL_METRICS
+                                ]
+                                payload = {"value": list(payload.get("value", [])) + fm_series}
                         except Exception:
                             pass
                     except httpx.HTTPError as exc:
